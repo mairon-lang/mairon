@@ -13,7 +13,9 @@ By combining **SMT-backed Refinement Types**, **Linear Resource Ownership**, and
 1. **Refinement Types (Automated Proofs):** Express mathematical constraints directly in your types (e.g., `Int where self != 0`). An embedded SMT solver verifies your logic at compile time with zero runtime overhead.
 2. **Linear Resources (Zero Leaks, Zero GC):** Memory, file handles, and network sockets are tracked linearly—guaranteeing deterministic cleanup and freedom from memory corruption without a garbage collector.
 3. **Algebraic Capabilities (No Hidden Side Effects):** Functions are pure math by default. Any interaction with the outside world (`{Network}`, `{Disk}`, `{Clock}`) must be explicitly declared in the function signature.
-4. **Explicit Escape Hatches (`discord`):** Low-level hardware or FFI operations that step outside mathematical verification must be isolated inside explicit `discord { ... }` blocks.
+4. **Explicit Escape Hatches:** Low-level hardware or FFI operations that step outside mathematical verification must be isolated inside explicit `shadow { ... }` blocks.
+
+Refer to **[Mairon Language Specification (`SPEC.md`)](SPEC.md)** for detailed syntax, threat models, and roadmap milestones. 
 
 ---
 
@@ -34,8 +36,8 @@ fn connect(host: NonEmptyString, port: Port) -> Result<Socket, NetError> ! {Netw
 ### Roadmap
 
 - [x] Repository & dual-license foundation
-- [ ] **v0.1 (`SPEC.md`):** Formalize core syntax, refinement rules, and capability model
-- [ ] **v0.2 (Prototype Verifier):** Rust-based lexer, parser, and Z3 SMT typechecker (`mairon check`)
+- [x] **v0.1 [Mairon Language Specification](SPEC.md):** Formalize core syntax, refinement rules, and capability model
+- [ ] **v0.2 (Prototype Verifier):** Rust-based lexer, parser, and Z3 SMT typechecker (`forge check`)
 - [ ] **v0.3 (Native Codegen):** Compile verified AST to native binaries via Cranelift / LLVM
 - [ ] **v0.4 (Standard Library):** Core linear I/O, networking, and verified data structures
 
