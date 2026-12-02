@@ -1,0 +1,81 @@
+{
+  "name": "Mairon",
+  "scopeName": "source.mairon",
+  "patterns": [
+    {
+      "name": "comment.line.double-slash.mairon",
+      "match": "//.*"
+    },
+    {
+      "name": "comment.block.mairon",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "name": "string.quoted.double.mairon",
+      "begin": "\"",
+      "end": "\"|$",
+      "patterns": [
+        {
+          "name": "constant.character.escape.mairon",
+          "match": "\\\\."
+        }
+      ]
+    },
+    {
+      "name": "string.quoted.single.mairon",
+      "begin": "'",
+      "end": "'|$",
+      "patterns": [
+        {
+          "name": "constant.character.escape.mairon",
+          "match": "\\\\."
+        }
+      ]
+    },
+    {
+      "name": "variable.other.mairon",
+      "match": "\\br#[A-Za-z_][A-Za-z_0-9]*"
+    },
+    {
+      "name": "constant.language.mairon",
+      "match": "\\b(?:true|false)\\b"
+    },
+    {
+      "name": "variable.language.mairon",
+      "match": "\\b(?:self)\\b"
+    },
+    {
+      "name": "keyword.control.mairon",
+      "match": "\\b(?:if|else|match|return|for|in|while|where|shadow|import)\\b"
+    },
+    {
+      "name": "storage.type.mairon",
+      "match": "\\b(?:fn|let|mut|type|linear|resource|pub|struct|enum|trait|impl)\\b"
+    },
+    {
+      "name": "support.type.mairon",
+      "match": "\\b(?:Unit|Bool|Int|String|char|[iu](?:8|16|32|64|size)|f32|f64|Unseen|Secret)\\b"
+    },
+    {
+      "name": "support.class.mairon",
+      "match": "\\b(?:Console|Disk|Network|Clock|Random|Env|Shadow)\\b"
+    },
+    {
+      "name": "constant.numeric.mairon",
+      "match": "\\b[0-9]+(?:\\.[0-9]+)?\\b"
+    },
+    {
+      "name": "entity.name.function.mairon",
+      "match": "\\b[a-zA-Z_][a-zA-Z_0-9]*(?=\\s*\\()"
+    },
+    {
+      "name": "entity.name.type.mairon",
+      "match": "\\b[A-Z][A-Za-z_0-9]*\\b"
+    },
+    {
+      "name": "keyword.operator.mairon",
+      "match": "->|=>|&&|\\|\\||[=!<>]=?|[&|+*/%?-]"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "name": "mairon-language",
+  "displayName": "Mairon",
+  "description": "Syntax highlighting for Mairon source files",
+  "version": "0.1.2",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mairon-lang/mairon.git",
+    "directory": "editors/vscode"
+  },
+  "publisher": "mairon-lang",
+  "license": "(Apache-2.0 OR MIT)",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "mairon",
+        "aliases": [
+          "Mairon",
+          "mairon"
+        ],
+        "extensions": [
+          ".mai"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "mairon",
+        "scopeName": "source.mairon",
+        "path": "./syntaxes/mairon.tmLanguage.json"
+      }
+    ]
+  }
+}

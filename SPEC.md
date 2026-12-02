@@ -52,7 +52,7 @@ pub       struct    enum      trait     impl
 *(Note: Integer overflow in debug and release builds is treated as a compile-time proof obligation unless explicitly using wrapping/saturating methods.)*
 
 ### 3.2 Refinement Types
-Any type may be constrained with a boolean predicate using the `where` keyword. Predicates are translated into SMT-LIB formulas and verified at compile time by an embedded SMT solver (e.g., Z3).
+The design allows a type to be constrained with a boolean predicate using `where`. The prototype translates its supported `u16` refinements to SMT-LIB integer formulas and checks them with a local Z3 executable. A parameter assumption includes the primitive range. A literal assumption uses its exact mathematical value so an out-of-range literal cannot wrap before verification.
 
 ```mairon
 type NonZero = i64 where self != 0
@@ -61,7 +61,7 @@ type Percentage = f64 where self >= 0.0 && self <= 100.0
 ```
 
 * Refinement checks carry **zero runtime overhead**; once proven at compile time, the predicate is erased during code generation.
-* If the SMT solver cannot prove a constraint holds for all execution paths, compilation fails with a counterexample.
+* Forge accepts an obligation only if the assumptions together with the negated requirement are unsatisfiable. A satisfiable obligation produces a counterexample. An unknown result, timeout, or solver failure prevents successful verification.
 
 ---
 
@@ -90,6 +90,8 @@ fn read_config() -> Result<String, IoError> ! {Disk} {
 ---
 
 ## 5. Algebraic Capabilities (Effect System)
+
+The prototype checks capability declarations on direct calls within a single file. Every capability declared by the callee must appear in the caller's signature. It also checks each argument against the corresponding parameter refinement and the returned value against the caller's result type. Standard-library I/O operations and module-level approvals remain planned.
 
 All functions in Mairon are **pure by default**. A pure function cannot mutate external state, read the clock, generate random numbers, or perform I/O.
 
@@ -138,8 +140,12 @@ pub type Secret<T> = Unseen<T>
 
 When interfacing with raw hardware registers, inline assembly, or external C libraries (FFI) where static proof is impossible, developers must isolate unverified operations inside a **`shadow { ... }`** block.
 
-* Any function containing a `shadow` block must either declare the `! {Shadow}` capability or provide a safe, audited abstraction boundary.
-* `shadow` blocks bypass SMT refinement verification and linear resource checks, shifting safety responsibility strictly to the programmer.
+* By default, `forge check` and `forge build` reject every `shadow` block in the application and its included dependencies. This rule applies to parsed blocks. Comments, strings, and raw identifiers such as `r#shadow` are ordinary source text.
+* Only the root application's build configuration may approve an individual module for `shadow`. Dependencies cannot approve themselves, and Forge provides no blanket override.
+* Even in an approved module, every function containing a `shadow` block must explicitly declare the `Shadow` effect. Only the block bypasses SMT refinement verification and linear resource checks. The developer is responsible for upholding those invariants there.
+* Forge reports the file and source location of each rejected block. When a build uses approved blocks, its output lists their modules and source locations so reviewers can inspect the trusted operations directly.
+
+Implementation status: the prototype parser rejects `shadow` blocks as unsupported syntax, so they also fail `forge check`. Module approvals, effect verification, and trusted-block reporting are planned.
 
 ```mairon
 fn raw_ffi_call(ptr: usize) -> i32 ! {Shadow} {
@@ -153,9 +159,13 @@ fn raw_ffi_call(ptr: usize) -> i32 ! {Shadow} {
 
 ## 8. Compilation Pipeline
 
+The current prototype implements `forge lex`, `forge parse`, and `forge check` for the [subset described in the README](README.md#project-status), including direct-call capability checks and Z3-backed refinement proofs. Native code generation is planned for v0.3.
+
+The intended pipeline follows.
+
 1. **Frontend (`forge parse`):** Lexes and parses `.mai` source files into a typed Abstract Syntax Tree (AST).
 2. **Verification Engine (`forge check`):**
    * Runs borrow and linear resource analysis.
    * Verifies capability propagation (`! { ... }`).
-   * Generates Verification Conditions (VCs) and dispatches them to the embedded **Z3 SMT Solver**.
+   * Generates verification conditions and dispatches them to Z3.
 3. **Backend (`forge build`):** Erases refinement predicates and lowers the verified Intermediate Representation (IR) to native machine code via **Cranelift** (fast debug builds) or **LLVM** (optimized release builds).
