@@ -1,30 +1,33 @@
 # Mairon
 
-Mairon is an experimental systems programming language designed to catch security errors at compile time. Its checker, Forge, can already verify integer ranges written into types.
+Mairon is an experimental systems programming language designed to catch security errors before code runs. In today's prototype, you can put rules such as a valid port range in a type and have the Forge compiler enforce them.
 
 ## Try it
 
 ```mairon
-type Port = u16 where self >= 1 && self <= 65535
+type Port = u16 where itself >= 1 && itself <= 65535
 
-fn https_port() -> Port {
+function https_port() -> Port {
     return 443
 }
 ```
 
-Install Rust, Cargo, and the Z3 command-line solver. Put `z3` on your PATH or set `MAIRON_Z3` to its absolute executable path. Then run the checker from the repository root:
+Install Rust with Cargo and the Z3 command-line solver. Before compiling Forge, set `FORGE_TRUSTED_Z3` to the absolute path of a protected Z3 executable and `FORGE_TRUSTED_Z3_SHA256` to its independently verified SHA-256 digest. See the [toolchain setup](SPEC.md#toolchain-setup) for platform and installation requirements.
+
+From the repository root, run:
 
 ```sh
 cargo run --offline -- check examples/port.mai
 ```
 
-Change `443` to `0` in the example and run it again. Forge points to the return value and explains which condition it violates.
+In `examples/port.mai`, change `443` to `0` and run the command again. Forge rejects the return value because it falls outside the declared range.
 
-## Project status
+## Learn more
 
-Forge uses Z3 to prove integer refinements and checks permissions on direct function calls. For example, a pure function cannot call one that declares network access. The roadmap includes resource ownership, native compilation, and a standard library. The [language specification](SPEC.md) describes the design.
-
-For coding agents, copy the [Mairon skill folder](skills/mairon-lang/) from your Forge revision into your agent's skills directory.
+- See what Forge supports today and where its guarantees apply. [Language specification](SPEC.md)
+- Read about Mairon's long-term goals and design principles. [Language vision](VISION.md)
+- Give a coding agent instructions for writing and checking Mairon programs. [Mairon authoring skill](skills/mairon-lang/)
+- Add syntax highlighting for `.mai` files. [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=mairon-lang.mairon-language) · [Open VSX](https://open-vsx.org/extension/mairon-lang/mairon-language)
 
 ## License
 

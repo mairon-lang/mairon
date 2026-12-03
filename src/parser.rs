@@ -10,15 +10,98 @@ pub struct Refinement<'a> {
 #[derive(Debug)]
 pub struct Function<'a> {
     pub name: Token<'a>,
-    pub parameters: Vec<(Token<'a>, Token<'a>)>,
-    pub result: Token<'a>,
+    pub public: bool,
+    pub parameters: Vec<(Token<'a>, SignatureType<'a>)>,
+    pub result: SignatureType<'a>,
     pub effects: Vec<Token<'a>>,
-    pub value: Token<'a>,
-    pub arguments: Option<Vec<Token<'a>>>,
+    pub body: Block<'a>,
+}
+
+#[derive(Debug, Copy, Clone)]
+pub struct SignatureType<'a> {
+    pub name: Token<'a>,
+    pub borrow: Option<BorrowKind>,
+    pub inner: Option<Token<'a>>,
+}
+
+impl std::fmt::Display for SignatureType<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "{}{}",
+            self.borrow.map_or("", BorrowKind::prefix),
+            self.name.text
+        )?;
+        if let Some(inner) = self.inner {
+            write!(out, "<{}>", inner.text)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum BorrowKind {
+    Shared,
+    Exclusive,
+}
+
+impl BorrowKind {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Shared => "show ",
+            Self::Exclusive => "lend ",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Block<'a> {
+    pub statements: Vec<Statement<'a>>,
+    pub exit: Exit<'a>,
+}
+
+#[derive(Debug)]
+pub enum Statement<'a> {
+    Bind {
+        name: Token<'a>,
+        value: Expression<'a>,
+        mutable: bool,
+    },
+    Close(Token<'a>, Token<'a>),
+}
+
+#[derive(Debug)]
+pub enum Exit<'a> {
+    Return(Expression<'a>),
+    Shadow(Token<'a>, Expression<'a>),
+    Open {
+        name: Token<'a>,
+        disk: Token<'a>,
+        permit: Token<'a>,
+        success: Box<Block<'a>>,
+        failure: Box<Block<'a>>,
+    },
+    If {
+        name: Token<'a>,
+        op: Token<'a>,
+        bound: u64,
+        yes: Box<Block<'a>>,
+        no: Box<Block<'a>>,
+    },
+}
+
+#[derive(Debug)]
+pub enum Expression<'a> {
+    Atom(Token<'a>),
+    Borrow(Token<'a>, BorrowKind),
+    Call(Option<Token<'a>>, Token<'a>, Vec<Expression<'a>>),
+    Binary(Token<'a>, Box<Expression<'a>>, Box<Expression<'a>>),
 }
 
 #[derive(Debug, Default)]
 pub struct Program<'a> {
+    pub imports: Vec<Token<'a>>,
+    pub resources: Vec<Token<'a>>,
     pub types: Vec<Refinement<'a>>,
     pub functions: Vec<Function<'a>>,
 }
@@ -30,7 +113,9 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn take_if(&mut self, text: &str) -> bool {
-        self.tokens.next_if(|t| t.text == text).is_some()
+        self.tokens
+            .next_if(|t| t.text == text && matches!(t.kind, "keyword" | "symbol"))
+            .is_some()
     }
 
     fn expect(
@@ -44,13 +129,18 @@ impl<'a> Parser<'a> {
             None => Err(Diagnostic(
                 self.end,
                 1,
-                format!("expected {what}, found end of file"),
+                format!("expected {what}, found end of file").into(),
             )),
         }
     }
 
     fn symbol(&mut self, s: &str) -> Result<(), Diagnostic> {
-        self.expect(s, |t| t.text == s).map(|_| ())
+        self.expect(s, |t| t.text == s && matches!(t.kind, "keyword" | "symbol"))
+            .map(|_| ())
+    }
+
+    fn contextual(&mut self, word: &str) -> Result<Token<'a>, Diagnostic> {
+        self.expect(word, |t| t.kind == "identifier" && t.text == word)
     }
 
     fn name(&mut self) -> Result<Token<'a>, Diagnostic> {
@@ -64,12 +154,8 @@ impl<'a> Parser<'a> {
         self.symbol("where")?;
         let mut conditions = Vec::new();
         loop {
-            self.symbol("self")?;
-            let op = self.expect("comparison", |t| {
-                matches!(t.text, ">=" | "<=" | ">" | "<" | "==" | "!=")
-            })?;
-            let number = self.expect("unsigned integer", |t| t.kind == "number")?;
-            conditions.push((op, number.integer()?));
+            self.symbol("itself")?;
+            conditions.push(self.comparison()?);
             if !self.take_if("&&") {
                 break;
             }
@@ -81,7 +167,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn function(&mut self) -> Result<Function<'a>, Diagnostic> {
+    fn function(&mut self, public: bool) -> Result<Function<'a>, Diagnostic> {
         let name = self.name()?;
         self.symbol("(")?;
         let mut parameters = Vec::new();
@@ -89,7 +175,8 @@ impl<'a> Parser<'a> {
             loop {
                 let param = self.name()?;
                 self.symbol(":")?;
-                parameters.push((param, self.name()?));
+                let borrow = self.borrow_kind();
+                parameters.push((param, self.signature_type(borrow)?));
                 if !self.take_if(",") {
                     break;
                 }
@@ -97,30 +184,218 @@ impl<'a> Parser<'a> {
             self.symbol(")")?;
         }
         self.symbol("->")?;
-        let result = self.name()?;
+        let result = self.signature_type(None)?;
         let effects = if self.take_if("!") {
             self.symbol("{")?;
             self.list("}", Self::name)?
         } else {
             Vec::new()
         };
-        self.symbol("{")?;
-        self.symbol("return")?;
-        let value = self.atom()?;
-        let arguments = if value.kind == "identifier" && self.take_if("(") {
-            Some(self.list(")", Self::atom)?)
-        } else {
-            None
-        };
-        self.symbol("}")?;
+        let body = self.block(0)?;
         Ok(Function {
             name,
+            public,
             parameters,
             result,
             effects,
-            value,
-            arguments,
+            body,
         })
+    }
+
+    fn signature_type(
+        &mut self,
+        borrow: Option<BorrowKind>,
+    ) -> Result<SignatureType<'a>, Diagnostic> {
+        let name = self.name()?;
+        let inner = if matches!(name.text, "Unseen" | "Secret") {
+            self.symbol("<")?;
+            let inner = self.name()?;
+            self.symbol(">")?;
+            Some(inner)
+        } else {
+            None
+        };
+        Ok(SignatureType {
+            name,
+            borrow,
+            inner,
+        })
+    }
+
+    fn comparison(&mut self) -> Result<(Token<'a>, u64), Diagnostic> {
+        let op = self.expect("comparison", |t| {
+            matches!(t.text, ">=" | "<=" | ">" | "<" | "==" | "!=")
+        })?;
+        let bound = self
+            .expect("unsigned integer", |t| t.kind == "number")?
+            .integer()?;
+        Ok((op, bound))
+    }
+
+    fn block(&mut self, depth: usize) -> Result<Block<'a>, Diagnostic> {
+        let open = self.expect("{", |t| t.text == "{")?;
+        if depth >= 64 {
+            return Err(open.error("block nesting exceeds 64 levels"));
+        }
+        let mut statements = Vec::new();
+        loop {
+            let mutable = self.take_if("start");
+            if mutable || self.take_if("bind") {
+                let name = self.name()?;
+                self.contextual(if mutable { "at" } else { "to" })?;
+                statements.push(Statement::Bind {
+                    name,
+                    value: self.expression(0, 0)?,
+                    mutable,
+                });
+            } else if let Some(disk) = self.tokens.next_if(|t| t.text == "Disk") {
+                self.symbol(".")?;
+                self.contextual("close")?;
+                self.symbol("(")?;
+                let handle = self.name()?;
+                self.symbol(")")?;
+                statements.push(Statement::Close(disk, handle));
+            } else {
+                break;
+            }
+        }
+        let exit = if let Some(shadow) = self
+            .tokens
+            .next_if(|t| t.kind == "keyword" && t.text == "shadow")
+        {
+            self.symbol("{")?;
+            self.symbol("return")?;
+            let expression = self.expression(0, 0)?;
+            self.symbol("}")?;
+            Exit::Shadow(shadow, expression)
+        } else if self.take_if("if") {
+            self.branch(depth)?
+        } else {
+            self.symbol("return")?;
+            Exit::Return(self.expression(0, 0)?)
+        };
+        self.symbol("}")?;
+        Ok(Block { statements, exit })
+    }
+
+    fn branch(&mut self, depth: usize) -> Result<Exit<'a>, Diagnostic> {
+        if self.take_if("bind") {
+            let name = self.name()?;
+            self.contextual("to")?;
+            let disk = self.contextual("Disk")?;
+            self.symbol(".")?;
+            self.contextual("open")?;
+            self.symbol("(")?;
+            let permit = self.name()?;
+            self.symbol(")")?;
+            let success = Box::new(self.block(depth + 1)?);
+            self.symbol("else")?;
+            let failure = Box::new(self.block(depth + 1)?);
+            Ok(Exit::Open {
+                name,
+                disk,
+                permit,
+                success,
+                failure,
+            })
+        } else {
+            let name = self.name()?;
+            let (op, bound) = self.comparison()?;
+            let yes = Box::new(self.block(depth + 1)?);
+            self.symbol("else")?;
+            let no = Box::new(self.block(depth + 1)?);
+            Ok(Exit::If {
+                name,
+                op,
+                bound,
+                yes,
+                no,
+            })
+        }
+    }
+
+    fn expression(&mut self, minimum: u8, depth: usize) -> Result<Expression<'a>, Diagnostic> {
+        Ok(self.sized_expression(minimum, depth)?.0)
+    }
+    fn sized_expression(
+        &mut self,
+        minimum: u8,
+        depth: usize,
+    ) -> Result<(Expression<'a>, usize), Diagnostic> {
+        if depth >= 64 {
+            return Err(Diagnostic(
+                self.tokens.peek().map_or(self.end, |t| t.offset),
+                1,
+                "expression nesting exceeds 64 levels".into(),
+            ));
+        }
+        let (mut left, mut height) = if let Some(kind) = self.borrow_kind() {
+            (Expression::Borrow(self.name()?, kind), 1)
+        } else if self.take_if("(") {
+            let inner = self.sized_expression(0, depth + 1)?;
+            self.symbol(")")?;
+            inner
+        } else {
+            let mut t = self.atom()?;
+            let module = if t.kind == "identifier" && self.take_if(".") {
+                let module = t;
+                t = self.name()?;
+                self.symbol("(")?;
+                Some(module)
+            } else {
+                None
+            };
+            if module.is_some() || (t.kind == "identifier" && self.take_if("(")) {
+                let mut args = Vec::new();
+                let mut height = 1;
+                if !self.take_if(")") {
+                    loop {
+                        let (arg, child) = self.sized_expression(0, depth + 1)?;
+                        height = height.max(child + 1);
+                        if height > 64 {
+                            return Err(t.error("expression nesting exceeds 64 levels"));
+                        }
+                        args.push(arg);
+                        if !self.take_if(",") {
+                            break;
+                        }
+                    }
+                    self.symbol(")")?;
+                }
+                (Expression::Call(module, t, args), height)
+            } else {
+                (Expression::Atom(t), 1)
+            }
+        };
+
+        while let Some(&op) = self.tokens.peek() {
+            let precedence = match op.text {
+                "+" | "-" => 1,
+                "*" | "/" | "%" => 2,
+                _ => break,
+            };
+            if precedence < minimum {
+                break;
+            }
+            self.tokens.next();
+            let (right, child) = self.sized_expression(precedence + 1, depth + 1)?;
+            height = height.max(child) + 1;
+            if height > 64 {
+                return Err(op.error("expression nesting exceeds 64 levels"));
+            }
+
+            left = Expression::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok((left, height))
+    }
+    fn borrow_kind(&mut self) -> Option<BorrowKind> {
+        if self.take_if("show") {
+            Some(BorrowKind::Shared)
+        } else if self.take_if("lend") {
+            Some(BorrowKind::Exclusive)
+        } else {
+            None
+        }
     }
 
     fn atom(&mut self) -> Result<Token<'a>, Diagnostic> {
@@ -159,10 +434,24 @@ pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnost
     };
     let mut program = Program::default();
     while let Some(t) = p.tokens.next() {
-        match t.text {
-            "fn" => program.functions.push(p.function()?),
-            "type" => program.types.push(p.refinement()?),
-            _ => return Err(t.error(format!("expected type or fn, found '{}'", t.text))),
+        match (t.kind, t.text) {
+            ("keyword", "linear") => {
+                p.symbol("resource")?;
+                program.resources.push(p.name()?);
+            }
+            ("keyword", "import") => program.imports.push(p.name()?),
+            ("keyword", "function") => program.functions.push(p.function(false)?),
+            ("keyword", "export") => {
+                p.symbol("function")?;
+                program.functions.push(p.function(true)?);
+            }
+            ("keyword", "type") => program.types.push(p.refinement()?),
+            _ => {
+                return Err(t.error(format!(
+                    "expected a declaration or import, found '{}'",
+                    t.text
+                )))
+            }
         }
     }
     Ok(program)

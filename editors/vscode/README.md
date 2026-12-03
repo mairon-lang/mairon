@@ -3,7 +3,7 @@
 Open a `.mai` file to highlight Mairon source. The grammar recognizes refinement types, capability names, linear resources, and secret types such as `Unseen<T>`. The extension also provides comment toggling and bracket matching.
 
 ```mairon
-type Port = u16 where self >= 1 && self <= 65535
+type Port = u16 where itself >= 1 && itself <= 65535
 ```
 
 Highlighting follows the draft Mairon syntax. Checking whether a value satisfies a refinement is a compiler responsibility.

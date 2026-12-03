@@ -4,14 +4,50 @@ Work from the directory containing `Cargo.toml`. Build with `cargo build --offli
 
 `src/main.rs` dispatches CLI commands and renders diagnostics. `src/lexer.rs` retains source offsets. `src/parser.rs` constructs the syntax tree. `src/check.rs` checks supported programs and produces counterexamples. Exercise user-visible behavior through the CLI in `tests/port.rs`. Unsupported code must produce a failing exit status from `forge check`.
 
+## Governing language vision
+
+Read `VISION.md` before planning or implementing changes. It defines Mairon's long-term direction and mandatory design principles. Read `SPEC.md` for precise language semantics, the current supported subset and documented implementation boundaries. Use both documents when making architectural decisions; a planned capability in the vision is not evidence that it is implemented.
+
+- Preserve the universal security model. Do not introduce security profiles, ordinary verification bypasses, unchecked fallbacks, or flags that weaken mandatory protections.
+- Reject unsupported or unproven behavior, unless mandatory sound runtime enforcement establishes the required property. Prefer secure-by-construction representations and APIs over warnings or author discipline.
+- Treat application code, dependencies and coding agents as untrusted with respect to security authority. Do not grant authority through effect declarations, allow self-approval of `shadow`, or weaken established policies to resolve verification failures.
+- Prioritize soundness and the verified compiler pipeline over feature count. Define security semantics before executable support, preserve admission and verification boundaries, and add positive, negative and interaction regression tests for changes to security-sensitive behavior.
+- Respect the explicitly documented trusted computing base. During bootstrap, prioritize Mairon's own security architecture over replacing or exhaustively hardening trusted external toolchains and hosts. Do not silently expand trust assumptions or claim independent verification where it does not exist.
+- **Never modify `VISION.md`.** Treat it as read-only. This includes edits, additions, deletions, renames, formatting changes and automated rewrites. The maintainer updates the vision separately, outside ordinary agent work. If a proposed change conflicts with the vision, report the conflict and propose a sound alternative. Do not edit the vision or weaken the security model.
+- In completion reports, distinguish implemented guarantees, runtime enforcement, trusted assumptions, planned work and tests actually executed. Never claim formal soundness or successful tests without evidence.
+
+## Documentation responsibilities
+
+Keep each of the five principal Markdown documents focused on its intended audience and purpose:
+
+| File | Purpose |
+| --- | --- |
+| `README.md` | The public GitHub landing page and concise introduction for first-time readers. Explain why Mairon matters, show a small runnable example, provide essential getting-started steps, and link to deeper documentation. Do not duplicate the specification, detailed implementation notes, exhaustive feature inventories or test procedures. |
+| `SPEC.md` | The authoritative technical description of Mairon as it exists today: supported syntax, semantics, verification guarantees, implementation boundaries and current limitations. Clearly distinguish supported behavior from anything not yet implemented. |
+| `VISION.md` | The long-term destination and governing design principles: what Mairon is intended to become. Maintainer-owned and strictly read-only for coding agents. Not a progress tracker or implementation specification. |
+| `AGENTS.md` | Instructions for agents working on the repository: development workflow, architectural constraints, testing requirements and documentation responsibilities. Not a language tutorial or a duplicate of the specification. |
+| `skills/mairon-lang/SKILL.md` | Practical authoring instructions for agents writing Mairon programs: supported syntax, safe idioms, runnable examples and CLI usage. Teach only actual supported behavior; move extensive reference material into linked `references/` files. |
+
+Place new information in the document that owns it. Link to authoritative details rather than repeating them. Keep the README short, approachable and focused on the value of the language; do not turn it into a changelog, technical specification or internal development report. Update documentation only when its own purpose requires a change, and never modify `VISION.md`.
+
+## Backward compatibility during language development
+
+Mairon is experimental. Breaking changes to the language and Forge CLI are welcome when they improve safety, correctness, or clarity. Replace superseded behavior directly and update affected code, tests, examples, and documentation in the same change. Do not add compatibility shims or deprecation periods; prioritize a clean codebase.
+
+Keep this policy until the maintainers explicitly adopt a stability policy. The earliest point to reconsider is after Mairon can compile its own compiler and building it no longer requires Rust.
+
 ## Keep the authoring skill current
 
 The checker and its integration tests use a local Z3 executable. Configure it as described in the README. `src/solver.rs` translates proof obligations to SMT-LIB and handles solver responses. Accept an obligation only when the solver establishes that a counterexample is impossible.
 
-**Always update `skills/mairon-lang/SKILL.md` in the same change whenever its guidance needs to change.** Before finishing a change to syntax, types, verification guarantees, diagnostics, CLI commands, or standard-library availability, compare the actual compiler behavior with the skill and its linked references. Update affected examples and tests as part of that change. Internal refactors with identical user-visible behavior need no documentation churn.
+**Always update `skills/mairon-lang/SKILL.md` in the same change whenever its guidance needs to change. Keep the entire file, including frontmatter and examples, within 5,000 tokens.** Keep essential instructions in the entry point and move deeper material into linked files under `references/` as it grows.
 
-Use `SPEC.md` for design intent. Teach a feature as available only after Forge implements it. Keep runnable examples in the skill's fenced `mairon` blocks so the CLI integration test checks them. Keep proposed syntax and deliberately failing examples outside those blocks.
+Before finishing a change to syntax, types, verification guarantees, diagnostics, CLI commands, or standard-library availability, compare the actual compiler behavior with the skill and its linked references. Update affected examples and tests as part of that change. Internal refactors with identical user-visible behavior need no documentation churn.
+
+Use `VISION.md` for long-term design intent and `SPEC.md` for language semantics and implementation status. Teach a feature as available only after Forge implements it. Keep runnable examples in the skill's fenced `mairon` blocks so the CLI integration test checks them. Keep proposed syntax and deliberately failing examples outside those blocks.
 
 ## Keep the README useful to readers
 
-Update the root `README.md` in the same change whenever the project overview, supported features, setup commands, example, or roadmap would otherwise be misleading. Write for someone trying Mairon for the first time. Use plain language, keep the example runnable, and distinguish implemented features from plans. Link to the spec or authoring skill for details. Internal changes need a README edit only if they affect what readers need to know.
+Update the root `README.md` only when its public introduction, essential setup commands, example or high-level claims would otherwise become misleading. Write for someone encountering Mairon for the first time. Use plain language, keep the example runnable, and distinguish implemented features from ambitions. Link to `SPEC.md` for current technical details, `VISION.md` for long-term goals and the authoring skill for practical agent guidance. Routine implementation changes, new regression tests and detailed verification rules belong elsewhere, not in the README.
+
+Resolve types and declaration identities in `src/check/typed.rs` before symbolic or ownership verification. Keep native lowering behind the checker-issued native program in `src/check/native.rs`. When adding an operation, define its verification rules and resolved representation before adding a backend case. Native code generation uses declaration identities selected by verification for local reads, guards and calls.

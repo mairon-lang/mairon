@@ -1,10 +1,10 @@
 // Only ports in this range satisfy the refinement.
-type Port = u16 where self >= 1 && self <= 65535
+type Port = u16 where itself >= 1 && itself <= 65535
 
-fn https_port() -> Port {
+function https_port() -> Port {
     return 443
 }
 
-fn identity(port: Port) -> Port {
+function identity(port: Port) -> Port {
     return port
 }

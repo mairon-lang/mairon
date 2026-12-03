@@ -1,0 +1,9 @@
+type Incrementable = u16 where itself < 65535
+
+function increment(n: Incrementable) -> u16 {
+    return n + 1
+}
+
+function main() -> u16 {
+    return increment(41)
+}

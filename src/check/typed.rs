@@ -1,0 +1,279 @@
+use super::*;
+
+pub(super) struct TypedProject<'a> {
+    pub functions: Vec<TypedFunction<'a>>,
+    pub symbols: HashMap<usize, usize>,
+    pub calls: HashMap<usize, usize>,
+    pub arithmetic: HashMap<usize, native::Arithmetic>,
+    pub comparisons: HashMap<usize, native::Comparison>,
+    pub types: HashMap<usize, Type<'a>>,
+}
+
+type Scope<'a> = HashMap<&'a str, (usize, Type<'a>)>;
+
+impl<'a> TypedProject<'a> {
+    pub fn resolve(
+        programs: &'a [Program<'a>],
+        imports: &'a [HashMap<String, usize>],
+    ) -> Result<Self, Diagnostic> {
+        let modules = programs
+            .iter()
+            .zip(imports)
+            .map(|(p, i)| collect(p, i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut functions = Vec::new();
+        let mut indices = HashMap::new();
+        for (i, p) in programs.iter().enumerate() {
+            for f in &p.functions {
+                indices.insert(f.name.offset, functions.len());
+                functions.push(TypedFunction {
+                    syntax: f,
+                    result: modules[i].signature_type(f.result)?,
+                    parameters: f
+                        .parameters
+                        .iter()
+                        .map(|(_, ty)| modules[i].signature_type(*ty))
+                        .collect::<Result<_, _>>()?,
+                    entry: i == 0 && f.name.text == "main",
+                });
+            }
+        }
+        let mut resolver = Resolver {
+            modules: &modules,
+            indices: &indices,
+            functions: &functions,
+            symbols: HashMap::new(),
+            calls: HashMap::new(),
+            arithmetic: HashMap::new(),
+            comparisons: HashMap::new(),
+            types: HashMap::new(),
+            edges: Vec::new(),
+        };
+        for (i, p) in programs.iter().enumerate() {
+            for f in &p.functions {
+                let mut scope = Scope::new();
+                for ((name, _), ty) in f
+                    .parameters
+                    .iter()
+                    .zip(&functions[indices[&f.name.offset]].parameters)
+                {
+                    if scope.insert(name.text, (name.offset, *ty)).is_some() {
+                        return Err(name.error("duplicate parameter"));
+                    }
+                }
+                resolver.block(i, f.name.offset, &f.body, scope)?;
+            }
+        }
+        check_call_limits(programs, resolver.edges)?;
+        Ok(Self {
+            symbols: resolver.symbols,
+            calls: resolver.calls,
+            arithmetic: resolver.arithmetic,
+            comparisons: resolver.comparisons,
+            types: resolver.types,
+            functions,
+        })
+    }
+}
+
+struct Resolver<'a, 'r> {
+    modules: &'r [Module<'a>],
+    functions: &'r [TypedFunction<'a>],
+    indices: &'r HashMap<usize, usize>,
+    symbols: HashMap<usize, usize>,
+    calls: HashMap<usize, usize>,
+    arithmetic: HashMap<usize, native::Arithmetic>,
+    comparisons: HashMap<usize, native::Comparison>,
+    types: HashMap<usize, Type<'a>>,
+    edges: Vec<(usize, usize)>,
+}
+
+impl<'a> Resolver<'a, '_> {
+    fn local(&mut self, site: Token<'a>, scope: &Scope<'a>) -> Result<Type<'a>, Diagnostic> {
+        let &(id, ty) = scope
+            .get(site.text)
+            .ok_or_else(|| site.error("unknown parameter or local"))?;
+        self.symbols.insert(site.offset, id);
+        Ok(ty)
+    }
+    fn block(
+        &mut self,
+        module: usize,
+        caller: usize,
+        body: &Block<'a>,
+        mut scope: Scope<'a>,
+    ) -> Result<(), Diagnostic> {
+        for statement in &body.statements {
+            match statement {
+                Statement::Bind { name, value, .. } => {
+                    let ty = self.expr(module, caller, value, &scope)?;
+                    if scope.insert(name.text, (name.offset, ty)).is_some() {
+                        return Err(name.error("duplicate local or parameter"));
+                    }
+                }
+                Statement::Close(_, name) => {
+                    if !matches!(self.local(*name,&scope)?,Type::Resource(r) if r==FILE_HANDLE) {
+                        return Err(name.property(
+                            "F1203",
+                            "ownership",
+                            "Disk.close requires an owned FileHandle",
+                        ));
+                    }
+                }
+            }
+        }
+        match &body.exit {
+            Exit::Return(value) | Exit::Shadow(_, value) => {
+                let actual = self.expr(module, caller, value, &scope)?;
+                let f = &self.functions[self.indices[&caller]];
+                if let Some(reason) = actual.base_mismatch(f.result) {
+                    return Err(actual.contract_error(
+                        value.site(),
+                        f.result,
+                        format!("cannot return '{}': {reason}", f.syntax.result),
+                        f.syntax.result,
+                    ));
+                }
+            }
+            Exit::If {
+                name, op, yes, no, ..
+            } => {
+                self.comparisons
+                    .insert(op.offset, native::Comparison::resolve(*op)?);
+                match self.local(*name, &scope)? {
+                    Type::Integer(_) => (),
+                    Type::Secret => {
+                        return Err(name.property(
+                            "F1301",
+                            "confidentiality",
+                            "secret values cannot control a branch",
+                        ))
+                    }
+                    _ => return Err(name.error("guard requires an integer")),
+                }
+                self.block(module, caller, yes, scope.clone())?;
+                self.block(module, caller, no, scope)?;
+            }
+            Exit::Open {
+                name,
+                permit,
+                success,
+                failure,
+                ..
+            } => {
+                if !matches!(self.local(*permit,&scope)?,Type::Reference(r,BorrowKind::Shared) if r==FILE_READ)
+                {
+                    return Err(permit.property(
+                        "F1402",
+                        "authority",
+                        "Disk.open requires a shared FileRead authority for the target file",
+                    ));
+                }
+                let mut opened = scope.clone();
+                if opened
+                    .insert(name.text, (name.offset, Type::Resource(FILE_HANDLE)))
+                    .is_some()
+                {
+                    return Err(name.error("duplicate local or parameter"));
+                }
+                self.block(module, caller, success, opened)?;
+                self.block(module, caller, failure, scope)?;
+            }
+        }
+        Ok(())
+    }
+    fn expr(
+        &mut self,
+        module: usize,
+        caller: usize,
+        expr: &Expression<'a>,
+        scope: &Scope<'a>,
+    ) -> Result<Type<'a>, Diagnostic> {
+        let ty = match expr {
+            Expression::Atom(t) if t.kind == "number" => {
+                check_literal(expr)?;
+                Type::Integer(None)
+            }
+            Expression::Atom(t) => self.local(*t, scope)?,
+            Expression::Borrow(t, k) => match self.local(*t, scope)? {
+                Type::Resource(r) | Type::Reference(r, _) => Type::Reference(r, *k),
+                Type::Secret => {
+                    return Err(t.error("secret values cannot be borrowed in this prototype"))
+                }
+                _ => return Err(t.error("borrowing currently requires a linear resource")),
+            },
+            Expression::Binary(op, a, b) => {
+                self.arithmetic
+                    .insert(op.offset, native::Arithmetic::resolve(*op)?);
+                for operand in [a, b] {
+                    match self.expr(module, caller, operand, scope)? {
+                        Type::Integer(_) => (),
+                        Type::Secret => {
+                            return Err(operand.site().property(
+                                "F1301",
+                                "confidentiality",
+                                "secret values cannot be used in arithmetic",
+                            ))
+                        }
+                        _ => return Err(operand.site().error("arithmetic requires an integer")),
+                    }
+                }
+                Type::Integer(None)
+            }
+            Expression::Call(None, t, args) if t.text == "Unseen" => {
+                let [operand] = args.as_slice() else {
+                    return Err(t.error("Unseen expects one u16 argument"));
+                };
+                let actual = self.expr(module, caller, operand, scope)?;
+                if let Some(reason) = actual.base_mismatch(Type::Integer(None)) {
+                    return Err(operand
+                        .site()
+                        .error(format!("cannot wrap as Unseen<u16>: {reason}")));
+                }
+                Type::Secret
+            }
+            Expression::Call(q, t, args) => {
+                let m = match q {
+                    Some(alias) => *self.modules[module]
+                        .imports
+                        .get(alias.text)
+                        .ok_or_else(|| alias.error("module is not imported"))?,
+                    None => module,
+                };
+                let f = self.modules[m]
+                    .functions
+                    .get(t.text)
+                    .ok_or_else(|| t.error("unknown function"))?;
+                if q.is_some() && !f.public {
+                    return Err(t.error("imported function is private"));
+                }
+                let idx = self.indices[&f.name.offset];
+                self.calls.insert(t.offset, idx);
+                self.symbols.insert(t.offset, f.name.offset);
+                self.edges.push((caller, f.name.offset));
+                if args.len() != f.parameters.len() {
+                    return Err(t.error(format!(
+                        "expected {} arguments, got {}",
+                        f.parameters.len(),
+                        args.len()
+                    )));
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let actual = self.expr(module, caller, arg, scope)?;
+                    if let Some(reason) = actual.base_mismatch(self.functions[idx].parameters[i]) {
+                        let (name, ty) = f.parameters[i];
+                        return Err(actual.contract_error(
+                            arg.site(),
+                            self.functions[idx].parameters[i],
+                            format!("argument '{}' requires '{}': {reason}", name.text, ty),
+                            ty,
+                        ));
+                    }
+                }
+                self.functions[idx].result
+            }
+        };
+        self.types.insert(expr.site().offset, ty);
+        Ok(ty)
+    }
+}

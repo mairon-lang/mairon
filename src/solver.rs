@@ -6,13 +6,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub enum Premise<'a> {
-    Literal(u64),
-    Typed(Option<&'a Refinement<'a>>),
-}
-
-fn domain(ty: Option<&Refinement<'_>>) -> String {
-    let mut formula = String::from("(and (<= 0 x) (<= x 65535)");
+pub fn domain(ty: Option<&Refinement<'_>>, var: &str) -> String {
+    let mut formula = format!("(and (<= 0 {var}) (<= {var} 65535)");
     if let Some(ty) = ty {
         for (op, bound) in &ty.conditions {
             let symbol = match op.text {
@@ -24,77 +19,243 @@ fn domain(ty: Option<&Refinement<'_>>) -> String {
                 ">=" => ">=",
                 _ => unreachable!("parser validates comparisons"),
             };
-            formula.push_str(&format!(" ({symbol} x {bound})"));
+            formula.push_str(&format!(" ({symbol} {var} {bound})"));
         }
     }
     formula.push(')');
     formula
 }
 
-fn executable() -> Result<PathBuf, String> {
-    if let Some(path) = env::var_os("MAIRON_Z3") {
-        let path = PathBuf::from(path);
-        return path
-            .is_absolute()
-            .then_some(path)
-            .ok_or_else(|| "MAIRON_Z3 must be an absolute executable path".into());
+fn executable() -> Result<(PathBuf, std::fs::File), String> {
+    use sha2::{Digest, Sha256};
+    let path = PathBuf::from(
+        option_env!("FORGE_TRUSTED_Z3").ok_or("Forge was built without a trusted Z3 path")?,
+    );
+    let digest = option_env!("FORGE_TRUSTED_Z3_SHA256")
+        .ok_or("Forge was built without a trusted Z3 digest")?;
+    if !path.is_absolute() {
+        return Err("trusted Z3 must have an absolute path".into());
     }
-    let name = if cfg!(windows) { "z3.exe" } else { "z3" };
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute()).map(|dir| dir.join(name)).find(|path| path.is_file())
-        .ok_or_else(|| "Z3 unavailable\nhelp: install Z3 on PATH or set MAIRON_Z3 to its absolute executable path".into())
+    if env::var_os("MAIRON_Z3").is_some_and(|override_path| override_path != path.as_os_str()) {
+        return Err("untrusted runtime Z3 substitution".into());
+    }
+    let mut file = crate::staging::locked_file(&path, false)
+        .map_err(|e| format!("could not open trusted Z3: {e}"))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| format!("could not hash trusted Z3: {e}"))?;
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
+        return Err("trusted Z3 integrity check failed".into());
+    }
+    Ok((path, file))
 }
 
-fn query(script: &str) -> Result<String, String> {
-    let mut child = Command::new(executable()?)
-        .args(["-in", "-smt2", "-T:5"])
+#[cfg(windows)]
+fn solver_command(path: PathBuf) -> Command {
+    let mut command = Command::new(&path);
+    command.args(["-in", "-smt2", "-T:5", "-memory:256"]);
+    command.env_clear();
+    if let Some(parent) = path.parent() {
+        command.current_dir(parent);
+    }
+    command
+}
+
+// The worker owns the only job handle. Terminating it closes the job and
+// terminates every member even if Z3 has forked or kept its pipes open.
+#[cfg(windows)]
+pub fn worker() -> Result<(), String> {
+    use std::{
+        mem::{size_of, zeroed},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr,
+    };
+    use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
+    let (path, _authenticated_file) = executable()?;
+    // SAFETY: null selects default, non-inheritable security and an unnamed job.
+    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: raw is a new, valid handle exclusively owned by this worker.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: all fields in this Windows configuration structure accept zero.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.BasicLimitInformation.ActiveProcessLimit = 2;
+    limits.JobMemoryLimit = 384 * 1024 * 1024;
+    // SAFETY: the configuration pointer and length describe the live value;
+    // the job is owned and the pseudo-handle refers to this process.
+    unsafe {
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+            || AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0
+        {
+            return Err(format!(
+                "could not contain solver: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    // Keep ownership until process teardown. Dropping the last handle inside
+    // the worker would terminate the worker before it returns its exit status.
+    std::mem::forget(job);
+    let status = solver_command(path)
+        .status()
+        .map_err(|e| format!("could not start Z3: {e}"))?;
+    if !status.success() {
+        return Err(format!("Z3 failed ({status})"));
+    }
+    Ok(())
+}
+
+fn contained_command() -> Result<(Command, Option<std::fs::File>), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        cmd.arg("--internal-z3-worker");
+        Ok((cmd, None))
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        let (path, file) = executable()?;
+        let mut cmd = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        cmd.args(["-in", "-smt2", "-T:5", "-memory:256"])
+            .env_clear();
+        if let Some(dir) = path.parent() {
+            cmd.current_dir(dir);
+        }
+        crate::solver_linux::contain(&mut cmd);
+        Ok((cmd, Some(file)))
+    }
+    #[cfg(not(any(
+        windows,
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    {
+        Err("solver containment unavailable on this host".into())
+    }
+}
+
+fn query(budget: &crate::budget::Verification, script: &str) -> Result<String, String> {
+    let deadline = budget.charge(script.len())?;
+    let (mut command, _authenticated_file) = contained_command()?;
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start Z3: {e}"))?;
-    let write = child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(script.as_bytes());
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("could not read Z3 response: {e}"))?;
-    write.map_err(|e| format!("could not send proof obligation to Z3: {e}"))?;
-    if !output.status.success() {
+    use std::{
+        io::Read,
+        thread,
+        time::{Duration, Instant},
+    };
+    fn bounded(stream: impl Read) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        stream.take(8193).read_to_end(&mut bytes)?;
+        if bytes.len() > 8192 {
+            return Err(std::io::Error::other("solver output limit exceeded"));
+        }
+        Ok(bytes)
+    }
+
+    let mut input = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let bytes = script.as_bytes().to_owned();
+    let writer = thread::spawn(move || input.write_all(&bytes));
+    let out = thread::spawn(move || bounded(stdout));
+    let err = thread::spawn(move || bounded(stderr));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if writer.is_finished() && out.is_finished() && err.is_finished() => {
+                break status
+            }
+            Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match result {
+                    Err(e) => format!("could not supervise Z3: {e}"),
+                    _ => "external Z3 deadline exceeded".into(),
+                });
+            }
+        }
+    };
+    writer
+        .join()
+        .map_err(|_| "solver input worker failed")?
+        .map_err(|e| format!("solver input failed: {e}"))?;
+    let stdout = out
+        .join()
+        .map_err(|_| "solver output worker failed")?
+        .map_err(|e| e.to_string())?;
+    let stderr = err
+        .join()
+        .map_err(|_| "solver error worker failed")?
+        .map_err(|e| e.to_string())?;
+    if !status.success() || !stderr.is_empty() {
         return Err(format!(
-            "Z3 failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "Z3 failed ({status}): {}",
+            String::from_utf8_lossy(&stderr)
         ));
     }
-    String::from_utf8(output.stdout).map_err(|_| "invalid Z3 response encoding".into())
+    String::from_utf8(stdout).map_err(|_| "invalid Z3 response encoding".into())
 }
 
-pub fn counterexample(
-    value: &Premise<'_>,
-    target: Option<&Refinement<'_>>,
-) -> Result<Option<u64>, String> {
-    let premise = match value {
-        Premise::Literal(n) => format!("(= x {n})"),
-        Premise::Typed(ty) => domain(*ty),
-    };
-    let mut script = format!("(set-logic QF_LIA)\n(declare-const x Int)\n(assert {premise})\n(assert (not {}))\n(check-sat)\n", domain(target));
-    match query(&script)?.trim() {
+pub fn model(
+    budget: &crate::budget::Verification,
+    assertions: &str,
+    names: &[&str],
+) -> Result<Option<Vec<u64>>, String> {
+    let mut script = crate::budget::smt(format_args!(
+        "(set-logic QF_NIA)\n{assertions}\n(check-sat)\n"
+    ))?;
+    match query(budget, &script)?.trim() {
         "unsat" => return Ok(None),
         "sat" => (),
         status => return Err(format!("Z3 did not establish the proof: {status}")),
     }
     // Request a model only for satisfiable obligations. Z3 treats get-value
     // after unsat as a protocol error.
-    script.push_str("(get-value (x))\n");
-    let response = query(&script)?;
-    let compact: String = response.split_whitespace().collect();
-    compact
-        .strip_prefix("sat((x")
-        .and_then(|s| s.strip_suffix("))"))
-        .and_then(|n| n.parse::<u64>().ok())
-        .map(Some)
-        .ok_or_else(|| format!("invalid Z3 counterexample: {}", response.trim()))
+    script.push_str(&format!("(get-value ({}))\n", names.join(" ")));
+    let response = query(budget, &script)?;
+    let tokens = response.replace('(', " ( ").replace(')', " ) ");
+    let mut words = tokens.split_whitespace();
+    let invalid = || format!("invalid Z3 counterexample: {}", response.trim());
+    if words.next() != Some("sat") || words.next() != Some("(") {
+        return Err(invalid());
+    }
+    let mut values = Vec::new();
+    for name in names {
+        if words.next() != Some("(") || words.next() != Some(*name) {
+            return Err(invalid());
+        }
+        values.push(
+            words
+                .next()
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(invalid)?,
+        );
+        if words.next() != Some(")") {
+            return Err(invalid());
+        }
+    }
+    if words.next() != Some(")") || words.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(Some(values))
 }

@@ -5,19 +5,34 @@ pub struct Token<'a> {
     pub offset: usize,
     pub kind: &'static str,
     pub text: &'a str,
+    width: usize,
 }
 
 impl<'a> Token<'a> {
     pub fn error(self, msg: impl Into<String>) -> Diagnostic {
-        Diagnostic(self.offset, self.text.chars().count(), msg.into())
+        Diagnostic(self.offset, self.width, msg.into().into())
+    }
+    pub fn property(
+        self,
+        code: &'static str,
+        category: &'static str,
+        msg: impl Into<String>,
+    ) -> Diagnostic {
+        Diagnostic(
+            self.offset,
+            self.width,
+            crate::Message {
+                text: msg.into(),
+                code,
+                category,
+                details: None,
+            },
+        )
     }
     pub fn integer(self) -> Result<u64, Diagnostic> {
         self.text
             .parse()
             .map_err(|_| self.error("expected a decimal integer in the u64 literal range"))
-    }
-    pub fn name(self) -> &'a str {
-        self.text.strip_prefix("r#").unwrap_or(self.text)
     }
 }
 
@@ -31,7 +46,7 @@ fn starts_ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
 
-fn quoted_len(s: &str, delimiter: char) -> Result<usize, &'static str> {
+fn quoted_len(s: &str) -> Result<usize, &'static str> {
     let mut escaped = false;
     for (i, c) in s.char_indices().skip(1) {
         if c == '\n' || c == '\r' {
@@ -39,7 +54,7 @@ fn quoted_len(s: &str, delimiter: char) -> Result<usize, &'static str> {
         }
         if escaped {
             escaped = false;
-        } else if c == delimiter {
+        } else if c == '"' {
             return Ok(i + 1);
         } else if c == '\\' {
             escaped = true;
@@ -62,18 +77,13 @@ fn scan(s: &str) -> Result<(&'static str, usize), &'static str> {
             .map(|i| ("comment", i + 4))
             .ok_or("unterminated block comment");
     }
-    if let Some(name) = s.strip_prefix("r#") {
-        if !starts_ident(name) {
-            return Err("expected identifier after r#");
-        }
-        return Ok(("identifier", 2 + identifier_len(name)));
-    }
     if starts_ident(s) {
         let n = identifier_len(s);
         let kind = match &s[..n] {
-            "fn" | "let" | "mut" | "type" | "linear" | "resource" | "where" | "if" | "else"
-            | "match" | "return" | "for" | "in" | "while" | "true" | "false" | "shadow"
-            | "import" | "pub" | "struct" | "enum" | "trait" | "impl" => "keyword",
+            "function" | "export" | "import" | "type" | "linear" | "resource" | "bundle"
+            | "either" | "ability" | "grant" | "bind" | "start" | "show" | "lend" | "myself"
+            | "itself" | "where" | "if" | "else" | "match" | "return" | "for" | "in" | "while"
+            | "true" | "false" | "shadow" => "keyword",
             _ => "identifier",
         };
         return Ok((kind, n));
@@ -85,15 +95,25 @@ fn scan(s: &str) -> Result<(&'static str, usize), &'static str> {
         }
         return Ok(("number", n));
     }
-    if c == '"' || c == '\'' {
-        return Ok(("literal", quoted_len(s, c)?));
+    if c == '"' {
+        return Ok(("literal", quoted_len(s)?));
+    }
+    if let Some(body) = s.strip_prefix('\'') {
+        let length = identifier_len(body);
+        if !starts_ident(body) || !body[length..].starts_with('\'') {
+            return Err("single quotes must enclose one ASCII identifier");
+        }
+        if matches!(&body[..length], "myself" | "itself") {
+            return Err("myself and itself cannot be escaped as identifiers");
+        }
+        return Ok(("identifier", length + 2));
     }
     for op in ["->", "!=", "==", ">=", "<=", "&&", "||", "=>"] {
         if s.starts_with(op) {
             return Ok(("symbol", op.len()));
         }
     }
-    if "{}()[]:,.!?=+-*/%&|<>;".contains(c) {
+    if "{}()[]:,.!?=+-*/%|<>;".contains(c) {
         return Ok(("symbol", 1));
     }
     Err("unexpected character")
@@ -105,10 +125,12 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
     while offset < source.len() {
         let (kind, len) = scan(&source[offset..]).map_err(|e| Diagnostic(offset, 1, e.into()))?;
         if kind != "space" && kind != "comment" {
+            let spelling = &source[offset..offset + len];
             tokens.push(Token {
                 offset,
                 kind,
-                text: &source[offset..offset + len],
+                text: spelling.trim_matches('\''),
+                width: spelling.chars().count(),
             });
         }
         offset += len;
@@ -120,21 +142,49 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
 mod tests {
     use super::*;
     #[test]
-    fn comments_and_raw_identifiers() {
-        let tokens = lex("/* λ */ let r#shadow = 0.5 // end").unwrap();
+    fn comments_and_identifiers() {
+        let tokens = lex("/* λ */ bind shadow_state to 0.5 // end").unwrap();
         assert_eq!(
             tokens.iter().map(|t| (t.kind, t.text)).collect::<Vec<_>>(),
             [
-                ("keyword", "let"),
-                ("identifier", "r#shadow"),
-                ("symbol", "="),
+                ("keyword", "bind"),
+                ("identifier", "shadow_state"),
+                ("identifier", "to"),
                 ("number", "0.5")
             ]
         );
     }
     #[test]
+    fn keywords_and_escaped_identifiers_have_distinct_token_kinds() {
+        let keywords = "function export import type linear resource bundle either ability grant bind start show lend myself itself where if else match return for in while true false shadow";
+        assert!(lex(keywords).unwrap().iter().all(|t| t.kind == "keyword"));
+        let identifiers =
+            "fn pub let mut struct enum trait impl self Self to at 'function' 'shadow' 'start'";
+        let tokens = lex(identifiers).unwrap();
+        assert!(tokens.iter().all(|t| t.kind == "identifier"));
+        assert_eq!(
+            tokens[12..].iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["function", "shadow", "start"]
+        );
+        for source in ["'myself'", "'itself'"] {
+            assert!(lex(source)
+                .unwrap_err()
+                .2
+                .text
+                .contains("cannot be escaped"));
+        }
+        for source in ["'two words'", "'9name'", "''", "'open", "'na-me'", "'é'"] {
+            assert!(lex(source)
+                .unwrap_err()
+                .2
+                .text
+                .contains("one ASCII identifier"));
+        }
+    }
+
+    #[test]
     fn incomplete_tokens_fail() {
-        for s in ["r#", "/*", "\"abc", "@"] {
+        for s in ["r#", "r#shadow", "r#value", "/*", "\"abc", "@"] {
             assert!(lex(s).is_err());
         }
     }
