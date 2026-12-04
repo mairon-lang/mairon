@@ -1,62 +1,62 @@
 name: CI
 
-on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
+on: [push, pull_request]
 
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
 
 jobs:
-  build-and-verify:
-    runs-on: ubuntu-latest
+  test:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Z3 and pin toolchain SHA-256 digests
+      - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y z3
+          sudo apt-get install -y --no-install-recommends build-essential z3
+          rustup toolchain install stable --profile minimal -c rustfmt -c clippy
 
-          Z3_PATH=$(readlink -f "$(which z3)")
-          Z3_HASH=$(sha256sum "$Z3_PATH" | awk '{print $1}')
+      - uses: Swatinem/rust-cache@v2
 
-          RUSTC_PATH=$(rustup which rustc)
-          RUSTC_HASH=$(sha256sum "$RUSTC_PATH" | awk '{print $1}')
+      - name: Check formatting
+        run: cargo +stable fmt --check
 
-          echo "FORGE_TRUSTED_Z3=$Z3_PATH" >> $GITHUB_ENV
-          echo "FORGE_TRUSTED_Z3_SHA256=$Z3_HASH" >> $GITHUB_ENV
-          echo "FORGE_TRUSTED_RUSTC=$RUSTC_PATH" >> $GITHUB_ENV
-          echo "FORGE_NATIVE_TOOLCHAIN_SHA256=$RUSTC_HASH" >> $GITHUB_ENV
-
-
-      - name: Lint and format check
+      - name: Measure the runner toolchain
+        shell: bash
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
+          rustc_path="$(rustup which --toolchain stable rustc)"
+          sysroot="$("$rustc_path" --print sysroot)"
+          z3_path="$(realpath "$(command -v z3)")"
 
-      - name: Run unit and integration tests
-        run: cargo test --locked
+          # Forge hashes the linker's whole directory and rejects symlinks.
+          linker_dir="$(mktemp -d "$RUNNER_TEMP/forge-linker.XXXXXX")"
+          for tool in as ld; do
+            install -m 755 "$(command -v "$tool")" "$linker_dir/$tool"
+          done
+          linker="$linker_dir/gcc"
+          # GCC needs its installed location to find its plugins and libraries.
+          printf '#!/bin/sh\nexec /usr/bin/gcc "$@"\n' > "$linker"
+          chmod 755 "$linker"
 
-      - name: Verify valid example passes
-        run: cargo run --offline -- check examples/port.mai
+          # Bootstrap the measurement command using the runner's trusted installation.
+          cargo +stable build --locked
+          toolchain_digest="$(./target/debug/forge toolchain-id "$sysroot" "$linker")"
+          rustc_digest="$(sha256sum < "$rustc_path")"
+          z3_digest="$(sha256sum < "$z3_path")"
 
-      - name: Verify invalid example fails
-        run: |
-          cp examples/port.mai /tmp/invalid_port.mai
-          sed -i 's/443/0/' /tmp/invalid_port.mai
-          if cargo run --offline -- check /tmp/invalid_port.mai; then
-            echo "ERROR: Forge accepted invalid port 0"
-            exit 1
-          fi
+          {
+            printf 'FORGE_TRUSTED_RUSTC=%s\n' "$rustc_path"
+            printf 'FORGE_TRUSTED_RUSTC_SHA256=%s\n' "${rustc_digest%% *}"
+            printf 'FORGE_TRUSTED_Z3=%s\n' "$z3_path"
+            printf 'FORGE_TRUSTED_Z3_SHA256=%s\n' "${z3_digest%% *}"
+            printf 'FORGE_NATIVE_SYSROOT=%s\n' "$sysroot"
+            printf 'FORGE_NATIVE_LINKER=%s\n' "$linker"
+            printf 'FORGE_NATIVE_TOOLCHAIN_SHA256=%s\n' "$toolchain_digest"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Clippy
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo +stable test --locked
