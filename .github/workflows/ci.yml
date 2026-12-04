@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Z3 and pin SHA-256
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          Z3_PATH=$(which z3)
+          Z3_HASH=$(sha256sum "$Z3_PATH" | awk '{print $1}')
+          echo "FORGE_TRUSTED_Z3=$Z3_PATH" >> $GITHUB_ENV
+          echo "FORGE_TRUSTED_Z3_SHA256=$Z3_HASH" >> $GITHUB_ENV
+
+      - name: Lint and format check
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --locked
+
+      - name: Verify valid example passes
+        run: cargo run --offline -- check examples/port.mai
+
+      - name: Verify invalid example fails
+        run: |
+          cp examples/port.mai /tmp/invalid_port.mai
+          sed -i 's/443/0/' /tmp/invalid_port.mai
+          if cargo run --offline -- check /tmp/invalid_port.mai; then
+            echo "ERROR: Forge accepted invalid port 0"
+            exit 1
+          fi
