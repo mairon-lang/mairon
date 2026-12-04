@@ -24,14 +24,22 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Z3 and pin SHA-256
+      - name: Install Z3 and pin toolchain SHA-256 digests
         run: |
           sudo apt-get update
           sudo apt-get install -y z3
-          Z3_PATH=$(which z3)
+
+          Z3_PATH=$(readlink -f "$(which z3)")
           Z3_HASH=$(sha256sum "$Z3_PATH" | awk '{print $1}')
+
+          RUSTC_PATH=$(rustup which rustc)
+          RUSTC_HASH=$(sha256sum "$RUSTC_PATH" | awk '{print $1}')
+
           echo "FORGE_TRUSTED_Z3=$Z3_PATH" >> $GITHUB_ENV
           echo "FORGE_TRUSTED_Z3_SHA256=$Z3_HASH" >> $GITHUB_ENV
+          echo "FORGE_TRUSTED_RUSTC=$RUSTC_PATH" >> $GITHUB_ENV
+          echo "FORGE_NATIVE_TOOLCHAIN_SHA256=$RUSTC_HASH" >> $GITHUB_ENV
+
 
       - name: Lint and format check
         run: |
