@@ -5,15 +5,27 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
-Use `forge build main.mai -o program.exe` for the native pure integer subset. The entry file needs `function main() -> u16`. The executable prints that value as a decimal line. Build requires the distributor-pinned Rust compiler, sysroot, linker and SDK library directories. Report an integrity failure to the toolchain distributor. Use a new output path.
+Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons and both conditional arms. A public entry takes no arguments, returns `u16` and prints that value as a decimal line. Choose a new output path with `-o` when needed.
 
 Use single quotes to escape a keyword as a name, such as `'shadow'`. `myself` and `itself` are reserved even when quoted. Use `bind name to expression` for immutable locals and `start name at expression` for mutable locals. `to` and `at` also work as ordinary names.
 
-Wrap a public `u16` with `Unseen(value)`. Pass or return it as `Unseen<u16>` or `Secret<u16>`. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations.
+Wrap a public `u16` or `bool` with `Unseen(value)`. A comparison with either operand protected yields `Unseen<bool>`. Keep the result protected. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations.
 
 ```mairon
-function preserve(key: Unseen<u16>) -> Secret<u16> { return key }
+function acquire(input: UnseenSource<u16>) -> Unseen<u16> { return UnseenSource.read(input) }
+function matches(key: Unseen<u16>, candidate: u16) -> Unseen<bool> { return key == candidate }
+function preserve(key: Unseen<u16>) -> Unseen<u16> { return key }
 function wrap(value: u16) -> Unseen<u16> { return preserve(Unseen(value)) }
+```
+
+For a hosted native entry, consume the input once. After acquisition you may move the live protected binding or compare it with a public literal of the same kind. End with a public integer literal. The protected result is discarded. Direct launch exits with an error. A trusted host supplies the designated input and authorized executable identity.
+
+```mairon
+function main(input: UnseenSource<u16>) -> u16 {
+    bind credential to UnseenSource.read(input)
+    bind matches to credential == 7
+    return 0
+}
 ```
 
 Use `import helper` to load a sibling `helper.mai`. Declare callable exports with `export function` and call them as `helper.run()`. Run `forge check` on the entry file to check the full import graph. The caller needs every capability declared in the imported function's signature.
@@ -33,7 +45,7 @@ function probe(permit: show FileRead) -> u16 ! {Disk} {
 }
 ```
 
-An immutable local can hold an arithmetic expression or a call result. A guard compares an integer name with a decimal literal. Forge carries the condition into the true arm and its inverse into the false arm, including through immutable aliases.
+An immutable local can hold an arithmetic expression or a call result. Use a public `bool` expression as the guard. Use `true` and `false` as Boolean literals. Compare integers directly, and use `==` or `!=` for Booleans. Forge carries the condition into the true arm and its inverse into the false arm, including through immutable aliases.
 
 ```mairon
 function divide_or_zero(amount: u16, divisor: u16) -> u16 {
@@ -93,9 +105,15 @@ Read [the grammar](references/grammar.md) for supported argument forms and capab
 A declared refinement must admit at least one value of its underlying u16 type.
 
 Forge checks the resolved call graph across modules. The current finite computation subset admits acyclic calls with a maximum static depth of 64 functions. Persistent execution and recursive termination proofs remain planned.
-`forge --json check file.mai` emits JSON diagnostics on stderr. Source errors include path, one-based line and column, byte offset and width, message and help. Use the exit status to decide whether verification succeeded.
+`forge --json check file.mai` emits a verification record on stdout on success, including trusted sites, source digests and static call bounds. On failure it emits JSON diagnostics on stderr. Source errors include path, one-based line and column, byte offset and width, message and help. Use the exit status to decide whether verification succeeded.
+
+To recheck just the call bounds, save the successful JSON record and run `forge verify-calls file.mai record.json` against the same source paths. Report this outcome as verification of source call bounds. Use the full checker for types, refinements, effects and ownership.
+
+Use `forge verify-intervals file.mai record.json` to replay the straight-line arithmetic and return-refinement evidence. Inspect `interval_evidence.proved` and `uncovered` before reporting coverage. Return intervals assume the function's parameter contracts. The `listed-intervals-verified` outcome applies only to the listed claims. Use `forge check` for full source validity.
 Forge also bounds total function invocations from each possible entry to one million. The static upper bound counts repeated calls and conservatively includes both arms of conditionals. It measures function invocations, not wall-clock time or memory.
 `forge --json build file.mai -o program` emits one unsigned JSON build record on success. Its module list uses zero-based import targets. Keep the record alongside the executable when tracking build inputs.
 
 In JSON errors, use the code and category to identify the failed check. The optional details object carries expected and actual types for contract errors or concrete operands for failing arithmetic. Solver containment requires Windows or supported Linux. A missing containment backend prevents solver-backed checking.
+
+On success, `return_flows` reports each function's result confidentiality and possible dependence on arguments, external state, and trusted return refinements. A public result can still depend on external state. Range validation establishes only the checked predicate.
 `forge --json check` reports `verified` or `verified-with-trusted-assumptions` on stdout and lists the trusted sites. Report that distinction when presenting results. Compilation budgets apply across the project. Every expression literal must fit u16 even in an unreachable arm.

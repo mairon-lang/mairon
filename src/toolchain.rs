@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-use crate::backend::file_digest;
+use crate::bootstrap::file_digest;
 
 fn field(hash: &mut Sha256, value: &[u8]) {
     hash.update((value.len() as u64).to_le_bytes());

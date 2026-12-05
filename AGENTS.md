@@ -6,7 +6,7 @@ Work from the directory containing `Cargo.toml`. Build with `cargo build --offli
 
 ## Governing language vision
 
-Read `VISION.md` before planning or implementing changes. It defines Mairon's long-term direction and mandatory design principles. Read `SPEC.md` for precise language semantics, the current supported subset and documented implementation boundaries. Use both documents when making architectural decisions; a planned capability in the vision is not evidence that it is implemented.
+**Read `VISION.md` before planning or implementing changes.** It defines Mairon's long-term direction and mandatory design principles. Read `SPEC.md` for precise language semantics, the current supported subset and documented implementation boundaries. Use both documents when making architectural decisions; a planned capability in the vision is not evidence that it is implemented.
 
 - Preserve the universal security model. Do not introduce security profiles, ordinary verification bypasses, unchecked fallbacks, or flags that weaken mandatory protections.
 - Reject unsupported or unproven behavior, unless mandatory sound runtime enforcement establishes the required property. Prefer secure-by-construction representations and APIs over warnings or author discipline.
@@ -18,7 +18,7 @@ Read `VISION.md` before planning or implementing changes. It defines Mairon's lo
 
 ## Documentation responsibilities
 
-Keep each of the five principal Markdown documents focused on its intended audience and purpose:
+Keep each principal documentation file focused on its intended audience and purpose:
 
 | File | Purpose |
 | --- | --- |
@@ -26,15 +26,33 @@ Keep each of the five principal Markdown documents focused on its intended audie
 | `SPEC.md` | The authoritative technical description of Mairon as it exists today: supported syntax, semantics, verification guarantees, implementation boundaries and current limitations. Clearly distinguish supported behavior from anything not yet implemented. |
 | `VISION.md` | The long-term destination and governing design principles: what Mairon is intended to become. Maintainer-owned and strictly read-only for coding agents. Not a progress tracker or implementation specification. |
 | `AGENTS.md` | Instructions for agents working on the repository: development workflow, architectural constraints, testing requirements and documentation responsibilities. Not a language tutorial or a duplicate of the specification. |
+| `CONTRIBUTING.md` | Guidelines for human contributors. Intended strictly for human contributors; coding agents should ignore this file; do not treat it as agent instructions or duplicate `AGENTS.md` rules here. |
 | `skills/mairon-lang/SKILL.md` | Practical authoring instructions for agents writing Mairon programs: supported syntax, safe idioms, runnable examples and CLI usage. Teach only actual supported behavior; move extensive reference material into linked `references/` files. |
 
 Place new information in the document that owns it. Link to authoritative details rather than repeating them. Keep the README short, approachable and focused on the value of the language; do not turn it into a changelog, technical specification or internal development report. Update documentation only when its own purpose requires a change, and never modify `VISION.md`.
 
 ## Backward compatibility during language development
 
-Mairon is experimental. Breaking changes to the language and Forge CLI are welcome when they improve safety, correctness, or clarity. Replace superseded behavior directly and update affected code, tests, examples, and documentation in the same change. Do not add compatibility shims or deprecation periods; prioritize a clean codebase.
+Mairon is experimental. Breaking changes to the language and Forge CLI are welcome when they improve safety, correctness, or clarity. Replace superseded behavior directly and update affected code, tests, examples, and documentation in the same change. Do not add compatibility shims or deprecation periods; **prioritize a clean codebase.**
 
 Keep this policy until the maintainers explicitly adopt a stability policy. The earliest point to reconsider is after Mairon can compile its own compiler and building it no longer requires Rust.
+
+## Platform and architecture parity
+
+Windows and Linux are equally supported, first-class platforms. No supported platform is secondary.
+
+- Implement new features, security mechanisms, bug fixes and architectural changes across all applicable supported platforms within the same development milestone.
+- A feature is not complete until its functionality, semantics and security guarantees have been validated across all applicable supported platforms and processor architectures.
+- Share compiler, backend, verification and runtime infrastructure wherever technically possible. Isolate platform-specific and processor-specific behavior behind clearly defined interfaces.
+- Do not duplicate common security logic in platform-specific implementations when it can be implemented and maintained centrally.
+- Platform-specific and processor-specific implementations must follow the same language semantics, security principles and mandatory verification requirements.
+- Never weaken a security guarantee to accommodate a particular operating system or processor architecture.
+- Differences in instruction sets, executable formats, calling conventions and operating-system interfaces must remain implementation details rather than differences in language behavior.
+- Run the relevant regression and security tests on every affected supported target. Do not claim platform parity when execution or verification remains untested.
+
+These requirements apply equally to future supported operating systems and processor architectures. Introducing a new target must not require duplicating the language's fundamental semantics or security architecture.
+
+Prefer shared infrastructure over short-term platform-specific solutions, even when establishing the shared architecture requires additional initial development effort.
 
 ## Keep the authoring skill current
 

@@ -2,7 +2,7 @@ use super::{Type, VerifiedProject};
 use crate::{lexer::Token, parser, Diagnostic};
 
 // Only this child of the verifier constructs a native program. Its expressions
-// have one value type (public u16), and all operands refer to resolved IDs.
+// have public scalar types, and all name operands refer to resolved IDs.
 pub struct Program {
     entry: usize,
     functions: Vec<Function>,
@@ -14,18 +14,51 @@ impl Program {
     pub fn functions(&self) -> &[Function] {
         &self.functions
     }
+
+    pub fn entry_expression(&self) -> Option<&Expr> {
+        let [function] = self.functions() else {
+            return None;
+        };
+        if function.id != self.entry
+            || !function.parameters.is_empty()
+            || !function.body.bindings.is_empty()
+        {
+            return None;
+        }
+        match &function.body.exit {
+            Exit::Return(expr) => Some(expr),
+            _ => None,
+        }
+    }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Scalar {
+    Word,
+    Bool,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Function {
     pub id: usize,
-    pub parameters: Vec<usize>,
+    pub parameters: Vec<(usize, Scalar)>,
+    pub result: Scalar,
     pub body: Block,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Block {
     pub bindings: Vec<(usize, Expr)>,
     pub exit: Exit,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Exit {
     Return(Expr),
+    When {
+        condition: Expr,
+        yes: Box<Block>,
+        no: Box<Block>,
+    },
     If {
         local: usize,
         comparison: Comparison,
@@ -34,13 +67,18 @@ pub enum Exit {
         no: Box<Block>,
     },
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Expr {
     Constant(u16),
+    Bool(bool),
+    Compare(Comparison, Box<Expr>, Box<Expr>),
     Local(usize),
     Call(usize, Vec<Expr>),
     Binary(Arithmetic, Box<Expr>, Box<Expr>),
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Arithmetic {
     Add,
     Subtract,
@@ -48,7 +86,8 @@ pub enum Arithmetic {
     Divide,
     Remainder,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Comparison {
     Equal,
     Unequal,
@@ -58,7 +97,121 @@ pub enum Comparison {
     GreaterEqual,
 }
 
+pub struct CredentialEntry {
+    result: u16,
+    steps: Vec<ProtectedStep>,
+}
+/// Each step consumes the sole live protected value. Comparisons are total;
+/// their protected result is never released by the hosted return rule.
+#[derive(Clone, Copy)]
+pub enum ProtectedStep {
+    Move(Scalar),
+    Compare(Scalar, Comparison),
+}
+impl ProtectedStep {
+    pub fn evidence(self) -> u8 {
+        match self {
+            Self::Move(Scalar::Word) => 1,
+            Self::Move(Scalar::Bool) => 2,
+            Self::Compare(ty, op) => {
+                let base = match ty {
+                    Scalar::Word => 16,
+                    Scalar::Bool => 32,
+                };
+                base + match op {
+                    Comparison::Equal => 0,
+                    Comparison::Unequal => 1,
+                    Comparison::Less => 2,
+                    Comparison::LessEqual => 3,
+                    Comparison::Greater => 4,
+                    Comparison::GreaterEqual => 5,
+                }
+            }
+        }
+    }
+}
+impl CredentialEntry {
+    pub fn result(&self) -> u16 {
+        self.result
+    }
+    pub fn steps(&self) -> &[ProtectedStep] {
+        &self.steps
+    }
+}
+
 impl VerifiedProject<'_> {
+    /// Recognize the one supported protected entry *after* source admission,
+    /// type checking and ownership verification. Other cases follow the
+    /// rejecting projection. The argument must resolve to this grant.
+    pub fn credential_entry(&self) -> Option<CredentialEntry> {
+        let [function] = self.typed.functions.as_slice() else {
+            return None;
+        };
+        let [Type::Resource(source)] = function.parameters.as_slice() else {
+            return None;
+        };
+        if *source != super::UNSEEN_WORD_SOURCE
+            || !function.entry
+            || !function.syntax.effects.is_empty()
+            || !matches!(function.result, Type::Integer(None))
+        {
+            return None;
+        }
+        let [parser::Statement::Bind {
+            name: first,
+            value: parser::Expression::Acquire(_, arg),
+            ..
+        }, rest @ ..] = function.syntax.body.statements.as_slice()
+        else {
+            return None;
+        };
+        let parser::Expression::Atom(token) = arg.as_ref() else {
+            return None;
+        };
+        if self.resolved(*token).ok()? != function.syntax.parameters[0].0.offset {
+            return None;
+        }
+        let parser::Exit::Return(parser::Expression::Atom(value)) = &function.syntax.body.exit
+        else {
+            return None;
+        };
+        if value.kind != "number" {
+            return None;
+        }
+        let mut current = first.offset;
+        let mut ty = Scalar::Word;
+        let mut steps = Vec::new();
+        if rest.len() > 1024 {
+            return None;
+        }
+        for stmt in rest {
+            let parser::Statement::Bind { name, value, .. } = stmt else {
+                return None;
+            };
+            let live = |e: &parser::Expression| matches!(e,parser::Expression::Atom(t) if self.typed.symbols.get(&t.offset)==Some(&current));
+            let literal = |e: &parser::Expression| matches!(e,parser::Expression::Atom(t) if match ty {Scalar::Word=>t.kind=="number",Scalar::Bool=>t.boolean()});
+            if live(value) {
+                steps.push(ProtectedStep::Move(ty));
+            } else if let parser::Expression::Binary(op, a, b) = value {
+                let comparison = *self.typed.comparisons.get(&op.offset)?;
+                if !(live(a) && literal(b) || live(b) && literal(a)) {
+                    return None;
+                }
+                // The rule is parametric in the public literal and operand
+                // order. Both orders are total for the admitted scalar types.
+                steps.push(ProtectedStep::Compare(ty, comparison));
+                ty = Scalar::Bool;
+            } else {
+                return None;
+            }
+            current = name.offset;
+        }
+        Some(CredentialEntry {
+            result: u16::try_from(value.integer().ok()?).ok()?,
+            steps,
+        })
+    }
+
     pub fn native(&self) -> Result<Program, Diagnostic> {
         let entry = self
             .typed
@@ -68,6 +221,13 @@ impl VerifiedProject<'_> {
             .ok_or_else(|| {
                 Diagnostic(0, 1, "native builds require function main() -> u16".into())
             })?;
+        if entry
+            .parameters
+            .iter()
+            .any(|ty| matches!(ty,Type::Resource(r) if *r==super::UNSEEN_WORD_SOURCE))
+        {
+            return Err(entry.syntax.name.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return"));
+        }
         if !entry.parameters.is_empty() || !matches!(entry.result, Type::Integer(None)) {
             return Err(entry
                 .syntax
@@ -79,30 +239,28 @@ impl VerifiedProject<'_> {
             if let Some(effect) = f.syntax.effects.first() {
                 return Err(effect.error("native builds currently support only pure functions"));
             }
-            for ty in f.parameters.iter().chain(std::iter::once(&f.result)) {
-                match ty {
-                    Type::Integer(_) => (),
-                    Type::Secret => {
-                        return Err(f.syntax.name.error(
-                            "native secret handling requires backend support for zeroization",
-                        ))
-                    }
-                    _ => {
-                        return Err(f
-                            .syntax
-                            .name
-                            .error("native builds currently support only public integer types"))
-                    }
-                }
-            }
+            let scalar = |ty: &Type| match ty {
+                Type::Integer(_) => Ok(Scalar::Word),
+                Type::Bool => Ok(Scalar::Bool),
+                Type::Secret | Type::SecretBool => Err(f
+                    .syntax
+                    .name
+                    .error("native secret handling requires backend support for zeroization")),
+                _ => Err(f
+                    .syntax
+                    .name
+                    .error("native builds currently support only pure public scalars")),
+            };
             functions.push(Function {
                 id: f.syntax.name.offset,
                 parameters: f
                     .syntax
                     .parameters
                     .iter()
-                    .map(|(name, _)| name.offset)
-                    .collect(),
+                    .zip(&f.parameters)
+                    .map(|((name, _), ty)| Ok((name.offset, scalar(ty)?)))
+                    .collect::<Result<_, Diagnostic>>()?,
+                result: scalar(&f.result)?,
                 body: self.native_block(&f.syntax.body)?,
             });
         }
@@ -134,6 +292,11 @@ impl VerifiedProject<'_> {
         }
         let exit = match &block.exit {
             parser::Exit::Return(value) => Exit::Return(self.native_expr(value)?),
+            parser::Exit::When { condition, yes, no } => Exit::When {
+                condition: self.native_expr(condition)?,
+                yes: Box::new(self.native_block(yes)?),
+                no: Box::new(self.native_block(no)?),
+            },
             parser::Exit::If {
                 name,
                 op,
@@ -159,11 +322,20 @@ impl VerifiedProject<'_> {
 
     fn native_expr(&self, expr: &parser::Expression<'_>) -> Result<Expr, Diagnostic> {
         use parser::Expression::*;
+        if matches!(
+            self.typed.types.get(&expr.site().offset),
+            Some(Type::Secret | Type::SecretBool)
+        ) {
+            return Err(expr
+                .site()
+                .error("native secret handling requires backend support for zeroization"));
+        }
         Ok(match expr {
             Atom(t) if t.kind == "number" => Expr::Constant(
                 u16::try_from(t.integer()?)
                     .map_err(|_| t.error("native integer literal must fit u16"))?,
             ),
+            Atom(t) if t.boolean() => Expr::Bool(t.text == "true"),
             Atom(t) => Expr::Local(self.resolved(*t)?),
             Call(None, t, _) if t.text == "Unseen" => {
                 return Err(
@@ -176,7 +348,13 @@ impl VerifiedProject<'_> {
                     .map(|arg| self.native_expr(arg))
                     .collect::<Result<_, _>>()?,
             ),
+            Acquire(t,_)=>return Err(t.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return")),
             Borrow(t, _) => return Err(t.error("native borrows are unsupported")),
+            Binary(op, a, b) if op.comparison() => Expr::Compare(
+                self.typed.comparisons[&op.offset],
+                Box::new(self.native_expr(a)?),
+                Box::new(self.native_expr(b)?),
+            ),
             Binary(op, a, b) => Expr::Binary(
                 self.typed.arithmetic[&op.offset],
                 Box::new(self.native_expr(a)?),

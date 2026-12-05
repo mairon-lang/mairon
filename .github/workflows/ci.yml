@@ -1,0 +1,62 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential z3
+          rustup toolchain install stable --profile minimal -c rustfmt -c clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo +stable fmt --check
+
+      - name: Measure the runner toolchain
+        shell: bash
+        run: |
+          rustc_path="$(rustup which --toolchain stable rustc)"
+          sysroot="$("$rustc_path" --print sysroot)"
+          z3_path="$(realpath "$(command -v z3)")"
+
+          # Forge hashes the linker's whole directory and rejects symlinks.
+          linker_dir="$(mktemp -d "$RUNNER_TEMP/forge-linker.XXXXXX")"
+          for tool in as ld; do
+            install -m 755 "$(command -v "$tool")" "$linker_dir/$tool"
+          done
+          linker="$linker_dir/gcc"
+          # GCC needs its installed location to find its plugins and libraries.
+          printf '#!/bin/sh\nexec /usr/bin/gcc "$@"\n' > "$linker"
+          chmod 755 "$linker"
+
+          # Bootstrap the measurement command using the runner's trusted installation.
+          cargo +stable build --locked
+          toolchain_digest="$(./target/debug/forge toolchain-id "$sysroot" "$linker")"
+          rustc_digest="$(sha256sum < "$rustc_path")"
+          z3_digest="$(sha256sum < "$z3_path")"
+
+          {
+            printf 'FORGE_TRUSTED_RUSTC=%s\n' "$rustc_path"
+            printf 'FORGE_TRUSTED_RUSTC_SHA256=%s\n' "${rustc_digest%% *}"
+            printf 'FORGE_TRUSTED_Z3=%s\n' "$z3_path"
+            printf 'FORGE_TRUSTED_Z3_SHA256=%s\n' "${z3_digest%% *}"
+            printf 'FORGE_NATIVE_SYSROOT=%s\n' "$sysroot"
+            printf 'FORGE_NATIVE_LINKER=%s\n' "$linker"
+            printf 'FORGE_NATIVE_TOOLCHAIN_SHA256=%s\n' "$toolchain_digest"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Clippy
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo +stable test --locked

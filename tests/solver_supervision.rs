@@ -148,4 +148,29 @@ fn main() {
     reject("integrity check failed");
     fs::remove_file(&fake).unwrap();
     reject("could not open trusted Z3");
+    let checked = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["--json", "check"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let certificate = dir.join("record.json");
+    fs::write(&certificate, checked.stdout).unwrap();
+    let replay = Command::new(&binary)
+        .args(["--json", "verify-intervals"])
+        .arg(&input)
+        .arg(&certificate)
+        .output()
+        .unwrap();
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(record["outcome"], "listed-intervals-verified");
 }

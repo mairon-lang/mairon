@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) struct TypedProject<'a> {
+    pub bounds: HashMap<usize, (usize, usize)>,
+    pub sites: Vec<(usize, usize, usize)>,
     pub functions: Vec<TypedFunction<'a>>,
     pub symbols: HashMap<usize, usize>,
     pub calls: HashMap<usize, usize>,
@@ -64,8 +66,28 @@ impl<'a> TypedProject<'a> {
                 resolver.block(i, f.name.offset, &f.body, scope)?;
             }
         }
-        check_call_limits(programs, resolver.edges)?;
+        let sites = evidence::check_sites(
+            programs,
+            imports,
+            &functions,
+            &resolver.calls,
+            &resolver.symbols,
+        )?;
+        let bounds = check_call_limits(programs, resolver.edges)?;
+        let source_edges = sites
+            .iter()
+            .map(|&(_, caller, callee)| (caller, callee))
+            .collect::<Vec<_>>();
+        if !valid_call_bounds(&bounds, &source_edges) {
+            return Err(Diagnostic(
+                0,
+                1,
+                "call bounds disagree with admitted syntax".into(),
+            ));
+        }
         Ok(Self {
+            bounds,
+            sites,
             symbols: resolver.symbols,
             calls: resolver.calls,
             arithmetic: resolver.arithmetic,
@@ -135,6 +157,21 @@ impl<'a> Resolver<'a, '_> {
                     ));
                 }
             }
+            Exit::When { condition, yes, no } => {
+                match self.expr(module, caller, condition, &scope)? {
+                    Type::Bool => (),
+                    Type::SecretBool | Type::Secret => {
+                        return Err(condition.site().property(
+                            "F1301",
+                            "confidentiality",
+                            "secret values cannot control a branch",
+                        ))
+                    }
+                    _ => return Err(condition.site().error("guard requires a public bool")),
+                };
+                self.block(module, caller, yes, scope.clone())?;
+                self.block(module, caller, no, scope)?;
+            }
             Exit::If {
                 name, op, yes, no, ..
             } => {
@@ -142,7 +179,7 @@ impl<'a> Resolver<'a, '_> {
                     .insert(op.offset, native::Comparison::resolve(*op)?);
                 match self.local(*name, &scope)? {
                     Type::Integer(_) => (),
-                    Type::Secret => {
+                    Type::Secret | Type::SecretBool => {
                         return Err(name.property(
                             "F1301",
                             "confidentiality",
@@ -190,25 +227,54 @@ impl<'a> Resolver<'a, '_> {
         scope: &Scope<'a>,
     ) -> Result<Type<'a>, Diagnostic> {
         let ty = match expr {
+            Expression::Atom(t) if t.boolean() => Type::Bool,
             Expression::Atom(t) if t.kind == "number" => {
                 check_literal(expr)?;
                 Type::Integer(None)
             }
             Expression::Atom(t) => self.local(*t, scope)?,
+            Expression::Acquire(t, arg) => {
+                let ty = self.expr(module, caller, arg, scope)?;
+                if !matches!(ty,Type::Resource(r) if r==UNSEEN_WORD_SOURCE) {
+                    return Err(t.error("UnseenSource.read requires an owned UnseenSource<u16>"));
+                }
+                Type::Secret
+            }
             Expression::Borrow(t, k) => match self.local(*t, scope)? {
+                Type::Resource(r) if r == UNSEEN_WORD_SOURCE => {
+                    return Err(t.error("UnseenSource must be owned"))
+                }
                 Type::Resource(r) | Type::Reference(r, _) => Type::Reference(r, *k),
-                Type::Secret => {
+                Type::Secret | Type::SecretBool => {
                     return Err(t.error("secret values cannot be borrowed in this prototype"))
                 }
                 _ => return Err(t.error("borrowing currently requires a linear resource")),
             },
+            Expression::Binary(op, a, b) if op.comparison() => {
+                let lhs = self.expr(module, caller, a, scope)?;
+                let rhs = self.expr(module, caller, b, scope)?;
+                match (lhs,rhs) {
+                    (Type::Integer(_) | Type::Secret,Type::Integer(_) | Type::Secret) => (),
+                    (Type::Bool | Type::SecretBool, Type::Bool | Type::SecretBool) if matches!(op.text,"==" | "!=") => (),
+                    _=>return Err(op.error("comparison requires compatible scalar types; Booleans support equality and inequality")),
+                }
+                self.comparisons
+                    .insert(op.offset, native::Comparison::resolve(*op)?);
+                if matches!(lhs, Type::Secret | Type::SecretBool)
+                    || matches!(rhs, Type::Secret | Type::SecretBool)
+                {
+                    Type::SecretBool
+                } else {
+                    Type::Bool
+                }
+            }
             Expression::Binary(op, a, b) => {
                 self.arithmetic
                     .insert(op.offset, native::Arithmetic::resolve(*op)?);
                 for operand in [a, b] {
                     match self.expr(module, caller, operand, scope)? {
                         Type::Integer(_) => (),
-                        Type::Secret => {
+                        Type::Secret | Type::SecretBool => {
                             return Err(operand.site().property(
                                 "F1301",
                                 "confidentiality",
@@ -225,12 +291,16 @@ impl<'a> Resolver<'a, '_> {
                     return Err(t.error("Unseen expects one u16 argument"));
                 };
                 let actual = self.expr(module, caller, operand, scope)?;
-                if let Some(reason) = actual.base_mismatch(Type::Integer(None)) {
-                    return Err(operand
-                        .site()
-                        .error(format!("cannot wrap as Unseen<u16>: {reason}")));
+                if matches!(actual, Type::Bool) {
+                    Type::SecretBool
+                } else {
+                    if let Some(reason) = actual.base_mismatch(Type::Integer(None)) {
+                        return Err(operand
+                            .site()
+                            .error(format!("cannot wrap as Unseen<u16>: {reason}")));
+                    }
+                    Type::Secret
                 }
-                Type::Secret
             }
             Expression::Call(q, t, args) => {
                 let m = match q {

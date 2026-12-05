@@ -1,96 +1,6 @@
-use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Program};
-use std::{
-    env, fs,
-    io::Write as _,
-    path::{Path, PathBuf},
-    process::{self, Stdio},
-};
+use std::{env, fs, io::Write as _, path::Path, process::Stdio};
 
-pub struct GeneratedSource(String);
-
-pub fn lower(program: &Program) -> GeneratedSource {
-    let mut out = String::from("#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables)]\n");
-    for f in program.functions() {
-        let params = f
-            .parameters
-            .iter()
-            .map(|id| format!("v{id}: u16"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!("fn f{}({params}) -> u16 {{\n", f.id));
-        emit_block(&mut out, &f.body);
-        out.push_str("}\n");
-    }
-    out.push_str(&format!(
-        "fn main() {{ println!(\"{{}}\", f{}()); }}\n",
-        program.entry()
-    ));
-    GeneratedSource(out)
-}
-
-fn emit_block(out: &mut String, block: &Block) {
-    for (id, value) in &block.bindings {
-        out.push_str(&format!("let v{id} = {};\n", expression(value)));
-    }
-    match &block.exit {
-        Exit::Return(value) => out.push_str(&expression(value)),
-        Exit::If {
-            local,
-            comparison,
-            bound,
-            yes,
-            no,
-        } => {
-            let op = match comparison {
-                Comparison::Equal => "==",
-                Comparison::Unequal => "!=",
-                Comparison::Less => "<",
-                Comparison::LessEqual => "<=",
-                Comparison::Greater => ">",
-                Comparison::GreaterEqual => ">=",
-            };
-            out.push_str(&format!("if u64::from(v{local}) {op} {bound}u64 {{\n"));
-            emit_block(out, yes);
-            out.push_str("} else {\n");
-            emit_block(out, no);
-            out.push('}');
-        }
-    }
-    out.push('\n');
-}
-
-fn expression(expr: &Expr) -> String {
-    match expr {
-        Expr::Constant(n) => format!("{n}u16"),
-        Expr::Local(id) => format!("v{id}"),
-        Expr::Call(id, args) => format!(
-            "f{id}({})",
-            args.iter().map(expression).collect::<Vec<_>>().join(", ")
-        ),
-        Expr::Binary(op, a, b) => {
-            let method = match op {
-                Arithmetic::Add => "checked_add",
-                Arithmetic::Subtract => "checked_sub",
-                Arithmetic::Multiply => "checked_mul",
-                Arithmetic::Divide => "checked_div",
-                Arithmetic::Remainder => "checked_rem",
-            };
-            format!(
-                "({}).{method}({}).expect(\"verified Mairon arithmetic\")",
-                expression(a),
-                expression(b)
-            )
-        }
-    }
-}
-
-struct Staging(PathBuf);
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::{council::CheckedRust, staging::Staging};
 
 pub fn file_digest(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
@@ -102,22 +12,12 @@ pub fn file_digest(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub fn compile(source: &GeneratedSource, output: &Path) -> Result<serde_json::Value, String> {
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let staging = (0..100)
-        .find_map(|index| {
-            let path = parent.join(format!(".forge-{}-{index}", process::id()));
-            match crate::staging::create(&path) {
-                Ok(()) => Some(Ok(Staging(path))),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .ok_or("could not allocate a build staging directory")?
-        .map_err(|error| format!("could not create build staging directory: {error}"))?;
+pub fn compile(source: &CheckedRust, output: &Path) -> Result<serde_json::Value, String> {
+    compile_bootstrap(source.text(), output)
+}
+
+fn compile_bootstrap(source: &str, output: &Path) -> Result<serde_json::Value, String> {
+    let staging = Staging::new(output)?;
     let staging_dir = staging.0.canonicalize().map_err(|e| e.to_string())?;
     let binary = staging_dir.join(format!("program{}", env::consts::EXE_SUFFIX));
     use sha2::{Digest, Sha256};
@@ -161,7 +61,7 @@ pub fn compile(source: &GeneratedSource, output: &Path) -> Result<serde_json::Va
     };
     let mut input = compiler.stdin.take().expect("piped stdin");
     let errors = compiler.stderr.take().expect("piped stderr");
-    let bytes = source.0.clone();
+    let bytes = source.to_owned();
     let writer = thread::spawn(move || input.write_all(bytes.as_bytes()));
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -213,8 +113,10 @@ pub fn compile(source: &GeneratedSource, output: &Path) -> Result<serde_json::Va
     std::io::copy(&mut artifact, &mut artifact_hash).map_err(|e| e.to_string())?;
     let record = serde_json::json!({
         "schema": "forge.native-build.v1",
+        "pipeline": "rust-bootstrap",
+        "validation_boundary": "generated-rust-source",
         "artifact_sha256": format!("{:x}",artifact_hash.finalize()),
-        "generated_rust_sha256": format!("{:x}", Sha256::digest(source.0.as_bytes())),
+        "generated_rust_sha256": format!("{:x}", Sha256::digest(source.as_bytes())),
         "forge_sha256": file_digest(&forge_path)?,
         "rustc_sha256": rustc_identity,
         "native_toolchain_sha256": toolchain_identity,
@@ -229,6 +131,7 @@ pub fn compile(source: &GeneratedSource, output: &Path) -> Result<serde_json::Va
 #[cfg(all(test, target_os = "linux"))]
 mod differential {
     use super::*;
+    use crate::shaper::lower;
     use std::collections::HashMap;
     #[derive(Clone, Copy)]
     enum Operation {
@@ -316,18 +219,32 @@ mod differential {
             &crate::project::AdmittedProject::untrusted_fixture(&programs, &imports).unwrap(),
         )
         .unwrap();
-        let mut rust = lower(&verified.native().unwrap());
-        rust.0.truncate(rust.0.rfind("fn main()").unwrap());
-        rust.0.push_str("fn main(){ for n in 0..=u16::MAX {");
-        for f in &programs[0].functions[..cases.len()] {
-            rust.0
-                .push_str(&format!("println!(\"{{}}\",f{}(n));", f.name.offset));
+        let native = verified.native().unwrap();
+        let mut rust = crate::council::check_rust(&native, lower(&native))
+            .unwrap()
+            .text()
+            .to_owned();
+        for (from, to) in [
+            ("checked_add", "checked_sub"),
+            (" <= ", " < "),
+            ("65534u64", "65535u64"),
+            ("fn main()", "fn other()"),
+        ] {
+            let changed = rust.replacen(from, to, 1);
+            assert_ne!(changed, rust);
+            assert!(crate::council::check_rust(&native, changed).is_err());
         }
-        rust.0.push_str("}}");
-        let dir = env::temp_dir().join(format!("forge-exhaustive-{}", process::id()));
+        assert!(crate::council::check_rust(&native, format!("{}fn extra() {{}}", rust)).is_err());
+        rust.truncate(rust.rfind("fn main()").unwrap());
+        rust.push_str("fn main(){ for n in 0..=u16::MAX {");
+        for f in &programs[0].functions[..cases.len()] {
+            rust.push_str(&format!("println!(\"{{}}\",f{}(n));", f.name.offset));
+        }
+        rust.push_str("}}");
+        let dir = env::temp_dir().join(format!("forge-exhaustive-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let output = dir.join("program");
-        compile(&rust, &output).unwrap();
+        compile_bootstrap(&rust, &output).unwrap();
         let result = std::process::Command::new(output).output().unwrap();
         fs::remove_dir_all(dir).unwrap();
         assert!(result.status.success());

@@ -1,4 +1,4 @@
-use crate::{backend, check, lexer, parser, render, Diagnostic, Report};
+use crate::{check, lexer, parser, render, shaper, Diagnostic, Report};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -151,12 +151,13 @@ impl Source {
     }
 }
 
-pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Result<(), Report> {
+type Imports = Vec<HashMap<String, usize>>;
+
+fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
     let path = entry
         .canonicalize()
         .map_err(|error| format!("{}: {error}", entry.display()))?;
     let root = path.parent().ok_or("entry must be a file")?.to_owned();
-    let approvals = read_approvals(&root, config)?;
     if !path.is_file() {
         return Err(format!("{}: entry must be a file", path.display()).into());
     }
@@ -206,6 +207,49 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         }
         imports.push(aliases);
     }
+    Ok((sources, imports))
+}
+
+fn module_manifest(sources: &[Source], imports: &Imports) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    sources.iter().zip(imports).map(|(s, imports)|
+        serde_json::json!({"path":s.path.to_string_lossy(),"start":s.start,"sha256":format!("{:x}", Sha256::digest(s.text.as_bytes())),"imports":imports})
+    ).collect()
+}
+
+pub fn verify_record(
+    entry: &Path,
+    certificate: &Path,
+    intervals: bool,
+) -> Result<serde_json::Value, Report> {
+    let (sources, imports) = load_sources(entry)?;
+    let path = certificate.canonicalize().map_err(|e| e.to_string())?;
+    if !path.is_file() {
+        return Err("certificate must be a regular file".into());
+    }
+    let bytes = read_snapshot(&path, 32 * 1024 * 1024).map_err(|e| e.to_string())?;
+    let record: serde_json::Value = serde_json::from_str(&bytes).map_err(|e| e.to_string())?;
+    if record["schema"] != "forge.check.v1"
+        || record["modules"] != module_manifest(&sources, &imports)
+    {
+        return Err("certificate schema or source manifest mismatch".into());
+    }
+    let programs = sources
+        .iter()
+        .map(Source::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::council::replay(&programs, &imports, &record, intervals, |error| {
+        let index = sources.partition_point(|source| source.start <= error.0) - 1;
+        sources[index].render(error)
+    })
+}
+
+pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Result<(), Report> {
+    let (sources, imports) = load_sources(entry)?;
+    let approvals = read_approvals(
+        sources[0].path.parent().ok_or("missing entry directory")?,
+        config,
+    )?;
     let programs = sources
         .iter()
         .map(Source::parse)
@@ -237,7 +281,6 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         check::check(&AdmittedProject::new(&programs, &imports, &approved).map_err(report)?)
             .map_err(report)?;
     if let Some(output) = output {
-        let generated = backend::lower(&verified.native().map_err(report)?);
         use sha2::{Digest, Sha256};
         let modules: Vec<_> = sources
             .iter()
@@ -250,7 +293,11 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
                 })
             })
             .collect();
-        let mut record = backend::compile(&generated, output)?;
+        let mut record = if let Some(entry) = verified.credential_entry() {
+            build_credential(&entry, output)?
+        } else {
+            build_native(&verified.native().map_err(report)?, output)?
+        };
         record["modules"] = modules.into();
         if crate::json_errors() {
             println!("{record}");
@@ -271,12 +318,137 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         }
     }
     if output.is_none() && crate::json_errors() {
+        let modules = module_manifest(&sources, &imports);
+        let intervals = crate::council::interval_evidence(&programs).map_err(report)?;
         println!(
             "{}",
-            serde_json::json!({"schema":"forge.check.v1","outcome":if sites.is_empty() {"verified"}else{"verified-with-trusted-assumptions"},"trusted_operations":sites})
+            serde_json::json!({"schema":"forge.check.v1","outcome":if sites.is_empty() {"verified"}else{"verified-with-trusted-assumptions"},"trusted_operations":sites,"modules":modules,"call_evidence":verified.call_evidence(),"return_flows":verified.return_flows(),"interval_evidence":intervals})
         );
     }
     Ok(())
+}
+
+fn build_credential(
+    entry: &check::native::CredentialEntry,
+    output: &Path,
+) -> Result<serde_json::Value, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    if !cfg!(all(
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    )) {
+        return Err("unsupported protected host target".into());
+    }
+    let staging = crate::staging::Staging::new(output)?;
+    let path = staging.0.join("program");
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o700);
+    }
+    let bytes = shaper::image::credential(entry, cfg!(windows));
+    options
+        .open(&path)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| e.to_string())?;
+    let file = crate::staging::locked_file(&path, true).map_err(|e| e.to_string())?;
+    let measured = crate::council::inscription::read(&file)?;
+    let (checked, steps) = crate::council::credential::replay(&measured)?;
+    if checked.result() != entry.result()
+        || checked.windows() != cfg!(windows)
+        || checked.entry().is_empty()
+        || !steps
+            .iter()
+            .copied()
+            .eq(entry.steps().iter().map(|step| step.evidence()))
+    {
+        return Err("hosted artifact disagrees with admitted entry".into());
+    }
+    crate::staging::publish(&file, &path, output).map_err(|e| e.to_string())?;
+    Ok(
+        serde_json::json!({"schema":"forge.native-build.v1","pipeline":"shaper","verification":"hosted-read-discard","validation_boundary":"hosted-x86-64","artifact_sha256":format!("{:x}",Sha256::digest(&measured))}),
+    )
+}
+
+fn build_native(
+    native: &check::native::Program,
+    output: &Path,
+) -> Result<serde_json::Value, String> {
+    if cfg!(all(
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    )) {
+        if let Some(expr) = native.entry_expression() {
+            let mut proof = Vec::new();
+            if let Some(value) = shaper::constant_expression(expr, &mut proof)? {
+                crate::council::inscription::match_expression(expr, &proof)?;
+                let expected = crate::council::inscription::replay_expression(&proof)?;
+                let checked =
+                    crate::council::check_word(expected, &shaper::load_public_result(value))?;
+                let rule = if matches!(expr, check::native::Expr::Constant(_)) {
+                    proof.clear();
+                    crate::council::inscription::Rule::Literal
+                } else {
+                    crate::council::inscription::Rule::Arithmetic
+                };
+                return publish_literal(&checked, &proof, rule, output);
+            }
+        }
+        let proof = crate::council::public::subject(native)?;
+        let result = crate::council::public::replay(&proof)?;
+        let word = crate::council::check_word(result, &shaper::load_public_result(result))?;
+        return publish_literal(
+            &word,
+            &proof,
+            crate::council::inscription::Rule::PublicProgram,
+            output,
+        );
+    }
+    let generated = crate::council::check_rust(native, shaper::lower(native))?;
+    crate::bootstrap::compile(&generated, output)
+}
+
+fn publish_literal(
+    word: &crate::council::CheckedWord,
+    proof: &[u8],
+    rule: crate::council::inscription::Rule,
+    output: &Path,
+) -> Result<serde_json::Value, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, Write};
+    let staging = crate::staging::Staging::new(output)?;
+    let path = staging.0.join("program");
+    {
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true).read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        let mut file = options.open(&path).map_err(|e| e.to_string())?;
+        file.write_all(&shaper::image::literal(word.value(), cfg!(windows)))
+            .map_err(|e| e.to_string())?;
+        file.rewind().map_err(|e| e.to_string())?;
+        crate::council::inscription::append(&mut file, word, proof, rule)?;
+    }
+    let file = crate::staging::locked_file(&path, true).map_err(|e| e.to_string())?;
+    let bytes = crate::council::inscription::read(&file)?;
+    let claim = crate::council::inscription::replay(&bytes)?;
+    if claim.rule != rule
+        || claim.value != word.value()
+        || claim.proof != proof
+        || claim.windows != cfg!(windows)
+    {
+        return Err("Inscription does not establish the admitted literal entry".into());
+    }
+    let record = serde_json::json!({"schema":"forge.native-build.v1","pipeline":"shaper","validation_boundary":"x86-64-literal-program","verification":rule.name(),"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))});
+    crate::staging::publish(&file, &path, output)
+        .map_err(|e| format!("could not publish {}: {e}", output.display()))?;
+    Ok(record)
 }
 
 fn approval_identity(
@@ -383,8 +555,41 @@ mod tests {
                 .unwrap();
         fs::write(&path, "function main() -> u16 { return 19 }").unwrap();
         let output = dir.join(format!("snapshot{}", std::env::consts::EXE_SUFFIX));
-        let code = backend::lower(&verified.native().unwrap());
-        backend::compile(&code, &output).unwrap();
+        let native = verified.native().unwrap();
+        let record = build_native(&native, &output).unwrap();
+        if cfg!(all(
+            target_arch = "x86_64",
+            any(windows, target_os = "linux")
+        )) {
+            assert_eq!(record["validation_boundary"], "x86-64-literal-program");
+            let word = crate::council::check_literal_entry(&native, &shaper::load_public_result(7))
+                .unwrap();
+            let mut image = fs::read(&output).unwrap();
+            let at = crate::council::linked::check(&image, &word).unwrap();
+            let claim = crate::council::inscription::replay(&image).unwrap();
+            assert_eq!(claim.value, 7);
+            assert_eq!(claim.windows, cfg!(windows));
+            let end = image.len();
+            assert!(crate::council::inscription::replay(&image[..end - 56]).is_err());
+            for index in [0, at, at + 5, end - 56, end - 1] {
+                image[index] ^= 1;
+                assert!(crate::council::inscription::replay(&image).is_err());
+                image[index] ^= 1;
+            }
+            // Even with a fresh digest, the literal claim must match the leaf.
+            let mut altered = image.clone();
+            altered[end - 42] ^= 1;
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(&altered[..end - 32]);
+            altered[end - 32..].copy_from_slice(&digest);
+            assert!(crate::council::inscription::replay(&altered).is_err());
+            for index in at..at + 6 {
+                image[index] ^= 1;
+                assert!(crate::council::linked::check(&image, &word).is_err());
+                image[index] ^= 1;
+            }
+            assert!(crate::council::linked::check(&image[..at + 5], &word).is_err());
+        }
         let run = std::process::Command::new(&output).output().unwrap();
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "7");

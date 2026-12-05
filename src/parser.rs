@@ -81,6 +81,11 @@ pub enum Exit<'a> {
         success: Box<Block<'a>>,
         failure: Box<Block<'a>>,
     },
+    When {
+        condition: Expression<'a>,
+        yes: Box<Block<'a>>,
+        no: Box<Block<'a>>,
+    },
     If {
         name: Token<'a>,
         op: Token<'a>,
@@ -94,6 +99,7 @@ pub enum Exit<'a> {
 pub enum Expression<'a> {
     Atom(Token<'a>),
     Borrow(Token<'a>, BorrowKind),
+    Acquire(Token<'a>, Box<Expression<'a>>),
     Call(Option<Token<'a>>, Token<'a>, Vec<Expression<'a>>),
     Binary(Token<'a>, Box<Expression<'a>>, Box<Expression<'a>>),
 }
@@ -207,7 +213,7 @@ impl<'a> Parser<'a> {
         borrow: Option<BorrowKind>,
     ) -> Result<SignatureType<'a>, Diagnostic> {
         let name = self.name()?;
-        let inner = if matches!(name.text, "Unseen" | "Secret") {
+        let inner = if matches!(name.text, "Unseen" | "UnseenSource") {
             self.symbol("<")?;
             let inner = self.name()?;
             self.symbol(">")?;
@@ -299,18 +305,24 @@ impl<'a> Parser<'a> {
                 failure,
             })
         } else {
-            let name = self.name()?;
-            let (op, bound) = self.comparison()?;
+            let condition = self.expression(0, 0)?;
             let yes = Box::new(self.block(depth + 1)?);
             self.symbol("else")?;
             let no = Box::new(self.block(depth + 1)?);
-            Ok(Exit::If {
-                name,
-                op,
-                bound,
-                yes,
-                no,
-            })
+            if let Expression::Binary(op, lhs, rhs) = &condition {
+                if let (Expression::Atom(name), Expression::Atom(bound)) = (&**lhs, &**rhs) {
+                    if op.comparison() && name.kind == "identifier" && bound.kind == "number" {
+                        return Ok(Exit::If {
+                            name: *name,
+                            op: *op,
+                            bound: bound.integer()?,
+                            yes,
+                            no,
+                        });
+                    }
+                }
+            }
+            Ok(Exit::When { condition, yes, no })
         }
     }
 
@@ -362,7 +374,17 @@ impl<'a> Parser<'a> {
                     }
                     self.symbol(")")?;
                 }
-                (Expression::Call(module, t, args), height)
+                if module.is_some_and(|m| m.text == "UnseenSource") {
+                    if t.text != "read" {
+                        return Err(t.error("unknown UnseenSource operation"));
+                    }
+                    let [arg]: [Expression; 1] = args
+                        .try_into()
+                        .map_err(|_| t.error("UnseenSource.read requires one owned source"))?;
+                    (Expression::Acquire(t, Box::new(arg)), height)
+                } else {
+                    (Expression::Call(module, t, args), height)
+                }
             } else {
                 (Expression::Atom(t), 1)
             }
@@ -370,8 +392,9 @@ impl<'a> Parser<'a> {
 
         while let Some(&op) = self.tokens.peek() {
             let precedence = match op.text {
-                "+" | "-" => 1,
-                "*" | "/" | "%" => 2,
+                _ if op.comparison() => 1,
+                "+" | "-" => 2,
+                "*" | "/" | "%" => 3,
                 _ => break,
             };
             if precedence < minimum {
@@ -400,7 +423,7 @@ impl<'a> Parser<'a> {
 
     fn atom(&mut self) -> Result<Token<'a>, Diagnostic> {
         let token = self.expect("integer or identifier", |t| {
-            matches!(t.kind, "number" | "identifier")
+            matches!(t.kind, "number" | "identifier") || t.boolean()
         })?;
         if token.kind == "number" {
             token.integer()?;

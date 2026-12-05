@@ -1,0 +1,112 @@
+//! One closed hosted ABI. The OS entry fails without a host. The separately
+//! measured leaf receives an owned, nonempty protected page and its public
+//! extent in the platform C ABI. It never loads a byte from that page.
+use sha2::{Digest, Sha256};
+
+const HEADER: usize = 24;
+const FOOTER: usize = HEADER + 32;
+// Versioned obligation sequence: consume host grant; read exactly one u16 to
+// locked storage; clear full extent; return public word. No payload field.
+pub const CONTRACT: &[u8] = b"MAIHOST\x01\x01\x02\x03\x04";
+
+pub struct Checked<'a> {
+    windows: bool,
+    result: u16,
+    entry: &'a [u8],
+}
+
+impl Checked<'_> {
+    pub fn windows(&self) -> bool {
+        self.windows
+    }
+    pub fn result(&self) -> u16 {
+        self.result
+    }
+    pub fn entry(&self) -> &[u8] {
+        self.entry
+    }
+}
+pub fn replay(bytes: &[u8]) -> Result<(Checked<'_>, &[u8]), String> {
+    let base = bytes
+        .len()
+        .checked_sub(FOOTER)
+        .ok_or("missing hosted Inscription")?;
+    let header = &bytes[base..base + HEADER];
+    if &header[..12] != b"MAIINSCR\x01\x01\x01\x04" || header[13] != 3 {
+        return Err("unsupported hosted Inscription".into());
+    }
+    let windows = match header[12] {
+        1 => true,
+        2 => false,
+        _ => return Err("unsupported hosted target".into()),
+    };
+    let length = if windows { 2048usize } else { 8198usize };
+    let pad = length.next_multiple_of(4096);
+    if base < pad + CONTRACT.len()
+        || base > pad + CONTRACT.len() + 1024
+        || header[16..] != (length as u64).to_le_bytes()
+        || !bytes[pad..base].starts_with(CONTRACT)
+        || bytes[length..pad].iter().any(|b| *b != 0)
+    {
+        return Err("invalid hosted evidence layout".into());
+    }
+    if Sha256::digest(&bytes[..base + HEADER])[..] != bytes[base + HEADER..] {
+        return Err("hosted Inscription digest mismatch".into());
+    }
+    // A word is the sole live slot after acquisition. A move consumes and
+    // transfers it; a total comparison consumes it and yields a protected
+    // Boolean. The terminal rule destroys the final slot in either state.
+    let steps = &bytes[pad + CONTRACT.len()..base];
+    let mut boolean = false;
+    for &step in steps {
+        match (boolean, step) {
+            (false, 1) | (true, 2) => (),
+            (false, 16..=21) | (true, 32..=33) => boolean = true,
+            _ => return Err("invalid protected lifetime derivation".into()),
+        }
+    }
+    let result = u16::from_le_bytes(header[14..16].try_into().unwrap());
+    let image = &bytes[..length];
+    let shape = super::layout::check(image, windows, true)?;
+    let (start, size, leaf) = (shape.start, shape.size, shape.leaf);
+    let startup = &image[start..start + size];
+    // Check OS entry instructions, including the relative address of the
+    // approved ExitProcess IAT slot. A hostless process cannot reach the leaf.
+    let denial: &[u8] = if windows {
+        &[
+            0x48, 0x83, 0xec, 72, 0xb9, 1, 0, 0, 0, 0xff, 0x15, 0x61, 0x20, 0, 0, 0x0f, 0x0b,
+        ]
+    } else {
+        &[0xbf, 1, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]
+    };
+    if !startup.starts_with(denial)
+        || startup[denial.len()..32]
+            .iter()
+            .chain(&startup[49..])
+            .any(|b| *b != 0xcc)
+        || image[leaf..leaf + 6] != [0xcc; 6]
+    {
+        return Err("invalid hostless entry or hosted code padding".into());
+    }
+    let entry = &startup[32..49];
+    // The erasure rule ends in RET. Here its loop falls through to a public
+    // immediate and then RET. The two fragments touch disjoint state.
+    let mut wipe = [0u8; 12];
+    wipe[..11].copy_from_slice(&entry[..11]);
+    wipe[11] = 0xc3;
+    if !super::erase::page_wipe(&wipe, windows)
+        || entry[11] != 0xb8
+        || entry[12..14] != result.to_le_bytes()
+        || entry[14..] != [0, 0, 0xc3]
+    {
+        return Err("invalid hosted erasure or public return".into());
+    }
+    Ok((
+        Checked {
+            windows,
+            result,
+            entry,
+        },
+        steps,
+    ))
+}

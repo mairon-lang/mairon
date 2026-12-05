@@ -10,6 +10,10 @@ use std::collections::{HashMap, HashSet};
 
 // A missing refinement represents the complete primitive u16 domain.
 type Domain<'a> = Option<&'a Refinement<'a>>;
+const UNSEEN_WORD_SOURCE: Resource<'static> = Resource {
+    name: "UnseenSource<u16>",
+    declaration: None,
+};
 const FILE_READ: Resource<'static> = Resource {
     name: "FileRead",
     declaration: None,
@@ -28,6 +32,8 @@ struct Resource<'a> {
 #[derive(Clone, Copy)]
 enum Type<'a> {
     Integer(Domain<'a>),
+    Bool,
+    SecretBool,
     Secret,
 
     Resource(Resource<'a>),
@@ -84,6 +90,9 @@ fn inhabited(ty: &Refinement<'_>) -> bool {
                 .filter(|n| (lower..end).contains(n))
                 .count() as u128
 }
+mod evidence;
+pub(crate) use evidence::verify_call_record;
+mod flow;
 pub mod native;
 mod typed;
 
@@ -97,9 +106,22 @@ struct TypedFunction<'a> {
 pub struct VerifiedProject<'a> {
     typed: typed::TypedProject<'a>,
     trusted: Vec<Token<'a>>,
+    flows: HashMap<usize, flow::Origins>,
 }
 
 impl<'a> VerifiedProject<'a> {
+    pub fn return_flows(&self) -> serde_json::Value {
+        self.typed.functions.iter().map(|f| {
+            let id = f.syntax.name.offset;
+            let origins = self.flows[&id];
+            (id.to_string(), serde_json::json!({"secret":matches!(f.result, Type::Secret | Type::SecretBool),
+                "may_depend_on_arguments":origins.arguments,"may_depend_on_external_state":origins.external,
+                "may_depend_on_trusted_refinement":origins.assumption}))
+        }).collect()
+    }
+    pub fn call_evidence(&self) -> serde_json::Value {
+        serde_json::json!({"bounds":self.typed.bounds,"sites":self.typed.sites})
+    }
     pub fn trusted_sites(&self) -> &[Token<'a>] {
         &self.trusted
     }
@@ -155,13 +177,18 @@ pub fn check<'a>(
         }
         checker.block(function, &f.body, state)?;
     }
-    Ok(VerifiedProject { typed, trusted })
+    let flows = flow::summaries(&typed);
+    Ok(VerifiedProject {
+        typed,
+        trusted,
+        flows,
+    })
 }
 
 fn check_call_limits(
     programs: &[Program<'_>],
     edges: Vec<(usize, usize)>,
-) -> Result<(), Diagnostic> {
+) -> Result<HashMap<usize, (usize, usize)>, Diagnostic> {
     let mut incoming = HashMap::new();
     let mut outgoing = HashMap::<usize, Vec<usize>>::new();
     let functions: Vec<_> = programs
@@ -172,7 +199,7 @@ fn check_call_limits(
     for f in &functions {
         incoming.insert(f.offset, 0usize);
     }
-    for (caller, callee) in edges {
+    for &(caller, callee) in &edges {
         outgoing.entry(caller).or_default().push(callee);
         *incoming.get_mut(&callee).expect("resolved callee") += 1;
     }
@@ -196,7 +223,7 @@ fn check_call_limits(
             }
         }
     }
-    for f in functions {
+    for f in &functions {
         if incoming[&f.offset] != 0 {
             return Err(f.property(
                 "F1501",
@@ -236,12 +263,70 @@ fn check_call_limits(
         }
         calls.insert(caller, total);
     }
-    Ok(())
+    let bounds: HashMap<_, _> = functions
+        .iter()
+        .map(|f| {
+            (
+                f.offset,
+                (depth.get(&f.offset).copied().unwrap_or(1), calls[&f.offset]),
+            )
+        })
+        .collect();
+    if !valid_call_bounds(&bounds, &edges) {
+        return Err(Diagnostic(
+            0,
+            1,
+            "invalid static call-bound evidence".into(),
+        ));
+    }
+    Ok(bounds)
+}
+
+// Check local inequalities against the resolver's original call sites. Strictly
+// increasing frame ranks rule out cycles. Each caller pays for itself and
+// every callee invocation, including repeated calls to the same declaration.
+fn valid_call_bounds(bounds: &HashMap<usize, (usize, usize)>, edges: &[(usize, usize)]) -> bool {
+    let mut remaining = HashMap::with_capacity(bounds.len());
+    for (&id, &(rank, cost)) in bounds {
+        if !(1..=64).contains(&rank) || !(1..=1_000_000).contains(&cost) {
+            return false;
+        }
+        remaining.insert(id, cost - 1);
+    }
+    for &(caller, callee) in edges {
+        let (Some(&(rank, _)), Some(&(next, cost))) = (bounds.get(&caller), bounds.get(&callee))
+        else {
+            return false;
+        };
+        let available = remaining.get_mut(&caller).expect("validated caller");
+        if rank >= next || cost > *available {
+            return false;
+        }
+        *available -= cost;
+    }
+    true
+}
+
+#[cfg(test)]
+mod call_bound_tests {
+    use super::*;
+
+    #[test]
+    fn checks_rank_and_cost_for_each_resolved_call_site() {
+        let bounds = HashMap::from([(0, (1, 3)), (1, (2, 1))]);
+        assert!(valid_call_bounds(&bounds, &[(0, 1), (0, 1)]));
+        assert!(!valid_call_bounds(&bounds, &[(0, 1); 3]));
+        assert!(!valid_call_bounds(&bounds, &[(0, 0)]));
+        assert!(!valid_call_bounds(&bounds, &[(0, 2)]));
+        for invalid in [(0, 1), (65, 1), (1, 0), (1, 1_000_001)] {
+            assert!(!valid_call_bounds(&HashMap::from([(0, invalid)]), &[]));
+        }
+    }
 }
 fn shadow_sites<'a>(block: &Block<'a>, sites: &mut Vec<Token<'a>>) {
     match &block.exit {
         Exit::Shadow(site, _) => sites.push(*site),
-        Exit::If { yes, no, .. } => {
+        Exit::If { yes, no, .. } | Exit::When { yes, no, .. } => {
             shadow_sites(yes, sites);
             shadow_sites(no, sites);
         }
@@ -260,11 +345,12 @@ fn collect<'a>(
 ) -> Result<Module<'a>, Diagnostic> {
     let mut types = HashMap::from([
         ("u16", Type::Integer(None)),
+        ("bool", Type::Bool),
         (FILE_HANDLE.name, Type::Resource(FILE_HANDLE)),
         (FILE_READ.name, Type::Resource(FILE_READ)),
     ]);
     for resource in &program.resources {
-        if matches!(resource.text, "Unseen" | "Secret") {
+        if matches!(resource.text, "Unseen" | "UnseenSource") {
             return Err(resource.error("reserved secret type name"));
         }
         if types
@@ -281,7 +367,7 @@ fn collect<'a>(
         }
     }
     for ty in &program.types {
-        if matches!(ty.name.text, "Unseen" | "Secret") {
+        if matches!(ty.name.text, "Unseen" | "UnseenSource") {
             return Err(ty.name.error("reserved secret type name"));
         }
         if ty.base.text != "u16" {
@@ -303,6 +389,9 @@ fn collect<'a>(
     }
     let mut functions = HashMap::new();
     for f in &program.functions {
+        if f.name.text == "UnseenSource" {
+            return Err(f.name.error("UnseenSource is a host-issued capability"));
+        }
         if f.name.text == "Unseen" {
             return Err(f.name.error("Unseen is a built-in constructor"));
         }
@@ -330,6 +419,8 @@ fn collect<'a>(
 #[derive(Clone)]
 enum Value<'a> {
     Integer(String),
+    Bool(String),
+    SecretBool,
     Secret,
     Resource(Resource<'a>),
     Reference(Resource<'a>, BorrowKind),
@@ -345,12 +436,16 @@ impl Type<'_> {
     ) -> Diagnostic {
         let (code, category) = match (self, expected) {
             (Self::Integer(_), Type::Integer(_)) => ("F1104", "refinement"),
-            (Self::Secret, _) | (_, Type::Secret) => ("F1302", "confidentiality"),
+            (Self::Secret | Self::SecretBool, _) | (_, Type::Secret | Type::SecretBool) => {
+                ("F1302", "confidentiality")
+            }
             _ => ("F1203", "ownership"),
         };
         let actual = match self {
             Self::Integer(_) => "u16".into(),
             Self::Secret => "Unseen<u16>".into(),
+            Self::Bool => "bool".into(),
+            Self::SecretBool => "Unseen<bool>".into(),
             Self::Resource(r) => r.name.into(),
             Self::Reference(r, k) => format!("{}{}", k.prefix(), r.name),
         };
@@ -360,11 +455,19 @@ impl Type<'_> {
     }
     fn base_mismatch(self, ty: Type<'_>) -> Option<String> {
         match (self, ty) {
-            (Type::Secret, Type::Secret) => None,
-            (Type::Secret, _) => Some("secret value cannot become a public value".into()),
-            (_, Type::Secret) => {
-                Some("expected a secret value, use Unseen(value) to wrap a u16".into())
+            (Type::Secret, Type::Secret)
+            | (Type::Bool, Type::Bool)
+            | (Type::SecretBool, Type::SecretBool) => None,
+            (Type::SecretBool, Type::Secret) | (Type::Secret, Type::SecretBool) => {
+                Some("protected scalar types differ".into())
             }
+            (Type::Secret | Type::SecretBool, _) => {
+                Some("secret value cannot become a public value".into())
+            }
+            (_, Type::Secret | Type::SecretBool) => Some(
+                "expected a secret value, use Unseen(value) with the matching public scalar type"
+                    .into(),
+            ),
             (Type::Reference(a, m), Type::Reference(b, k)) if a == b && m == k => None,
             (_, Type::Reference(b, BorrowKind::Shared)) => {
                 Some(format!("expected a shared reference to '{}'", b.name))
@@ -389,6 +492,9 @@ impl Type<'_> {
                 Some(format!("an integer cannot produce resource '{}'", b.name))
             }
             (Type::Integer(_), Type::Integer(_)) => None,
+            (Type::Bool, _) | (_, Type::Bool) => Some(
+                "bool requires a Boolean value; implicit scalar conversions are unsupported".into(),
+            ),
         }
     }
 }
@@ -399,6 +505,8 @@ impl<'a> Value<'a> {
             Self::Resource(r) => Type::Resource(*r),
             Self::Reference(r, k) => Type::Reference(*r, *k),
             Self::Secret => Type::Secret,
+            Self::Bool(_) => Type::Bool,
+            Self::SecretBool => Type::SecretBool,
         }
     }
     fn integer(&self, t: Token<'_>) -> Result<&str, Diagnostic> {
@@ -437,6 +545,13 @@ impl<'a> State<'a> {
         match ty {
             Type::Resource(name) => Value::Resource(name),
             Type::Secret => Value::Secret,
+            Type::SecretBool => Value::SecretBool,
+            Type::Bool => {
+                let var = format!("v{}", site.offset);
+                self.facts
+                    .push_str(&format!("(declare-const {var} Bool)\n"));
+                Value::Bool(var)
+            }
             Type::Reference(name, kind) => Value::Reference(name, kind),
             Type::Integer(domain) => {
                 let var = format!("v{}", site.offset);
@@ -474,7 +589,7 @@ impl<'a> State<'a> {
             .get_mut(&id)
             .ok_or_else(|| t.error("unknown parameter or local"))?;
         if binding.moved {
-            if matches!(binding.value, Value::Secret) {
+            if matches!(binding.value, Value::Secret | Value::SecretBool) {
                 return Err(t.property(
                     "F1201",
                     "ownership",
@@ -489,7 +604,10 @@ impl<'a> State<'a> {
         }
         let moves = matches!(
             binding.value,
-            Value::Resource(_) | Value::Reference(_, BorrowKind::Exclusive) | Value::Secret
+            Value::Resource(_)
+                | Value::Reference(_, BorrowKind::Exclusive)
+                | Value::Secret
+                | Value::SecretBool
         );
         if moves && self.loans.iter().any(|(id, _)| *id == binding.name.offset) {
             return Err(t.property(
@@ -512,7 +630,7 @@ impl<'a> State<'a> {
             .locals
             .get(&id)
             .ok_or_else(|| t.error("unknown parameter or local"))?;
-        if matches!(binding.value, Value::Secret) {
+        if matches!(binding.value, Value::Secret | Value::SecretBool) {
             return Err(t.error("secret values cannot be borrowed in this prototype"));
         }
         if binding.moved {
@@ -528,10 +646,10 @@ impl<'a> State<'a> {
             Value::Reference(_, BorrowKind::Shared) => {
                 return Err(t.error("a shared reference cannot grant exclusive access"))
             }
-            Value::Integer(_) => {
+            Value::Integer(_) | Value::Bool(_) => {
                 return Err(t.error("borrowing currently requires a linear resource"))
             }
-            Value::Secret => unreachable!("secret borrow rejected above"),
+            Value::Secret | Value::SecretBool => unreachable!("secret borrow rejected above"),
         };
         if kind == BorrowKind::Exclusive && !binding.mutable {
             return Err(
@@ -594,7 +712,11 @@ impl<'a> State<'a> {
 impl<'a> Expression<'a> {
     fn site(&self) -> Token<'a> {
         match self {
-            Self::Atom(t) | Self::Borrow(t, _) | Self::Binary(t, ..) | Self::Call(_, t, _) => *t,
+            Self::Atom(t)
+            | Self::Borrow(t, _)
+            | Self::Binary(t, ..)
+            | Self::Acquire(t, _)
+            | Self::Call(_, t, _) => *t,
         }
     }
 }
@@ -607,12 +729,24 @@ struct Module<'a> {
 
 impl<'a> Module<'a> {
     fn signature_type(&self, ty: SignatureType<'_>) -> Result<Type<'a>, Diagnostic> {
+        if ty.name.text == "UnseenSource" {
+            if ty.borrow.is_some() {
+                return Err(ty.name.error("UnseenSource must be owned"));
+            }
+            if !ty.inner.is_some_and(|t| t.text == "u16") {
+                return Err(ty.name.error("UnseenSource currently supports only u16"));
+            }
+            return Ok(Type::Resource(UNSEEN_WORD_SOURCE));
+        }
         if let Some(inner) = ty.inner {
             if ty.borrow.is_some() {
                 return Err(ty.name.error("secret references are unsupported"));
             }
+            if inner.text == "bool" {
+                return Ok(Type::SecretBool);
+            }
             if inner.text != "u16" {
-                return Err(inner.error("secret types currently support only u16"));
+                return Err(inner.error("secret types currently support only u16 and bool"));
             }
             return Ok(Type::Secret);
         }
@@ -687,6 +821,16 @@ impl<'a> Checker<'a, '_> {
                 self.block(function, success, opened)?;
                 self.block(function, failure, state)
             }
+            Exit::When { condition, yes, no } => {
+                let Value::Bool(guard) = self.eval(f, condition, &mut state)? else {
+                    return Err(condition.site().error("guard requires a public bool"));
+                };
+                let mut then_state = state.clone();
+                then_state.facts.push_str(&format!("(assert {guard})\n"));
+                self.block(function, yes, then_state)?;
+                state.facts.push_str(&format!("(assert (not {guard}))\n"));
+                self.block(function, no, state)
+            }
             Exit::If {
                 name,
                 op,
@@ -749,10 +893,18 @@ impl<'a> Checker<'a, '_> {
         state: &mut State<'a>,
     ) -> Result<Value<'a>, Diagnostic> {
         match expr {
+            Expression::Atom(t) if t.boolean() => Ok(Value::Bool(t.text.to_owned())),
             Expression::Atom(t) if t.kind == "number" => {
                 Ok(Value::Integer(t.integer()?.to_string()))
             }
             Expression::Atom(t) => state.take(*t, self.typed.symbols[&t.offset]),
+            Expression::Acquire(t, arg) => {
+                let source = self.eval(f, arg, state)?;
+                if !matches!(source, Value::Resource(r) if r==UNSEEN_WORD_SOURCE) {
+                    return Err(t.error("UnseenSource.read requires an owned UnseenSource<u16>"));
+                }
+                Ok(Value::Secret)
+            }
             Expression::Borrow(t, _) => {
                 Err(t.error("pass an explicit borrow directly as a function argument"))
             }
@@ -761,6 +913,9 @@ impl<'a> Checker<'a, '_> {
                     return Err(t.error("Unseen expects one u16 argument"));
                 };
                 let value = self.eval(f, arg, state)?;
+                if matches!(value, Value::Bool(_)) {
+                    return Ok(Value::SecretBool);
+                }
                 if let Some(reason) = state.violation(&value, Type::Integer(None), arg.site())? {
                     return Err(arg
                         .site()
@@ -809,6 +964,26 @@ impl<'a> Checker<'a, '_> {
                 }
                 state.loans.truncate(outer_loans);
                 Ok(state.fresh(*t, self.typed.types[&t.offset]))
+            }
+            Expression::Binary(op, left, right) if op.comparison() => {
+                let lhs = self.eval(f, left, state)?;
+                let rhs = self.eval(f, right, state)?;
+                if matches!(self.typed.types[&op.offset], Type::SecretBool) {
+                    return Ok(Value::SecretBool);
+                }
+                let (a, b) = match (&lhs, &rhs) {
+                    (Value::Bool(a), Value::Bool(b)) | (Value::Integer(a), Value::Integer(b)) => {
+                        (a, b)
+                    }
+                    _ => return Err(op.error("incompatible comparison operands")),
+                };
+                let cmp = self.typed.comparisons[&op.offset].smt();
+                // Bind each result once to keep nested/reused Boolean expressions bounded.
+                let var = format!("v{}", op.offset);
+                state.facts.push_str(&format!(
+                    "(declare-const {var} Bool)\n(assert (= {var} ({cmp} {a} {b})))\n"
+                ));
+                Ok(Value::Bool(var))
             }
             Expression::Binary(op, left, right) => {
                 check_literal(left)?;

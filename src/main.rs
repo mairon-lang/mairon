@@ -1,9 +1,11 @@
-mod backend;
+mod bootstrap;
 mod budget;
 mod check;
+mod council;
 mod lexer;
 mod parser;
 mod project;
+mod shaper;
 mod solver;
 #[cfg(all(
     target_os = "linux",
@@ -81,12 +83,40 @@ fn run() -> Result<(), Report> {
         .skip(1 + usize::from(json_errors()))
         .collect();
     #[cfg(any(windows, target_os = "linux"))]
-    if args
-        .first()
-        .and_then(|a| a.to_str())
-        .is_some_and(|s| matches!(s, "check" | "build" | "parse" | "lex"))
-    {
+    if args.first().and_then(|a| a.to_str()).is_some_and(|s| {
+        matches!(
+            s,
+            "check" | "build" | "verify" | "parse" | "lex" | "verify-calls" | "verify-intervals"
+        )
+    }) {
         budget::contain_compiler()?;
+    }
+    if let [command, path] = args.as_slice() {
+        if command == "verify" {
+            let record = council::inscription::verify(path.as_ref())?;
+            if json_errors() {
+                println!("{record}");
+            } else {
+                if record["requires_host"] == true {
+                    println!(
+                        "verified hosted read and discard, returning {} on success",
+                        record["result_on_success"]
+                    );
+                } else {
+                    println!("verified public entry returning {}", record["result"]);
+                }
+            }
+            return Ok(());
+        }
+        if command == "build" {
+            let entry = std::path::Path::new(path);
+            let output = entry.with_extension(std::env::consts::EXE_EXTENSION);
+            project::process(entry, None, Some(&output))?;
+            if !json_errors() {
+                println!("built {}", output.display());
+            }
+            return Ok(());
+        }
     }
     if let [command, root, linker, libs @ ..] = args.as_slice() {
         if command == "toolchain-id" {
@@ -116,10 +146,24 @@ fn run() -> Result<(), Report> {
         }
     }
     let shadow_config = match args.as_slice() {
+        [command, entry, certificate] if command == "verify-calls" || command=="verify-intervals" => {
+            let intervals=command=="verify-intervals";
+            let result=project::verify_record(entry.as_ref(), certificate.as_ref(),intervals)?;
+            if json_errors() {
+                println!("{result}");
+            } else if intervals {
+                println!("verified intervals for {} functions ({} uncovered)",
+                    result["interval_evidence"]["proved"].as_object().expect("verified interval map").len(),
+                    result["interval_evidence"]["uncovered"].as_array().expect("verified coverage list").len());
+            } else {
+                println!("verified source call bounds");
+            }
+            return Ok(());
+        }
         [command, _] if matches!(command.to_str(), Some("lex" | "parse" | "check")) => None,
         [command, _, option, config] if command == "check" && option == "--shadow-config" =>
             Some(std::path::Path::new(config)),
-        _ => return Err("usage: forge <lex|parse|check> <file.mai>\n       forge check <file.mai> --shadow-config <file>\n       forge build <file.mai> -o <executable>".into()),
+        _ => return Err("usage: forge <lex|parse|check> <file.mai>\n       forge check <file.mai> --shadow-config <file>\n       forge <verify-calls|verify-intervals> <file.mai> <record.json>\n       forge build <file.mai> [-o <executable>]\n       forge verify <executable>".into()),
     };
     let path = args[1].to_string_lossy();
     if args[0] == "check" {

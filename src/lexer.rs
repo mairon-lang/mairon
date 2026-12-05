@@ -9,6 +9,12 @@ pub struct Token<'a> {
 }
 
 impl<'a> Token<'a> {
+    pub fn boolean(self) -> bool {
+        self.kind == "keyword" && matches!(self.text, "true" | "false")
+    }
+    pub fn comparison(self) -> bool {
+        self.kind == "symbol" && matches!(self.text, "<" | "<=" | ">" | ">=" | "==" | "!=")
+    }
     pub fn error(self, msg: impl Into<String>) -> Diagnostic {
         Diagnostic(self.offset, self.width, msg.into().into())
     }

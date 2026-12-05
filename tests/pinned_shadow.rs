@@ -75,6 +75,11 @@ fn distributor_pinned_approval_survives_only_exact_snapshot() {
     assert!(json.status.success());
     let record: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(record["outcome"], "verified-with-trusted-assumptions");
+    let main = source.find("main()").unwrap().to_string();
+    assert_eq!(
+        record["return_flows"][main]["may_depend_on_trusted_refinement"],
+        true
+    );
     assert_eq!(record["trusted_operations"][0]["location"]["code"], "T1001");
     let rejected = |location: &Path| {
         let out = check(&binary, location);

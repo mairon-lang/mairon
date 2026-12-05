@@ -1,4 +1,35 @@
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+pub(crate) struct Staging(pub PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Staging {
+    pub fn new(output: &Path) -> Result<Self, String> {
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let staging = (0..100)
+            .find_map(|index| {
+                let path = parent.join(format!(".forge-{}-{index}", std::process::id()));
+                match crate::staging::create(&path) {
+                    Ok(()) => Some(Ok(Staging(path))),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .ok_or("could not allocate a build staging directory")?
+            .map_err(|error| format!("could not create build staging directory: {error}"))?;
+        Ok(staging)
+    }
+}
 
 #[cfg(unix)]
 pub fn create(path: &Path) -> io::Result<()> {
@@ -66,6 +97,11 @@ pub fn create(path: &Path) -> io::Result<()> {
 pub fn locked_file(path: &Path, _publish: bool) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

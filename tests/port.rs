@@ -687,7 +687,7 @@ fn native_build_verifies_then_runs_the_project() {
         );
         assert!(!executable.exists());
     }
-    let source = "import arithmetic function main() -> u16 { bind n to 20 if n == 0 { return 0 } else { return arithmetic.bump(n) * 2 } }";
+    let source = "import arithmetic function is_zero(n:u16)->bool { return n == 0 } function main() -> u16 { bind n to 20 if is_zero(n) { return 0 } else { return arithmetic.bump(n) * 2 } }";
     let output = run_build(source);
     assert!(
         output.status.success(),
@@ -709,16 +709,21 @@ fn native_build_verifies_then_runs_the_project() {
 
 #[test]
 fn secrets_are_opaque_and_affine() {
-    let helpers = "function sink(value: u16) -> u16 ! {Console} { return value } function keep(key: Secret<u16>) -> Unseen<u16> { return key } ";
+    forge(
+        "check",
+        "function f(s: Secret<u16>)->u16{return 1}",
+        Some("expected"),
+    );
+    let helpers = "function sink(value: u16) -> u16 ! {Console} { return value } function keep(key: Unseen<u16>) -> Unseen<u16> { return key } ";
     for (function, error) in [
-        ("function f(key: Unseen<u16>) -> Secret<u16> { bind next to keep(key) return next }", None),
-        ("function f(key: Secret<u16>) -> u16 { return 1 }", None),
+        ("function f(key: Unseen<u16>) -> Unseen<u16> { bind next to keep(key) return next }", None),
+        ("function f(key: Unseen<u16>) -> u16 { return 1 }", None),
         ("function f(key: Unseen<u16>) -> u16 { bind alias to key if alias == 0 { return 1 } else { return 0 } }", Some("secret values cannot control a branch")),
         ("function f(key: Unseen<u16>) -> u16 { return key + 1 }", Some("secret values cannot be used in arithmetic")),
         ("function f(key: Unseen<u16>) -> u16 { return key }", Some("secret value cannot become a public value")),
         ("function f(key: Unseen<u16>) -> u16 ! {Console} { return sink(keep(key)) }", Some("secret value cannot become a public value")),
-        ("function f(key: Unseen<u16>) -> Secret<u16> { bind alias to key return key }", Some("already moved")),
-        ("function f() -> Secret<u16> { return 7 }", Some("expected a secret value")),
+        ("function f(key: Unseen<u16>) -> Unseen<u16> { bind alias to key return key }", Some("already moved")),
+        ("function f() -> Unseen<u16> { return 7 }", Some("expected a secret value")),
         ("function f() -> Unseen<u16> { return Unseen(65536) }", Some("outside u16")),
         ("function f(key: Unseen<u64>) -> u16 { return 0 }", Some("currently support only u16")),
     ] {
@@ -806,7 +811,7 @@ fn projects_check_transitive_imports_and_module_contracts() {
     check(valid, None);
     fs::write(&leaf, "export function read(p: u16) -> u16 ! {Disk} { return p } export function secret() -> Unseen<u16> { return Unseen(7) }").unwrap();
     check(
-        "import leaf function f() -> Secret<u16> { return leaf.secret() }",
+        "import leaf function f() -> Unseen<u16> { return leaf.secret() }",
         None,
     );
     check(
@@ -976,11 +981,29 @@ fn native_ir_preserves_resolved_module_and_binding_identity() {
     );
     use sha2::{Digest, Sha256};
     let record: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
-    assert!(record["native_toolchain_sha256"]
-        .as_str()
-        .unwrap()
-        .eq_ignore_ascii_case(env!("FORGE_NATIVE_TOOLCHAIN_SHA256")));
     assert_eq!(record["schema"], "forge.native-build.v1");
+    if cfg!(all(
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    )) {
+        assert_eq!(record["pipeline"], "shaper");
+        assert_eq!(record["verification"], "closed-public-program");
+        let verified = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "verify"])
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            verified.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        let claim: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+        assert_eq!(claim["result"], 13);
+    } else {
+        assert_eq!(record["pipeline"], "rust-bootstrap");
+        assert_eq!(record["validation_boundary"], "generated-rust-source");
+    }
     assert_eq!(
         record["artifact_sha256"],
         format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()))
@@ -1084,7 +1107,8 @@ fn source_and_syntax_limits_are_checked_before_symbolic_work() {
 #[test]
 fn ordinary_json_check_has_no_trusted_operations() {
     let path = std::env::temp_dir().join(format!("forge-json-outcome-{}.mai", std::process::id()));
-    fs::write(&path, "function f()->u16 {return 1}").unwrap();
+    let source = "function f()->u16 {return 1} function g()->u16 {return f()}";
+    fs::write(&path, source).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_forge"))
         .arg("--json")
         .arg("check")
@@ -1096,4 +1120,566 @@ fn ordinary_json_check_has_no_trusted_operations() {
     let record: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(record["outcome"], "verified");
     assert_eq!(record["trusted_operations"], serde_json::json!([]));
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        record["modules"][0]["sha256"],
+        format!("{:x}", Sha256::digest(source))
+    );
+    let caller = source.find("g()").unwrap();
+    let callee = source.find("f()").unwrap();
+    assert_eq!(
+        record["call_evidence"]["sites"],
+        serde_json::json!([[source.rfind("f()").unwrap(), caller, callee]])
+    );
+    assert_eq!(
+        record["call_evidence"]["bounds"][caller.to_string()],
+        serde_json::json!([1, 2])
+    );
+}
+
+#[test]
+fn file_outcomes_preserve_origin_through_guards_and_secret_wrapping() {
+    let source = "
+function probe(p: show FileRead)->u16 ! {Disk} {
+    if bind h to Disk.open(p) { Disk.close(h) return 1 } else { return 0 }
+}
+
+function wrap(n: u16)->Unseen<u16> {return Unseen(n)}
+function classify(p: show FileRead)->Unseen<u16> ! {Disk} {
+    bind n to probe(p)
+    if n == 1 {return wrap(3)} else {return wrap(4)}
+}
+function fixed()->Unseen<u16> {return wrap(2)}
+function matches_source(input:UnseenSource<u16>)->Unseen<bool>{return UnseenSource.read(input) == 23}";
+    let path = std::env::temp_dir().join(format!("forge-flow-{}.mai", std::process::id()));
+    fs::write(&path, source).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["--json", "check"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    for (name, secret, arguments, external) in [
+        ("probe(", false, true, true),
+        ("classify(", true, true, true),
+        ("fixed(", true, false, false),
+        ("matches_source(", true, true, true),
+    ] {
+        assert_eq!(
+            record["return_flows"][source.find(name).unwrap().to_string()],
+            serde_json::json!({"secret":secret, "may_depend_on_arguments":arguments,
+            "may_depend_on_external_state":external, "may_depend_on_trusted_refinement":false})
+        );
+    }
+}
+
+#[test]
+fn independently_rechecks_call_evidence_against_captured_modules() {
+    let dir = std::env::temp_dir().join(format!("forge-replay-calls-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let helper = dir.join("helper.mai");
+    let cert = dir.join("record.json");
+    let source = "import helper function main()->u16{return helper.f()}";
+    fs::write(&entry, source).unwrap();
+    fs::write(&helper, "export function f()->u16{return 3}").unwrap();
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let original = Command::new(forge)
+        .args(["--json", "check"])
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert!(original.status.success());
+    let record: serde_json::Value = serde_json::from_slice(&original.stdout).unwrap();
+    let replay = |r: &serde_json::Value| {
+        fs::write(&cert, serde_json::to_vec(r).unwrap()).unwrap();
+        Command::new(forge)
+            .arg("verify-calls")
+            .arg(&entry)
+            .arg(&cert)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(replay(&record));
+    let mut changed = record.clone();
+    changed["call_evidence"]["sites"] = serde_json::json!([]);
+    assert!(!replay(&changed));
+    let mut changed = record.clone();
+    changed["call_evidence"]["bounds"][source.find("main").unwrap().to_string()] =
+        serde_json::json!([1, 1]);
+    assert!(!replay(&changed));
+    fs::write(&helper, "export function f()->u16{return 4}").unwrap();
+    assert!(!replay(&record));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interval_replay_lists_coverage_and_rejects_modified_ranges() {
+    let dir = std::env::temp_dir().join(format!("forge-intervals-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let cert = dir.join("proof.json");
+    let text="type Small = u16 where itself <= 5 type EvenRange = u16 where itself >= 2 && itself <= 12 function twice(x:Small)->EvenRange { bind n to x+1 return n*2 } function main()->u16{return twice(3)}";
+    fs::write(&entry, text).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+    let out = Command::new(binary)
+        .args(["--json", "check"])
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let key = text.find("twice(").unwrap().to_string();
+    assert_eq!(
+        record["interval_evidence"]["proved"][&key],
+        serde_json::json!([2, 12])
+    );
+    assert_eq!(
+        record["interval_evidence"]["uncovered"],
+        serde_json::json!([text.find("main(").unwrap()])
+    );
+    let replay = |r: &serde_json::Value| {
+        fs::write(&cert, serde_json::to_vec(r).unwrap()).unwrap();
+        Command::new(binary)
+            .arg("verify-intervals")
+            .arg(&entry)
+            .arg(&cert)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(replay(&record));
+    let mut changed = record.clone();
+    changed["interval_evidence"]["proved"][&key] = serde_json::json!([4, 12]);
+    assert!(!replay(&changed));
+    let mut changed = record.clone();
+    changed["interval_evidence"]["uncovered"] = serde_json::json!([]);
+    assert!(!replay(&changed));
+    let interval = record["interval_evidence"]["proved"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&key)
+        .unwrap();
+    record["interval_evidence"]["proved"][text.find("main(").unwrap().to_string()] = interval;
+    assert!(!replay(&record));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interval_replay_validates_declarations_in_every_module() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("forge-interval-structure-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let helper = dir.join("helper.mai");
+    let cert = dir.join("record.json");
+    let main_source = "import helper function same()->u16{return 1}";
+    let helper_source = "function same()->u16{return 2}";
+    fs::write(&entry, main_source).unwrap();
+    fs::write(&helper, helper_source).unwrap();
+    let helper_start = main_source.len() + 1;
+    let main_id = main_source.find("same").unwrap().to_string();
+    let helper_id = (helper_start + helper_source.find("same").unwrap()).to_string();
+    // Handwritten evidence needs to match the sources, including two distinct
+    // declarations that happen to use the same local spelling.
+    let mut record = json!({
+        "schema":"forge.check.v1",
+        "modules":[
+            {"path":entry.canonicalize().unwrap().to_string_lossy(),"start":0,
+             "sha256":format!("{:x}",Sha256::digest(main_source)), "imports":{"helper":1}},
+            {"path":helper.canonicalize().unwrap().to_string_lossy(),"start":helper_start,
+             "sha256":format!("{:x}",Sha256::digest(helper_source)), "imports":{}}
+        ],
+        "interval_evidence":{"rule":"u16-interval-v1",
+            "proved":{(main_id):[1,1],(helper_id):[2,2]}, "uncovered":[]}
+    });
+    let replay = |record: &serde_json::Value| {
+        fs::write(&cert, serde_json::to_vec(record).unwrap()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "verify-intervals"])
+            .arg(&entry)
+            .arg(&cert)
+            .output()
+            .unwrap()
+    };
+    let out = replay(&record);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (suffix, message) in [
+        (
+            " function 'same'()->u16{return 3}",
+            "distinct, non-reserved function names",
+        ),
+        (
+            " function other(n:u16,n:u16)->u16{return n}",
+            "distinct parameter names",
+        ),
+        (
+            " type Empty = u16 where itself <= 1 && itself != 0 && itself != 1",
+            "inhabited refinement",
+        ),
+        (" type Empty = u16 where itself < 0", "inhabited refinement"),
+        (
+            " type Empty = u16 where itself > 18446744073709551615",
+            "inhabited refinement",
+        ),
+        (
+            " type FileRead = u16 where itself == 2",
+            "distinct, non-reserved type names",
+        ),
+        (
+            " type Other = i16 where itself == 1",
+            "u16 refinement bases",
+        ),
+    ] {
+        let invalid = format!("{helper_source}{suffix}");
+        fs::write(&helper, &invalid).unwrap();
+        record["modules"][1]["sha256"] = json!(format!("{:x}", Sha256::digest(invalid)));
+        let out = replay(&record);
+        assert!(!out.status.success());
+        let diagnostic: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(
+            diagnostic["message"].as_str().unwrap().contains(message),
+            "{diagnostic}"
+        );
+        assert!(diagnostic["path"].as_str().unwrap().ends_with("helper.mai"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn public_and_protected_comparison_results() {
+    forge("check","function guard(b: bool) -> bool { return b == false } function f(n:u16)->u16 { bind fits to n < 100 if guard(fits) {return 1} else {return n+1} }",Some("65536"));
+    forge(
+        "check",
+        "function f(n:u16)->u16 { bind fits to n < 100 if fits {return n+1} else {return 1} }",
+        None,
+    );
+    forge(
+        "check",
+        "function f(n:Unseen<u16>,m:u16)->Unseen<bool> {return m < n}",
+        None,
+    );
+    forge(
+        "check",
+        "function f(a:Unseen<bool>,b:bool)->Unseen<bool> {return a != b}",
+        None,
+    );
+    forge(
+        "check",
+        "function f()->Unseen<bool>{return Unseen(false)}",
+        None,
+    );
+    for (source,reason) in [
+        ("function f(a:Unseen<bool>)->u16 {if a {return 1} else {return 0}}","secret values cannot control"),
+        ("function f(a:Unseen<u16>)->bool {return a == 1}","cannot become a public value"),
+        ("function f(a:Unseen<u16>)->u16 {bind same to a == 1 if same {return 1} else {return 0}}","secret values cannot control"),
+        ("function f(a:Unseen<bool>)->Unseen<bool>{return a == a}","already moved"),
+        ("function f(a:bool)->bool {return a == 1}","compatible scalar"),
+        ("function f(a:bool)->u16 {return a}","implicit scalar conversions"),
+        ("function f(a:u16)->bool {return a}","implicit scalar conversions"),
+        ("function f(a:u16)->u16 {if a {return 1} else {return 0}}","guard requires a public bool"),
+        ("function f()->bool {return true < false}","Booleans support equality"),
+        ("function f()->bool {return true && false}","found '&&'"),
+    ] { forge("check",source,Some(reason)); }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn literal_inscription_replays_without_source_and_rejects_rehashed_mutations() {
+    use sha2::{Digest, Sha256};
+    let root = std::env::temp_dir().join(format!("forge-literal-replay-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("answer.mai");
+    let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
+    fs::write(&source, "function main() -> u16 { return 33090 }").unwrap();
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let result = Command::new(forge)
+        .args(["--json", "build"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::remove_file(source).unwrap();
+    let verify = || {
+        Command::new(forge)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .output()
+            .unwrap()
+    };
+    let result = verify();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let claim: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(claim["result"], 33090);
+    let bytes = fs::read(&bin).unwrap();
+    assert_eq!(
+        claim["artifact_sha256"],
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    let (entry, leaf) = if cfg!(windows) {
+        (512, 1024)
+    } else {
+        (4096, 8192)
+    };
+    for offset in [
+        0,
+        entry,
+        entry + 7,
+        entry + 30,
+        leaf,
+        leaf + 5,
+        bytes.len() - 43,
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 1;
+        let pos = bad.len() - 32;
+        let digest = Sha256::digest(&bad[..pos]);
+        bad[pos..].copy_from_slice(&digest);
+        fs::write(&bin, bad).unwrap();
+        assert!(!verify().status.success(), "rehashed change at {offset}");
+    }
+    fs::write(&bin, &bytes[..bytes.len() - 56]).unwrap();
+    assert!(!verify().status.success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn arithmetic_inscription_binds_the_folded_expression() {
+    use sha2::{Digest, Sha256};
+    let root = std::env::temp_dir().join(format!("forge-expression-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("answer.mai");
+    let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
+    fs::write(
+        &source,
+        "function main() -> u16 { return ((12 * 8 + 4) / 5 - 2) % 7 }",
+    )
+    .unwrap();
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let build = Command::new(forge)
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::remove_file(source).unwrap();
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(run.stdout, b"4\n");
+    let verify = || {
+        Command::new(forge)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .output()
+            .unwrap()
+    };
+    let replay = verify();
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(record["outcome"], "closed-expression-entry-verified");
+    let mut image = fs::read(&bin).unwrap();
+    let end = image.len();
+    image[end - 57] = 1; // replace the last remainder with addition
+    let digest = Sha256::digest(&image[..end - 32]);
+    image[end - 32..].copy_from_slice(&digest);
+    fs::write(&bin, image).unwrap();
+    assert!(!verify().status.success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unseen_source_is_owned_scoped_and_never_grants_disclosure() {
+    let source="function main(input:UnseenSource<u16>)->u16 {bind credential to UnseenSource.read(input) return 0}";
+    forge("check", source, None);
+    forge("check","function take(input:UnseenSource<u16>)->Unseen<u16>{return UnseenSource.read(input)} function f(input:UnseenSource<u16>)->Unseen<bool>{return take(input)==7}",None);
+    for (source,reason) in [
+        ("function f(input:UnseenSource<u16>)->u16{bind a to UnseenSource.read(input) bind b to UnseenSource.read(input) return 0}","already moved"),
+        ("function f(input:UnseenSource<u16>)->u16{return 0}","without a move"),
+        ("function f(input:UnseenSource<u16>,b:bool)->u16{if b {bind a to UnseenSource.read(input) return 0} else {return 1}}","without a move"),
+        ("function f(input:UnseenSource<u16>)->u16{return UnseenSource.read(input)}","cannot become a public value"),
+        ("function f()->Unseen<u16>{return UnseenSource.read(7)}","requires an owned UnseenSource"),
+        ("linear resource Input function f(x:Input)->Unseen<u16>{return UnseenSource.read(x)}","requires an owned UnseenSource"),
+        ("function f(input:show UnseenSource<u16>)->u16{return 0}","must be owned"),
+        ("function f(input:UnseenSource<bool>)->u16{return 0}","supports only u16"),
+        ("linear resource UnseenSource","reserved secret type"),
+        ("function UnseenSource()->u16{return 0}","host-issued capability"),
+    ] {forge("check",source,Some(reason));}
+}
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
+    let source="function main(input:UnseenSource<u16>)->u16 {bind credential to UnseenSource.read(input) return 0}";
+    let path = std::env::temp_dir().join(format!("mairon-source-{}.mai", std::process::id()));
+    fs::write(&path, source).unwrap();
+    let output = path.with_extension(std::env::consts::EXE_EXTENSION);
+    let result = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg("build")
+        .arg(&path)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let image = fs::read(&output).unwrap();
+    let direct = Command::new(&output).output().unwrap();
+    assert_eq!(direct.status.code(), Some(1));
+    assert!(direct.stdout.is_empty());
+    use sha2::{Digest, Sha256};
+    let identity: [u8; 32] = Sha256::digest(&image).into();
+    use std::io::{Read, Write};
+    let pipe = |bytes: &[u8]| {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(bytes).unwrap();
+        reader
+    };
+    for input in [[0, 0], [1, 0], [255, 255], [0x12, 0x34]] {
+        let grant = mairon_host::UnseenSource::issue(identity, pipe(&input));
+        assert_eq!(grant.invoke(&image).unwrap(), 0);
+    }
+    assert!(mairon_host::UnseenSource::issue(identity, pipe(&[1]))
+        .invoke(&image)
+        .is_err());
+    // Authorization and machine validation precede the first provider call.
+    let mut unread = pipe(&[0x12, 0x34]);
+    assert!(
+        mairon_host::UnseenSource::issue([0; 32], unread.try_clone().unwrap())
+            .invoke(&image)
+            .is_err()
+    );
+    let start = if cfg!(windows) { 512 } else { 4096 };
+    for off in [
+        0,
+        start,
+        start + 32,
+        start + 33,
+        start + 41,
+        start + 43,
+        start + 48,
+        image.len() - 57,
+    ] {
+        let mut bad = image.clone();
+        bad[off] ^= 1;
+        let pos = bad.len() - 32;
+        let digest = Sha256::digest(&bad[..pos]);
+        bad[pos..].copy_from_slice(&digest);
+        let id = Sha256::digest(&bad).into();
+        assert!(
+            mairon_host::UnseenSource::issue(id, unread.try_clone().unwrap())
+                .invoke(&bad)
+                .is_err(),
+            "mutation at {off}"
+        );
+    }
+    let mut remaining = Vec::new();
+    unread.read_to_end(&mut remaining).unwrap();
+    assert_eq!(remaining, [0x12, 0x34]);
+    let verify = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["--json", "verify"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let claim: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(claim["requires_host"], true);
+    assert_eq!(claim["result_on_success"], 0);
+    fs::remove_file(output).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn hosted_dead_comparisons_replay_without_materializing_the_input() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let root =
+        std::env::temp_dir().join(format!("mairon-hosted-comparison-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("main.mai");
+    let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
+    fs::write(&source,"function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind y to x bind b to 7 <= y bind c to b != false bind d to c return 65535 }").unwrap();
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let build = Command::new(forge)
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::remove_file(source).unwrap();
+    let image = fs::read(&bin).unwrap();
+    for payload in [0u16, 6, 7, 8, u16::MAX] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&payload.to_le_bytes()).unwrap();
+        drop(writer);
+        assert_eq!(
+            mairon_host::UnseenSource::issue(Sha256::digest(&image).into(), reader)
+                .invoke(&image)
+                .unwrap(),
+            65535
+        );
+    }
+    let verify = || {
+        Command::new(forge)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .output()
+            .unwrap()
+    };
+    let receipt: serde_json::Value = serde_json::from_slice(&verify().stdout).unwrap();
+    assert_eq!(receipt["protected_steps"], 4);
+    let mut bad = image;
+    let end = bad.len();
+    bad[end - 57] = 1; // Last move now claims a word after producing a Boolean.
+    let digest = Sha256::digest(&bad[..end - 32]);
+    bad[end - 32..].copy_from_slice(&digest);
+    fs::write(&bin, bad).unwrap();
+    assert!(!verify().status.success());
+    fs::remove_dir_all(root).unwrap();
 }

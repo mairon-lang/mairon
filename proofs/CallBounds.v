@@ -1,0 +1,54 @@
+(* Abstract call scheduling for one entry invocation. Each step consumes
+   one pending invocation and schedules its immediate children. *)
+From Coq Require Import List Arith Lia.
+Import ListNotations.
+
+Section Calls.
+Variable function_id : Type.
+Variable bound rank : function_id -> nat.
+Variable children : function_id -> list function_id -> Prop.
+
+Definition pending_cost (queue : list function_id) :=
+  fold_right (fun f n => bound f + n) 0 queue.
+
+(* Interface to the source checker. Both arms are included in its budget;
+   the scheduled children of a concrete invocation are a subset of sites. *)
+Hypothesis charged : forall f cs, children f cs ->
+  S (pending_cost cs) <= bound f.
+Hypothesis deeper : forall f cs g, children f cs -> In g cs -> rank f < rank g.
+Hypothesis ranks : forall f, 1 <= rank f <= 64.
+
+Lemma pending_append : forall xs ys,
+  pending_cost (xs ++ ys) = pending_cost xs + pending_cost ys.
+Proof. induction xs; intros; simpl; [reflexivity | rewrite IHxs; lia]. Qed.
+
+Inductive steps : list function_id -> nat -> list function_id -> Prop :=
+| stop q : steps q 0 q
+| invoke f cs q n rest : children f cs -> steps (cs ++ q) n rest ->
+    steps (f :: q) (S n) rest.
+
+Theorem bounded_prefix : forall q n rest, steps q n rest ->
+  n + pending_cost rest <= pending_cost q.
+Proof.
+  intros q n rest run. induction run as [q | f cs q n rest allowed run IH].
+  - lia.
+  - pose proof (charged f cs allowed). rewrite pending_append in IH. simpl. lia.
+Qed.
+
+Corollary bounded_entry : forall f n rest, steps [f] n rest -> n <= bound f.
+Proof. intros f n rest run. pose proof (bounded_prefix _ _ _ run). simpl in *. lia. Qed.
+
+Inductive frames : function_id -> nat -> Prop :=
+| frame f : frames f 1
+| nested f cs g n : children f cs -> In g cs -> frames g n -> frames f (S n).
+
+Lemma rank_bounds_frames : forall f n, frames f n -> rank f + n <= 65.
+Proof.
+  intros f n stack. induction stack as [f | f cs g n allowed member stack IH].
+  - pose proof (ranks f). lia.
+  - pose proof (deeper f cs g allowed member). lia.
+Qed.
+
+Theorem at_most_64_frames : forall f n, frames f n -> n <= 64.
+Proof. intros f n stack. pose proof (rank_bounds_frames _ _ stack). pose proof (ranks f). lia. Qed.
+End Calls.
