@@ -6,10 +6,14 @@
 #include <stdlib.h>
 
 extern void probe_compare(unsigned input, volatile sig_atomic_t *slot);
+extern unsigned probe_nested(unsigned input);
+extern const char probe_inner[];
 extern const char probe_breakpoint[], probe_restored[], probe_stored[], probe_in_slot[],
                   probe_loaded[], probe_reloaded[], probe_cleared[];
 enum { KEEP_FRAME, CLEAR_BEFORE_STORE, CLEAR_AFTER_STORE };
 static volatile sig_atomic_t expected, observed, mode;
+static volatile sig_atomic_t abandon_at = -1;
+static volatile sig_atomic_t nested, inner_seen;
 static volatile sig_atomic_t slot;
 _Static_assert(sizeof(slot) == 4, "fixture uses dword memory operations");
 
@@ -33,9 +37,26 @@ static int should_clear(void) {
 #include <windows.h>
 #include <werapi.h>
 static ULONG_PTR stack_low, stack_high;
+static LONG inspect_inner(EXCEPTION_POINTERS *event) {
+    volatile CONTEXT *s = event->ContextRecord;
+    if (event->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT ||
+        event->ExceptionRecord->ExceptionAddress != (const void *)probe_inner)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (inner_seen || observed != abandon_at || s->Rip != (uintptr_t)probe_inner ||
+        s->Rax != (unsigned)expected)
+        ExitProcess(1);
+    s->Rax = 0;
+    inner_seen = 1;
+    ++s->Rip;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static unsigned run_inner(void) {
+    __try { return probe_nested((unsigned)expected); }
+    __except(inspect_inner(GetExceptionInformation())) { return 2; }
+}
 static LONG inspect(EXCEPTION_POINTERS *event) {
     const EXCEPTION_RECORD *record = event->ExceptionRecord;
-    CONTEXT *s = event->ContextRecord;
+    volatile CONTEXT *s = event->ContextRecord;
     if (record->ExceptionCode != EXCEPTION_BREAKPOINT)
         return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t start = (uintptr_t)s;
@@ -43,6 +64,14 @@ static LONG inspect(EXCEPTION_POINTERS *event) {
     if (!in_stack || s->Rip != (uintptr_t)record->ExceptionAddress ||
         !matches(s->Rip, s->Rax, s->Rcx, s->Rdx, s->EFlags))
         ExitProcess(1);
+    if (observed == abandon_at) {
+        if (nested && (run_inner() != 0 || !inner_seen || s->Rax != (unsigned)expected ||
+                       slot != expected))
+            ExitProcess(1);
+        slot = 0;
+        s->Rax = 0;
+        ExitProcess(slot == 0 && s->Rax == 0 ? 0 : 1);
+    }
     if (should_clear())
         s->Rax = 0;
     ++observed;
@@ -54,12 +83,27 @@ static LONG inspect(EXCEPTION_POINTERS *event) {
 #include <unistd.h>
 #include <sys/prctl.h>
 static void inspect(int number, siginfo_t *info, void *context) {
-    greg_t *r = ((ucontext_t *)context)->uc_mcontext.gregs;
+    volatile greg_t *r = ((ucontext_t *)context)->uc_mcontext.gregs;
     (void)info;
+    if (number == SIGTRAP && nested && (uintptr_t)r[REG_RIP] == (uintptr_t)probe_inner + 1) {
+        if (inner_seen || observed != abandon_at || r[REG_RAX] != expected)
+            _exit(1);
+        r[REG_RAX] = 0;
+        inner_seen = 1;
+        return;
+    }
     /* Linux resumes at the byte after INT3. */
     if (number != SIGTRAP || !matches((uintptr_t)r[REG_RIP] - 1,
         r[REG_RAX], r[REG_RCX], r[REG_RDX], r[REG_EFL]))
         _exit(1);
+    if (observed == abandon_at) {
+        if (nested && (probe_nested((unsigned)expected) != 0 || !inner_seen ||
+                       r[REG_RAX] != expected || slot != expected))
+            _exit(1);
+        slot = 0;
+        r[REG_RAX] = 0;
+        _exit(slot == 0 && r[REG_RAX] == 0 ? 0 : 1);
+    }
     if (should_clear())
         r[REG_RAX] = 0;
     ++observed;
@@ -67,8 +111,20 @@ static void inspect(int number, siginfo_t *info, void *context) {
 #endif
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (argv[1][0] != '0' && argv[1][0] != '1') || argv[1][1])
+    if ((argc != 2 && argc != 3) || (argv[1][0] != '0' && argv[1][0] != '1') || argv[1][1])
         return 2;
+    if (argc == 3) {
+        const char *stop = argv[2];
+        if (*stop == 'n') {
+            ++stop;
+            nested = 1;
+        }
+        if (*stop < '0' || *stop > '6' || stop[1])
+            return 2;
+        abandon_at = *stop - '0';
+        if (nested && abandon_at != 2 && abandon_at != 4)
+            return 2;
+    }
     expected = argv[1][0] - '0';
 #ifdef _WIN32
     GetCurrentThreadStackLimits(&stack_low, &stack_high);
@@ -81,7 +137,7 @@ int main(int argc, char **argv) {
         return 2;
     struct sigaction action = {0};
     action.sa_sigaction = inspect;
-    action.sa_flags = SA_SIGINFO;
+    action.sa_flags = SA_SIGINFO | (nested ? SA_NODEFER : 0);
     if (sigemptyset(&action.sa_mask) || sigaction(SIGTRAP, &action, NULL))
         return 2;
 #endif
@@ -95,7 +151,7 @@ int main(int argc, char **argv) {
 #else
         probe_compare((unsigned)expected, &slot);
 #endif
-        if (observed != 7 || slot != 0)
+        if (abandon_at >= 0 || observed != 7 || slot != 0)
             return 3;
     }
     return 0;

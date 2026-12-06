@@ -204,3 +204,60 @@ Proof.
   cbn [map transfer_prefix transfer_ops firstn fold_left transfer_step bit fst snd].
   rewrite N.eqb_refl. reflexivity.
 Qed.
+
+(* Cooperative abandonment after operand and flag cleanup. Each element
+   denotes the saved RAX in one distinct, writable, still-owned frame. The
+   list must account for every relevant copy. No continuation may resume.
+   The first store clears the shared slot; each later store clears one frame.
+   Stores are indexed from the original base so a retry may restart at zero. *)
+Definition abandon_prefix (stores:nat) (slot:N) (frames:list N) : N * list N :=
+  match stores with
+  | 0 => (slot,frames)
+  | S k => (0%N, repeat 0%N (min k (length frames)) ++ skipn k frames)
+  end.
+
+Lemma abandon_preserves_extent stores slot frames :
+  length (snd (abandon_prefix stores slot frames)) = length frames.
+Proof.
+  destruct stores as [|k]; [reflexivity|]. simpl.
+  rewrite app_length, repeat_length, skipn_length. lia.
+Qed.
+
+Theorem abandon_finishes_after_restart stores slot frames :
+  let '(m,fs) := abandon_prefix stores slot frames in
+  abandon_prefix (S (length frames)) m fs =
+    (0%N, repeat 0%N (length frames)).
+Proof.
+  pose proof (abandon_preserves_extent stores slot frames) as H.
+  destruct (abandon_prefix stores slot frames) as [m fs]. simpl in H.
+  unfold abandon_prefix. rewrite H, Nat.min_id.
+  rewrite skipn_all2 by lia. rewrite app_nil_r. reflexivity.
+Qed.
+
+Example nested_frame_survives_partial_cleanup :
+  abandon_prefix 2 1%N [1%N;1%N] = (0%N,[0%N;1%N]).
+Proof. reflexivity. Qed.
+
+(* A nested interruption adds one independently owned frame while the older
+   frames remain live. Clearing just its saved RAX leaves the outer state. *)
+Definition clear_innermost (frames:list N) :=
+  match frames with [] => [] | _::outer => 0%N::outer end.
+
+Theorem clearing_inner_preserves_outer inner outer :
+  tl (clear_innermost (inner::outer)) = outer.
+Proof. reflexivity. Qed.
+
+(* Restart the abandonment pass after registering a newly delivered frame.
+   The former count is now short by one, irrespective of how much cleanup
+   was already done. Termination assumes no further interruption in this pass. *)
+Theorem restart_with_new_frame stores slot frames inner :
+  let '(m,fs) := abandon_prefix stores slot frames in
+  abandon_prefix (S (S (length frames))) m (inner::fs) =
+    (0%N, repeat 0%N (S (length frames))).
+Proof.
+  pose proof (abandon_preserves_extent stores slot frames) as H.
+  destruct (abandon_prefix stores slot frames) as [m fs]. simpl in H.
+  assert (L : length (inner::fs) = S (length frames)) by (simpl; lia).
+  unfold abandon_prefix. rewrite L, Nat.min_id.
+  rewrite skipn_all2 by lia. rewrite app_nil_r. reflexivity.
+Qed.
