@@ -49,27 +49,7 @@ impl Drop for Entry {
 mod platform {
     use super::*;
     pub(super) fn allocate() -> io::Result<NonNull<u8>> {
-        // READ_IMPLIES_EXEC could make an initially writable mapping executable.
-        let persona = unsafe { libc::personality(0xffffffff) };
-        if persona < 0 || persona & 0x0400000 != 0 {
-            return Err(io::Error::other(
-                "cannot establish non-executable construction mapping",
-            ));
-        }
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        NonNull::new(p.cast()).ok_or_else(|| io::Error::other("invalid code mapping"))
+        crate::platform::map_writable(4096)
     }
     pub(super) fn seal(p: NonNull<u8>) -> io::Result<()> {
         if unsafe { libc::mprotect(p.as_ptr().cast(), 4096, libc::PROT_READ | libc::PROT_EXEC) }

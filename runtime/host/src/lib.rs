@@ -9,6 +9,8 @@ mod credential;
 mod entry;
 #[path = "../../../src/council/layout.rs"]
 mod layout;
+#[cfg(test)]
+mod transfer_test;
 use sha2::{Digest, Sha256};
 #[path = "../../../src/council/erase.rs"]
 mod erase;
@@ -63,7 +65,7 @@ impl UnseenSource {
         let mut word = ProtectedWord::allocate()?;
         // Never propagate provider diagnostics: an external provider could
         // include input contents in its error text.
-        if !platform::fill(&self.provider, word.destination()) {
+        if !platform::fill(&self.provider, word.slot::<2>()?) {
             word.finish()?;
             return Err(io::Error::other("protected input acquisition failed"));
         }
@@ -91,9 +93,13 @@ impl ProtectedWord {
     fn base(&self) -> NonNull<u8> {
         self.address.expect("protected mapping already released")
     }
-    fn destination(&mut self) -> &mut [u8] {
-        // SAFETY: the exclusively owned private mapping is at least two bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.base().as_ptr(), 2) }
+    fn slot<const N: usize>(&mut self) -> io::Result<&mut [u8; N]> {
+        if N == 0 || N > self.size {
+            return Err(io::Error::other("invalid protected slot extent"));
+        }
+        // SAFETY: the live private mapping covers N bytes. The borrow of
+        // the owner prevents another slot borrow or disposal until it ends.
+        Ok(unsafe { &mut *self.base().as_ptr().cast::<[u8; N]>() })
     }
     fn erase(&mut self) {
         // SAFETY: the unique owner holds a nonempty live writable mapping.
@@ -148,13 +154,12 @@ mod platform {
             ) == destination.len() as isize
         }
     }
-    pub fn allocate() -> io::Result<(NonNull<u8>, usize)> {
-        // SAFETY: query page size and create a private anonymous allocation.
-        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if n < 2 {
-            return Err(io::Error::other("invalid host page size"));
+    // Both code construction and protected data start in private NX storage.
+    pub(super) fn map_writable(size: usize) -> io::Result<NonNull<u8>> {
+        let persona = unsafe { libc::personality(0xffffffff) };
+        if persona < 0 || persona & libc::READ_IMPLIES_EXEC != 0 {
+            return Err(io::Error::other("cannot establish non-executable mapping"));
         }
-        let size = n as usize;
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -168,23 +173,36 @@ mod platform {
         if p == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let address =
-            NonNull::new(p.cast()).ok_or_else(|| io::Error::other("null protected mapping"));
-        // SAFETY: all operations address the same new page, before any provider runs.
-        if address.is_err()
-            || unsafe {
-                libc::madvise(p, size, libc::MADV_DONTDUMP) != 0
-                    || libc::madvise(p, size, libc::MADV_WIPEONFORK) != 0
-                    || libc::mlock(p, size) != 0
+        NonNull::new(p.cast()).ok_or_else(|| {
+            unsafe {
+                libc::munmap(p, size);
             }
-        {
+            io::Error::other("null host mapping")
+        })
+    }
+
+    pub fn allocate() -> io::Result<(NonNull<u8>, usize)> {
+        // SAFETY: query page size and create a private anonymous allocation.
+        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if n < 2 {
+            return Err(io::Error::other("invalid host page size"));
+        }
+        let size = n as usize;
+        let address = map_writable(size)?;
+        let p = address.as_ptr().cast();
+        // SAFETY: all operations address the same new page, before any provider runs.
+        if unsafe {
+            libc::madvise(p, size, libc::MADV_DONTDUMP) != 0
+                || libc::madvise(p, size, libc::MADV_WIPEONFORK) != 0
+                || libc::mlock(p, size) != 0
+        } {
             let failure = io::Error::last_os_error();
             unsafe {
                 libc::munmap(p, size);
             }
             return Err(failure);
         }
-        Ok((address?, size))
+        Ok((address, size))
     }
     pub unsafe fn release(p: NonNull<u8>, size: usize) -> io::Result<()> {
         // Unmapping releases the lock, after erasure, without an unlocked interval.
@@ -315,7 +333,7 @@ mod tests {
         let mut word = UnseenSource::issue([0; 32], pipe(&[0x34, 0x12]))
             .read()
             .unwrap();
-        assert_eq!(word.destination(), [0x34, 0x12]);
+        assert_eq!(*word.slot::<2>().unwrap(), [0x34, 0x12]);
         word.erase();
         // SAFETY: this test still owns the live mapping and checks the whole page.
         let page = unsafe { std::slice::from_raw_parts(word.base().as_ptr(), word.size) };
