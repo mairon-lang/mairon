@@ -104,3 +104,74 @@ Proof.
   - split; intros a H; rewrite machine_clear_region;
     destruct (Nat.leb_spec ptr a),(Nat.ltb_spec a (ptr+count)); simpl; try lia; reflexivity.
 Qed.
+
+(* Model an interrupt between instructions of the decoded leaf. The public
+   component records the instruction offset, pointer, count, accumulator
+   and which arithmetic instruction last set flags, with its public operand.
+   INC/DEC preserve incoming carry, assumed equal in paired runs. Unchanged
+   registers and the return address likewise start equal. Memory is separate:
+   a signal frame containing a public pointer still requires access control. *)
+Inductive flag_source := incoming | incremented (old:nat) | decremented (old:nat).
+(* Offsets 0, 3, 6, 9, 11 and 16 of decode_leaf, respectively. *)
+Inductive instruction := store | advance | decrement | branch | load_result | ret.
+Record context := frame {
+  pc:instruction; pointer:nat; remaining:nat; accumulator:nat; flag_origin:flag_source
+}.
+Definition tick result (s:context) (m:memory) : context * memory :=
+  let p := pointer s in let n := remaining s in
+  let a := accumulator s in let f := flag_origin s in
+  match pc s with
+  | store => (frame advance p n a f, store_zero m p)
+  | advance => (frame decrement (S p) n a (incremented p), m)
+  | decrement => (frame branch p (Nat.pred n) a (decremented n), m)
+  | branch => (frame (if n =? 0 then load_result else store) p n a f, m)
+  | load_result => (frame ret p n result f, m)
+  | ret => (s,m) (* stop at RET, before transfer to the public caller *)
+  end.
+Fixpoint run_prefix fuel result s m : context * memory :=
+  match fuel with
+  | 0 => (s,m)
+  | S k => let '(s',m') := tick result s m in run_prefix k result s' m'
+  end.
+
+Theorem saved_context_independent target bytes result fuel s m1 m2 :
+  decode_leaf target bytes = Some result ->
+  fst (run_prefix fuel result s m1) = fst (run_prefix fuel result s m2).
+Proof.
+  intros _. revert s m1 m2. induction fuel as [|k IH]; intros; [reflexivity|].
+  cbn [run_prefix]. unfold tick. destruct (pc s);
+    apply IH.
+Qed.
+
+Lemma prefix_split k : forall j result s m,
+  run_prefix (k+j) result s m =
+  let '(mid,mem) := run_prefix k result s m in run_prefix j result mid mem.
+Proof.
+  induction k; intros; simpl; [reflexivity|].
+  destruct (tick result s m). apply IHk.
+Qed.
+
+Lemma full_loop n : forall p a f m result,
+  run_prefix (4 * S n + 1) result (frame store p (S n) a f) m =
+    (frame ret (p + S n) 0 result (decremented 1), machine_clear (S n) p m).
+Proof.
+  induction n; intros.
+  - replace (p + 1) with (S p) by lia. reflexivity.
+  - replace (4 * S (S n) + 1) with (4 + (4 * S n + 1)) by lia.
+    rewrite prefix_split. cbn [run_prefix tick pc pointer remaining accumulator
+      flag_origin Nat.pred Nat.eqb].
+    rewrite IHn. replace (p + S (S n)) with (S p + S n) by lia. reflexivity.
+Qed.
+
+(* A trusted host that restores the exact state can resume at any prefix.
+   The proof assumes resumption occurs and no other actor mutates the page.
+   It gives no disposal guarantee for a cancelled or terminated execution. *)
+Theorem resumed_leaf_clears target bytes result n p a f m k j mid mem :
+  decode_leaf target bytes = Some result -> k+j = 4 * S n + 1 ->
+  run_prefix k result (frame store p (S n) a f) m = (mid,mem) ->
+  run_prefix j result mid mem =
+    (frame ret (p + S n) 0 result (decremented 1), machine_clear (S n) p m).
+Proof.
+  intros _ sum prefix. pose proof (full_loop n p a f m result) as H.
+  rewrite <- sum, prefix_split, prefix in H. exact H.
+Qed.

@@ -35,7 +35,7 @@ impl Entry {
         unsafe {
             let entry: unsafe extern "C" fn(*mut u8, usize) -> u32 =
                 std::mem::transmute(self.0.as_ptr());
-            entry(word.address.as_ptr(), word.size) as u16
+            entry(word.base().as_ptr(), word.size) as u16
         }
     }
 }

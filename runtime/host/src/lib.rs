@@ -45,7 +45,7 @@ impl UnseenSource {
         let entry = entry::Entry::prepare(&claim)?;
         let mut word = self.read()?;
         let result = entry.run(&mut word);
-        drop(word);
+        word.finish()?;
         if result != claim.result() {
             return Err(io::Error::other("invalid hosted return"));
         }
@@ -64,6 +64,7 @@ impl UnseenSource {
         // Never propagate provider diagnostics: an external provider could
         // include input contents in its error text.
         if !platform::fill(&self.provider, word.destination()) {
+            word.finish()?;
             return Err(io::Error::other("protected input acquisition failed"));
         }
         Ok(word)
@@ -73,7 +74,7 @@ impl UnseenSource {
 /// Opaque to the application. No data accessor, cloning, display, or default.
 struct ProtectedWord {
     wipe: clear::CheckedWipe,
-    address: NonNull<u8>,
+    address: Option<NonNull<u8>>,
     size: usize,
 }
 
@@ -82,28 +83,53 @@ impl ProtectedWord {
         let wipe = clear::CheckedWipe::acquire()?;
         let (address, size) = platform::allocate()?;
         Ok(Self {
-            address,
+            address: Some(address),
             size,
             wipe,
         })
     }
+    fn base(&self) -> NonNull<u8> {
+        self.address.expect("protected mapping already released")
+    }
     fn destination(&mut self) -> &mut [u8] {
         // SAFETY: the exclusively owned private mapping is at least two bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), 2) }
+        unsafe { std::slice::from_raw_parts_mut(self.base().as_ptr(), 2) }
     }
     fn erase(&mut self) {
         // SAFETY: the unique owner holds a nonempty live writable mapping.
-        unsafe { self.wipe.run(self.address.as_ptr(), self.size) }
+        unsafe { self.wipe.run(self.base().as_ptr(), self.size) }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    fn finish(mut self) -> io::Result<()> {
+        self.cleanup()
+    }
+
+    fn cleanup(&mut self) -> io::Result<()> {
+        self.cleanup_with(|address, size| {
+            // SAFETY: cleanup_with passes the owned mapping once, after erasure.
+            unsafe { platform::release(address, size) }
+        })
+    }
+
+    fn cleanup_with(
+        &mut self,
+        release: impl FnOnce(NonNull<u8>, usize) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(address) = self.address {
+            self.erase();
+            // After this attempt a failed release leaves a zeroed mapping.
+            // Never retry using an address whose ownership may have changed.
+            self.address = None;
+            release(address, self.size)?;
+        }
+        Ok(())
     }
 }
 impl Drop for ProtectedWord {
     fn drop(&mut self) {
-        self.erase();
-        // SAFETY: the unique owner has erased all bytes and relinquishes the mapping.
-        unsafe {
-            platform::release(self.address, self.size);
-        }
+        // The unwind path also wipes before release. Ordinary invocations
+        // use finish() so they can report disposal failure to the issuer.
+        let _ = self.cleanup();
     }
 }
 
@@ -160,11 +186,12 @@ mod platform {
         }
         Ok((address?, size))
     }
-    pub unsafe fn release(p: NonNull<u8>, size: usize) {
+    pub unsafe fn release(p: NonNull<u8>, size: usize) -> io::Result<()> {
         // Unmapping releases the lock, after erasure, without an unlocked interval.
-        unsafe {
-            libc::munmap(p.as_ptr().cast(), size);
+        if unsafe { libc::munmap(p.as_ptr().cast(), size) } != 0 {
+            return Err(io::Error::other("protected page release failed"));
         }
+        Ok(())
     }
 }
 
@@ -244,14 +271,17 @@ mod platform {
         }
         Ok((address, size))
     }
-    pub unsafe fn release(p: NonNull<u8>, _: usize) {
+    pub unsafe fn release(p: NonNull<u8>, _: usize) -> io::Result<()> {
         // Retain a zeroed mapping if unregistration fails. Its address cannot
         // then be recycled while the stale exclusion is registered.
         unsafe {
-            if WerUnregisterExcludedMemoryBlock(p.as_ptr().cast()) == 0 {
-                VirtualFree(p.as_ptr().cast(), 0, 0x8000);
+            if WerUnregisterExcludedMemoryBlock(p.as_ptr().cast()) != 0
+                || VirtualFree(p.as_ptr().cast(), 0, 0x8000) == 0
+            {
+                return Err(io::Error::other("protected page release failed"));
             }
         }
+        Ok(())
     }
 }
 
@@ -266,7 +296,9 @@ mod platform {
             "protected input unsupported on this target",
         ))
     }
-    pub unsafe fn release(_: NonNull<u8>, _: usize) {}
+    pub unsafe fn release(_: NonNull<u8>, _: usize) -> io::Result<()> {
+        Err(io::Error::other("protected page release unavailable"))
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -286,14 +318,38 @@ mod tests {
         assert_eq!(word.destination(), [0x34, 0x12]);
         word.erase();
         // SAFETY: this test still owns the live mapping and checks the whole page.
-        let page = unsafe { std::slice::from_raw_parts(word.address.as_ptr(), word.size) };
+        let page = unsafe { std::slice::from_raw_parts(word.base().as_ptr(), word.size) };
         assert!(page.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn failed_release_sees_only_zeroes_and_is_never_retried() {
+        let mut word = ProtectedWord::allocate().unwrap();
+        let address = word.base();
+        let size = word.size;
+        // Public fixture marks the entire owned mapping, including its tail.
+        unsafe { address.as_ptr().write_bytes(0xa5, size) };
+        let failure = word.cleanup_with(|p, len| {
+            assert_eq!((p, len), (address, size));
+            let erased = unsafe { std::slice::from_raw_parts(p.as_ptr(), len) };
+            assert!(erased.iter().all(|&b| b == 0));
+            Err(io::Error::other("simulated disposal failure"))
+        });
+        assert_eq!(
+            failure.unwrap_err().to_string(),
+            "simulated disposal failure"
+        );
+        word.cleanup_with(|_, _| panic!("duplicate release"))
+            .unwrap();
+        drop(word);
+        // The simulated OS failure retained this mapping. The test owns it.
+        unsafe { platform::release(address, size) }.unwrap();
     }
     #[cfg(target_os = "linux")]
     #[test]
     fn host_mapping_has_required_kernel_flags() {
         let word = UnseenSource::issue([0; 32], pipe(&[0, 0])).read().unwrap();
-        let wanted = word.address.as_ptr() as usize;
+        let wanted = word.base().as_ptr() as usize;
         let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut inside = false;
         for line in maps.lines() {
