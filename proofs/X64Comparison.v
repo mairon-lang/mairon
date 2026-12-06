@@ -63,6 +63,36 @@ Proof.
     end; simpl; auto; exfalso; lia.
 Qed.
 
+(* A context saved at an instruction boundary is a separate copy. Model the
+   low-byte write by SETcc explicitly: it preserves bits 8..63 of RAX. *)
+Definition comparison_boundaries op a b initial_rax initial_flags :=
+  let f := compare_flags a b in
+  let r := bit (setcc op f) in
+  [regs initial_rax a b initial_flags;
+   regs initial_rax a b f;
+   regs (256 * (initial_rax / 256) + r)%N a b f;
+   regs r a b f;
+   regs r 0%N b f;
+   regs r 0%N 0%N f;
+   regs r 0%N 0%N (compare_flags 0 0);
+   regs 0%N 0%N 0%N (compare_flags 0 0)].
+
+(* For each condition, choose public fixtures which produce opposite bits.
+   At each boundary before destruction a complete context can distinguish
+   these two executions, even after both operand registers have been erased. *)
+Definition alternate_operands op : N * N :=
+  match op with below_eq | above => (1,0) | _ => (0,1) end%N.
+
+Theorem saved_context_distinguishes_before_destruction op i :
+  i < 7 ->
+  let '(a,b) := alternate_operands op in
+  let trace := fun x y => comparison_boundaries op x y 0%N (compare_flags 0 0) in
+  nth_error (trace 0%N 0%N) i <> nth_error (trace a b) i.
+Proof.
+  intro H. do 7 (destruct i as [|i]; [destruct op; vm_compute; discriminate|]).
+  lia.
+Qed.
+
 Definition execute_bytes bytes a b := option_map (fun op => execute op a b) (decode bytes).
 
 Theorem checked_comparison bytes op a b :
