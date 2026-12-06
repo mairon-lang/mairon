@@ -1572,6 +1572,53 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
         writer.write_all(bytes).unwrap();
         reader
     };
+    // The issuer controls the public launch record. Only the designated
+    // input travels over stdin. The worker must not consult ambient input
+    // or produce a public result on authorization, replay, or read failure.
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let worker = |digest: [u8; 32], artifact: &[u8], input: std::process::Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_mairon-host"))
+            .arg(hex(&digest))
+            .arg(hex(artifact))
+            .stdin(input)
+            .output()
+            .unwrap()
+    };
+    let completed = worker(identity, &image, pipe(&[0x34, 0x12]).into());
+    assert!(completed.status.success());
+    assert_eq!(completed.stdout, 0u16.to_le_bytes());
+    assert!(completed.stderr.is_empty());
+    // Delivery of the public result is part of successful completion.
+    // Closing the read end before launch makes failure deterministic.
+    let (closed, reply) = std::io::pipe().unwrap();
+    drop(closed);
+    let undelivered = Command::new(env!("CARGO_BIN_EXE_mairon-host"))
+        .arg(hex(&identity))
+        .arg(hex(&image))
+        .stdin(pipe(&[0x34, 0x12]))
+        .stdout(reply)
+        .output()
+        .unwrap();
+    assert!(!undelivered.status.success());
+    assert!(undelivered.stderr.is_empty());
+    let mut unread = pipe(&[0xab, 0xcd]);
+    let bad_image = b"unqualified live comparison";
+    for rejected in [
+        worker([0; 32], &image, unread.try_clone().unwrap().into()),
+        worker(
+            Sha256::digest(bad_image).into(),
+            bad_image,
+            unread.try_clone().unwrap().into(),
+        ),
+        worker(identity, &image, pipe(&[0xab]).into()),
+        worker(identity, &image, fs::File::open(&output).unwrap().into()),
+    ] {
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty() && rejected.stderr.is_empty());
+    }
+    let mut untouched = Vec::new();
+    unread.read_to_end(&mut untouched).unwrap();
+    assert_eq!(untouched, [0xab, 0xcd]);
     for input in [[0, 0], [1, 0], [255, 255], [0x12, 0x34]] {
         let grant = mairon_host::UnseenSource::issue(identity, pipe(&input));
         assert_eq!(grant.invoke(&image).unwrap(), 0);
@@ -1652,8 +1699,23 @@ fn hosted_dead_comparisons_replay_without_materializing_the_input() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    fs::remove_file(source).unwrap();
     let image = fs::read(&bin).unwrap();
+    fs::remove_file(&bin).unwrap();
+    // Nesting keeps the comparison steps, even without a named Boolean
+    // temporary. Operand order may put the public literal on either side.
+    fs::write(&source,"function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind y to x bind c to false != (7 <= y) bind d to c return 65535 }").unwrap();
+    let nested = Command::new(forge)
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        nested.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    assert_eq!(fs::read(&bin).unwrap(), image);
+    fs::remove_file(source).unwrap();
     for payload in [0u16, 6, 7, 8, u16::MAX] {
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(&payload.to_le_bytes()).unwrap();
@@ -1674,6 +1736,26 @@ fn hosted_dead_comparisons_replay_without_materializing_the_input() {
     };
     let receipt: serde_json::Value = serde_json::from_slice(&verify().stdout).unwrap();
     assert_eq!(receipt["protected_steps"], 4);
+    assert_eq!(
+        receipt["confidentiality"]["payload_registers"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        receipt["confidentiality"]["secret_operand_timing_qualified"],
+        false
+    );
+    let storage = image.len() - 56 - 4 - 4; // footer, four lifetime steps, storage record
+    for offset in storage..storage + 4 {
+        let mut bad = image.clone();
+        bad[offset] ^= 1;
+        let end = bad.len() - 32;
+        let digest = Sha256::digest(&bad[..end]);
+        bad[end..].copy_from_slice(&digest);
+        fs::write(&bin, bad).unwrap();
+        let rejected = verify();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("storage evidence"));
+    }
     let mut bad = image;
     let end = bad.len();
     bad[end - 57] = 1; // Last move now claims a word after producing a Boolean.
@@ -1682,4 +1764,14 @@ fn hosted_dead_comparisons_replay_without_materializing_the_input() {
     fs::write(&bin, bad).unwrap();
     assert!(!verify().status.success());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn hosted_nested_comparison_requires_a_literal_sibling() {
+    forge(
+        "build",
+        "function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind b to (x == 7) != (1 == 1) return 0 }",
+        Some("unsupported hosted credential operation"),
+    );
 }

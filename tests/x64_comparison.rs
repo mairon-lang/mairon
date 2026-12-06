@@ -25,7 +25,7 @@ fn snapshots_of_public_fixtures_at_comparison_boundaries() {
     }
 
     for (left, right, bit, cmp_flags) in [(0u64, 0u64, 0u64, 0x44), (0, 1, 1, 0x95), (1, 0, 0, 0)] {
-        let partial = (u64::MAX & !255) | bit;
+        let partial = !0xff_u64 | bit;
         let captured = [
             snapshot!("", left, right),
             snapshot!("cmp ecx, edx", left, right),

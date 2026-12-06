@@ -18,12 +18,12 @@ function preserve(key: Unseen<u16>) -> Unseen<u16> { return key }
 function wrap(value: u16) -> Unseen<u16> { return preserve(Unseen(value)) }
 ```
 
-For a hosted native entry, consume the input once. After acquisition you may move the live protected binding or compare it with a public literal of the same kind. End with a public integer literal. The protected result is discarded. Direct launch exits with an error. A trusted host supplies the designated input and authorized executable identity.
+For a hosted native entry, consume the input once. After acquisition you may move the live protected binding or compare it with a public literal of the same kind. Comparisons may nest if each compares the protected operand with one literal. End with a public integer literal. The protected result is discarded. Direct launch exits with an error. A trusted host supplies the designated input and authorized executable identity.
 
 ```mairon
 function main(input: UnseenSource<u16>) -> u16 {
     bind credential to UnseenSource.read(input)
-    bind matches to credential == 7
+    bind differs to (credential == 7) == false
     return 0
 }
 ```
@@ -101,7 +101,7 @@ function service_port() -> u16 ! {Env} { return configured_port() }
 
 The literal in this example stands in for a configuration value. Forge checks the declared contracts even when a body uses fewer permissions. Removing `! {Env}` from `service_port` makes its call fail verification.
 
-Read [the grammar](references/grammar.md) for supported argument forms and capability names. Use checked code by default. Forge rejects `shadow` and `Shadow` unless the operator supplies a project approval file matching a snapshot authorized by the toolchain distributor. Use trusted returns only under an existing approval and verify the assumption against the intended contract. Constant-time operations and zeroization remain planned.
+Read [the grammar](references/grammar.md) for supported argument forms and capability names. Use checked code by default. Forge rejects `shadow` and `Shadow` unless the operator supplies a project approval file matching a snapshot authorized by the toolchain distributor. Use trusted returns only under an existing approval and verify the assumption against the intended contract. The hosted credential path verifies and clears its protected page. Operations that need a live secret-dependent register result remain unsupported.
 A declared refinement must admit at least one value of its underlying u16 type.
 
 Forge checks the resolved call graph across modules. The current finite computation subset admits acyclic calls with a maximum static depth of 64 functions. Persistent execution and recursive termination proofs remain planned.

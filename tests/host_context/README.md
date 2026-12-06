@@ -1,8 +1,10 @@
 # Saved comparison context on x86-64
 
-This standalone probe delivers a breakpoint after an unsigned comparison has cleared both operands and the arithmetic flags still hold the result of comparing zero with zero. Only RAX among the modeled registers holds the Boolean. The process handles its own breakpoint and checks the address, RAX, RCX, RDX and the six arithmetic flags. Each invocation exits from the handler. The two public inputs exercise opposite results.
+The public fixture compares zero with its input, clears the operands and resets the arithmetic flags. The continuation stores the Boolean in a four-byte test slot, clears EAX, reloads the slot into EAX, clears the slot and finally clears EAX. Seven breakpoints check the register state, flags and slot across the transfer, including the two boundaries where both locations hold the Boolean. A nonzero initial slot marker detects a missing store even for a false result.
 
-Run these commands from this directory. Use a temporary build directory for the outputs. A zero exit status from **each** invocation means its context matched. Run outside a debugger so the process receives the breakpoint.
+Each invocation runs three times. Leaving the delivered RAX alone preserves the Boolean. Clearing it before the store changes a true result to false. Clearing it after the store preserves the later reload. The fixture uses ordinary memory and public inputs. The modeled security argument assumes an exclusively owned protected slot at a fixed public address.
+
+The Cargo integration test `cargo test --test transfer` checks the same linked assembly against the Council fragment rule and mutates both the bytes and the location claims. Run the following standalone delivery commands from this directory. Use a temporary build directory for the outputs. A zero exit status from **each** invocation means its context matched. Run outside a debugger so the process receives the breakpoint.
 
 **Linux x86-64 with glibc**
 
@@ -17,7 +19,7 @@ cc -Wall -Wextra -Werror -O2 delivery.c "$d/fixture.o" -o "$d/probe" &&
 
 ```bat
 set "probe_dir=%TEMP%\mairon-context-%RANDOM%-%RANDOM%"
-mkdir "%probe_dir%" && rustc --edition 2021 --emit=obj -C panic=abort comparison.rs -o "%probe_dir%\fixture.obj" && cl /nologo /W4 /WX /O2 delivery.c "%probe_dir%\fixture.obj" /Fo"%probe_dir%\delivery.obj" /Fe:"%probe_dir%\probe.exe" && "%probe_dir%\probe.exe" 0 && "%probe_dir%\probe.exe" 1
+mkdir "%probe_dir%" && rustc --edition 2021 --emit=obj -C panic=abort comparison.rs -o "%probe_dir%\fixture.obj" && cl /std:c11 /nologo /W4 /WX /O2 delivery.c "%probe_dir%\fixture.obj" /Fo"%probe_dir%\delivery.obj" /Fe:"%probe_dir%\probe.exe" && "%probe_dir%\probe.exe" 0 && "%probe_dir%\probe.exe" 1
 ```
 
-The probe exercises ordinary user-mode exception or signal delivery on the executing host. It cannot establish how the host handles nested delivery, scheduling, dumps, termination or erasure of saved contexts. It has no credential source and grants no native admission.
+The Windows probe registers its thread stack for WER exclusion and checks that the delivered CONTEXT fits entirely within that range. The Linux probe disables process dumpability and checks the setting before signal delivery. Both probes still observe the saved Boolean in their own handler. It cannot establish how the host handles nested delivery, scheduling, dumps, termination or erasure of saved contexts. It has no credential source and grants no native admission.

@@ -201,11 +201,12 @@ pub(crate) fn credential(plan: &crate::check::native::CredentialEntry, windows: 
     if windows {
         word(&mut image, 0x714, 0x1000 + deny.len() as u32);
     }
-    let hosted = super::machine::HostedLeaf::lower(plan, windows).encode();
+    let (hosted, storage) = super::machine::HostedLeaf::lower(plan, windows).encode();
     put(&mut image, start + 32, &hosted);
     let length = image.len() as u64;
     image.resize(image.len().next_multiple_of(4096), 0);
-    image.extend(crate::council::credential::CONTRACT);
+    image.extend(b"MAIHOST\x02\x01\x02\x03\x04");
+    image.extend(storage);
     image.extend(plan.steps().iter().map(|step| step.evidence()));
     image.extend(b"MAIINSCR");
     image.extend([1, 1, 1, 4, if windows { 1 } else { 2 }, 3]);
@@ -220,6 +221,35 @@ pub(crate) fn credential(plan: &crate::check::native::CredentialEntry, windows: 
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    #[test]
+    fn council_rejects_every_single_bit_change_to_the_hosted_leaf() {
+        use crate::{check, council, lexer, parser, project::AdmittedProject};
+        use sha2::{Digest, Sha256};
+        let source = "function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind b to x == 7 return 19 }";
+        let programs = [parser::parse(lexer::lex(source).unwrap(), source.len()).unwrap()];
+        let imports = [Default::default()];
+        let project = AdmittedProject::untrusted_fixture(&programs, &imports).unwrap();
+        let plan = check::check(&project).unwrap().credential_entry().unwrap();
+        for windows in [false, true] {
+            let image = credential(&plan, windows);
+            let (claim, _) = council::credential::replay(&image).unwrap();
+            let start = claim.entry().as_ptr() as usize - image.as_ptr() as usize;
+            let end = image.len() - 32;
+            for byte in start..start + claim.entry().len() {
+                for bit in 0..8 {
+                    let mut modified = image.clone();
+                    modified[byte] ^= 1 << bit;
+                    let digest = Sha256::digest(&modified[..end]);
+                    modified[end..].copy_from_slice(&digest);
+                    assert!(
+                        council::credential::replay(&modified).is_err(),
+                        "accepted mutation at byte {byte}, bit {bit}, windows={windows}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]

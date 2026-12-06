@@ -55,11 +55,15 @@ impl<'a> HostedLeaf<'a> {
             input: LockedPage { address, extent },
         }
     }
-    pub(super) fn encode(self) -> Vec<u8> {
+    pub(super) fn encode(self) -> (Vec<u8>, [u8; 4]) {
         let mut code = Vec::with_capacity(17);
+        let pointer = self.input.address as u8;
+        let extent = self.input.extent as u8;
         self.input.destroy(&mut code);
+        let wipe_end = u8::try_from(code.len()).expect("fixed hosted leaf fits u8");
         code.extend(super::load_public_result(self.source.result()));
+        let return_offset = u8::try_from(code.len()).expect("fixed hosted leaf fits u8");
         code.push(0xc3);
-        code
+        (code, [pointer, extent, wipe_end, return_offset])
     }
 }

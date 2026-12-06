@@ -7,7 +7,11 @@ const HEADER: usize = 24;
 const FOOTER: usize = HEADER + 32;
 // Versioned obligation sequence: consume host grant; read exactly one u16 to
 // locked storage; clear full extent; return public word. No payload field.
-pub const CONTRACT: &[u8] = b"MAIHOST\x01\x01\x02\x03\x04";
+// Version 2 also binds the storage ABI and destruction boundary. Register
+// numbers are x86 encoding numbers. The final fields name the first offset
+// after the wipe loop and the RET offset. No caller-supplied policy flags.
+const CONTRACT: &[u8] = b"MAIHOST\x02\x01\x02\x03\x04";
+const STORAGE_SIZE: usize = 4;
 
 pub struct Checked<'a> {
     windows: bool,
@@ -42,8 +46,10 @@ pub fn replay(bytes: &[u8]) -> Result<(Checked<'_>, &[u8]), String> {
     };
     let length = if windows { 2048usize } else { 8198usize };
     let pad = length.next_multiple_of(4096);
-    if base < pad + CONTRACT.len()
-        || base > pad + CONTRACT.len() + 1024
+    let storage = pad + CONTRACT.len();
+    let steps_start = storage + STORAGE_SIZE;
+    if base < steps_start
+        || base > steps_start + 1024
         || header[16..] != (length as u64).to_le_bytes()
         || !bytes[pad..base].starts_with(CONTRACT)
         || bytes[length..pad].iter().any(|b| *b != 0)
@@ -56,7 +62,7 @@ pub fn replay(bytes: &[u8]) -> Result<(Checked<'_>, &[u8]), String> {
     // A word is the sole live slot after acquisition. A move consumes and
     // transfers it; a total comparison consumes it and yields a protected
     // Boolean. The terminal rule destroys the final slot in either state.
-    let steps = &bytes[pad + CONTRACT.len()..base];
+    let steps = &bytes[steps_start..base];
     let mut boolean = false;
     for &step in steps {
         match (boolean, step) {
@@ -100,6 +106,11 @@ pub fn replay(bytes: &[u8]) -> Result<(Checked<'_>, &[u8]), String> {
         || entry[14..] != [0, 0, 0xc3]
     {
         return Err("invalid hosted erasure or public return".into());
+    }
+    // Reconstruct from the validated machine operands and instruction
+    // boundaries. A well-formed record for the other ABI cannot be reused.
+    if bytes[storage..steps_start] != [entry[1], entry[8] & 7, 11, 16] {
+        return Err("hosted storage evidence disagrees with executable".into());
     }
     Ok((
         Checked {

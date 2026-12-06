@@ -101,6 +101,7 @@ pub struct CredentialEntry {
     result: u16,
     steps: Vec<ProtectedStep>,
 }
+const MAX_PROTECTED_STEPS: usize = 1024;
 /// Each step consumes the sole live protected value. Comparisons are total;
 /// their protected result is never released by the hosted return rule.
 #[derive(Clone, Copy)]
@@ -181,28 +182,17 @@ impl VerifiedProject<'_> {
         let mut current = first.offset;
         let mut ty = Scalar::Word;
         let mut steps = Vec::new();
-        if rest.len() > 1024 {
-            return None;
-        }
         for stmt in rest {
+            if steps.len() == MAX_PROTECTED_STEPS {
+                return None;
+            }
             let parser::Statement::Bind { name, value, .. } = stmt else {
                 return None;
             };
-            let live = |e: &parser::Expression| matches!(e,parser::Expression::Atom(t) if self.typed.symbols.get(&t.offset)==Some(&current));
-            let literal = |e: &parser::Expression| matches!(e,parser::Expression::Atom(t) if match ty {Scalar::Word=>t.kind=="number",Scalar::Bool=>t.boolean()});
-            if live(value) {
+            let before = steps.len();
+            ty = self.protected_expression(value, current, ty, &mut steps)?;
+            if before == steps.len() {
                 steps.push(ProtectedStep::Move(ty));
-            } else if let parser::Expression::Binary(op, a, b) = value {
-                let comparison = *self.typed.comparisons.get(&op.offset)?;
-                if !(live(a) && literal(b) || live(b) && literal(a)) {
-                    return None;
-                }
-                // The rule is parametric in the public literal and operand
-                // order. Both orders are total for the admitted scalar types.
-                steps.push(ProtectedStep::Compare(ty, comparison));
-                ty = Scalar::Bool;
-            } else {
-                return None;
             }
             current = name.offset;
         }
@@ -210,6 +200,43 @@ impl VerifiedProject<'_> {
             result: u16::try_from(value.integer().ok()?).ok()?,
             steps,
         })
+    }
+
+    // Follow the single protected operand down to the resolved live slot,
+    // then record each comparison in evaluation order. Only literal siblings
+    // may disappear: other expressions can fail or have observable effects.
+    fn protected_expression(
+        &self,
+        expr: &parser::Expression,
+        current: usize,
+        ty: Scalar,
+        steps: &mut Vec<ProtectedStep>,
+    ) -> Option<Scalar> {
+        match expr {
+            parser::Expression::Atom(t) if self.typed.symbols.get(&t.offset) == Some(&current) => {
+                Some(ty)
+            }
+            parser::Expression::Binary(op, left, right) => {
+                let comparison = *self.typed.comparisons.get(&op.offset)?;
+                let literal_kind = |expr: &parser::Expression| match expr {
+                    parser::Expression::Atom(t) if t.kind == "number" => Some(Scalar::Word),
+                    parser::Expression::Atom(t) if t.boolean() => Some(Scalar::Bool),
+                    _ => None,
+                };
+                let (operand, literal) = match (literal_kind(left), literal_kind(right)) {
+                    (Some(kind), None) => (right, kind),
+                    (None, Some(kind)) => (left, kind),
+                    _ => return None,
+                };
+                let input = self.protected_expression(operand, current, ty, steps)?;
+                if input != literal || steps.len() >= MAX_PROTECTED_STEPS {
+                    return None;
+                }
+                steps.push(ProtectedStep::Compare(input, comparison));
+                Some(Scalar::Bool)
+            }
+            _ => None,
+        }
     }
 
     pub fn native(&self) -> Result<Program, Diagnostic> {

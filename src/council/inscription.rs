@@ -135,9 +135,21 @@ pub fn verify(path: &std::path::Path) -> Result<serde_json::Value, String> {
     let bytes = read(file)?;
     if bytes.len() >= FOOTER && bytes[bytes.len() - FOOTER + 11] == 4 {
         let (claim, steps) = super::credential::replay(&bytes)?;
-        return Ok(
-            serde_json::json!({"outcome":"hosted-read-discard-verified","target":if claim.windows(){"windows-x64"}else{"linux-x86-64"},"protected_steps":steps.len(),"requires_host":true,"result_on_success":claim.result(),"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))}),
-        );
+        return Ok(serde_json::json!({
+            "outcome": "hosted-read-discard-verified",
+            "target": if claim.windows() { "windows-x64" } else { "linux-x86-64" },
+            "protected_steps": steps.len(),
+            "requires_host": true,
+            "result_on_success": claim.result(),
+            "confidentiality": {
+                "model": "hosted-architectural-erasure-v2",
+                "storage": "single-host-protected-page",
+                "payload_registers": [],
+                "authorized_disclosures": [],
+                "secret_operand_timing_qualified": false
+            },
+            "artifact_sha256": format!("{:x}", Sha256::digest(&bytes))
+        }));
     }
     let claim = replay(&bytes)?;
     Ok(

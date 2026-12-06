@@ -118,3 +118,89 @@ Proof.
   unfold destroy_result. destruct (list_eq_dec _ _ _); [|discriminate].
   intro E. inversion E. reflexivity.
 Qed.
+
+(* A trusted handler can overwrite one delivered copy of RAX. The other
+   fields in that same frame are untouched. This models neither OS copies
+   elsewhere nor permission to discard a result needed by a continuation. *)
+Definition clear_saved_rax s := regs 0%N (ecx s) (edx s) (status s).
+
+Theorem saved_rax_clear_before_flag_cleanup_insufficient op i :
+  i < 6 ->
+  let saved x y := option_map clear_saved_rax
+    (nth_error (comparison_boundaries op x y 0%N (compare_flags 0 0)) i) in
+  saved 0%N 1%N <> saved 1%N 0%N.
+Proof.
+  intro H. do 6 (destruct i as [|i]; [destruct op; vm_compute; discriminate|]).
+  lia.
+Qed.
+
+Theorem saved_rax_clear_at_destruction op a b initial flags_in :
+  option_map clear_saved_rax
+    (nth_error (comparison_boundaries op a b initial flags_in) 6) =
+  Some (regs 0%N 0%N 0%N (flags false true true false false false)).
+Proof. reflexivity. Qed.
+
+Theorem resumed_destruction_agrees suffix s post :
+  destroy_result suffix s = Some post ->
+  destroy_result suffix (clear_saved_rax s) = Some post.
+Proof.
+  unfold destroy_result. destruct (list_eq_dec _ _ _); [|discriminate].
+  exact (fun H => H).
+Qed.
+
+(* A continuation with one exclusively owned 32-bit slot at a fixed public
+   address in R8. States pair EAX with that slot. MOV preserves flags. The
+   store/clear and load/clear pairs are separate interruptible instructions. *)
+Inductive transfer_op := store_eax | zero_eax | load_eax | zero_slot.
+Definition transfer_step op (s:N*N) : N*N :=
+  let '(a,m) := s in
+  match op with store_eax => (a,a) | zero_eax => (0%N,m)
+  | load_eax => (m,m) | zero_slot => (a,0%N) end.
+Definition transfer_ops := [store_eax; zero_eax; load_eax; zero_slot; zero_eax].
+Definition transfer_prefix count (s:N*N) :=
+  fold_left (fun st op => transfer_step op st) (firstn count transfer_ops) s.
+
+Theorem live_transfer_boundaries v initial :
+  let s := (bit v, initial) in
+  map (fun n => transfer_prefix n s) [1;2;3;4;5] =
+    [(bit v,bit v); (0%N,bit v); (bit v,bit v); (bit v,0%N); (0%N,0%N)].
+Proof. reflexivity. Qed.
+
+(* If the saved RAX is the only copy on entry, prematurely clearing it
+   changes a true result into false at the later use, for any old slot. *)
+Theorem premature_clear_changes_live_use initial :
+  fst (transfer_prefix 4 (0%N,initial)) <> fst (transfer_prefix 4 (bit true,initial)).
+Proof. discriminate. Qed.
+
+(* Once the store completed, clearing the saved RAX early no longer
+   affects the value at that use, even if a trap preceded the EAX clear. *)
+Theorem after_store_slot_suffices v initial :
+  let '(a,m) := transfer_prefix 1 (bit v,initial) in
+  fold_left (fun st op => transfer_step op st) [zero_eax;load_eax;zero_slot] (0%N,m)
+    = (bit v,0%N).
+Proof. reflexivity. Qed.
+
+Definition transfer_encoding op : list nat :=
+  match op with
+  | store_eax => [65;137;0] | zero_eax => [184;0;0;0;0]
+  | load_eax => [65;139;0] | zero_slot => [65;199;0;0;0;0;0]
+  end.
+
+(* Derive the mask by running both possible Boolean values with equal public
+   slot contents. Only the two tracked data locations vary in this model. *)
+Definition transfer_boundary n initial :=
+  let '(a,m) := transfer_prefix n (bit false,initial) in
+  let '(b,k) := transfer_prefix n (bit true,initial) in
+  (length (flat_map transfer_encoding (firstn n transfer_ops)),
+   (if N.eqb a b then 0 else 1) + (if N.eqb m k then 0 else 2)).
+
+Theorem canonical_transfer_certificate initial :
+  flat_map transfer_encoding transfer_ops =
+    [65;137;0;184;0;0;0;0;65;139;0;65;199;0;0;0;0;0;184;0;0;0;0] /\
+  map (fun n => transfer_boundary n initial) [0;1;2;3;4;5] =
+    [(0,1);(3,3);(8,2);(11,3);(18,1);(23,0)].
+Proof.
+  split; [reflexivity|]. unfold transfer_boundary.
+  cbn [map transfer_prefix transfer_ops firstn fold_left transfer_step bit fst snd].
+  rewrite N.eqb_refl. reflexivity.
+Qed.
