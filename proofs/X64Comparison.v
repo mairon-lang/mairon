@@ -261,3 +261,48 @@ Proof.
   unfold abandon_prefix. rewrite L, Nat.min_id.
   rewrite skipn_all2 by lia. rewrite app_nil_r. reflexivity.
 Qed.
+
+(* Each interruption stops a cleanup pass after an arbitrary number of
+   stores and registers the newly delivered frame. The required number of stores depends on the frame count
+   alone, for a given interruption history. *)
+Fixpoint interrupted_passes (events:list (nat*N)) (slot:N) (frames:list N)
+    : N * list N :=
+  match events with
+  | [] => (slot,frames)
+  | (stores,inner)::rest =>
+      let '(m,fs) := abandon_prefix stores slot frames in
+      interrupted_passes rest m (inner::fs)
+  end.
+
+Lemma interrupted_passes_extent events slot frames :
+  length (snd (interrupted_passes events slot frames)) =
+  length events + length frames.
+Proof.
+  revert slot frames. induction events as [|[stores inner] rest IH]; intros slot frames.
+  - reflexivity.
+  - cbn [interrupted_passes].
+    pose proof (abandon_preserves_extent stores slot frames) as H.
+    destruct (abandon_prefix stores slot frames) as [m fs].
+    rewrite IH. simpl in *. lia.
+Qed.
+
+Theorem finish_after_finite_interruptions events slot frames :
+  let '(m,fs) := interrupted_passes events slot frames in
+  let count := length events + length frames in
+  abandon_prefix (S count) m fs = (0%N, repeat 0%N count).
+Proof.
+  pose proof (interrupted_passes_extent events slot frames) as H.
+  destruct (interrupted_passes events slot frames) as [m fs]. simpl in H.
+  rewrite <- H. unfold abandon_prefix. rewrite Nat.min_id, skipn_all, app_nil_r.
+  reflexivity.
+Qed.
+
+(* One fewer frame store can leave a true Boolean in the oldest frame,
+   regardless of the number or contents of newer frames. *)
+Theorem short_pass_preserves_oldest slot newer :
+  abandon_prefix (S (length newer)) slot (newer ++ [1%N]) =
+  (0%N, repeat 0%N (length newer) ++ [1%N]).
+Proof.
+  unfold abandon_prefix. rewrite app_length, Nat.min_l by lia.
+  rewrite skipn_app, skipn_all, Nat.sub_diag. reflexivity.
+Qed.

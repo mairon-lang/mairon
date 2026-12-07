@@ -43,7 +43,7 @@ static LONG inspect_inner(EXCEPTION_POINTERS *event) {
         event->ExceptionRecord->ExceptionAddress != (const void *)probe_inner)
         return EXCEPTION_CONTINUE_SEARCH;
     if (inner_seen || observed != abandon_at || s->Rip != (uintptr_t)probe_inner ||
-        s->Rax != (unsigned)expected)
+        s->Rax != (unsigned)expected || s->Rcx != 0)
         ExitProcess(1);
     s->Rax = 0;
     inner_seen = 1;
@@ -86,14 +86,14 @@ static void inspect(int number, siginfo_t *info, void *context) {
     volatile greg_t *r = ((ucontext_t *)context)->uc_mcontext.gregs;
     (void)info;
     if (number == SIGTRAP && nested && (uintptr_t)r[REG_RIP] == (uintptr_t)probe_inner + 1) {
-        if (inner_seen || observed != abandon_at || r[REG_RAX] != expected)
+        if (inner_seen || observed != abandon_at || r[REG_RAX] != expected || r[REG_RDI] != 0)
             _exit(1);
         r[REG_RAX] = 0;
         inner_seen = 1;
         return;
     }
     /* Linux resumes at the byte after INT3. */
-    if (number != SIGTRAP || !matches((uintptr_t)r[REG_RIP] - 1,
+    if (number != SIGTRAP || r[REG_RDI] != 0 || !matches((uintptr_t)r[REG_RIP] - 1,
         r[REG_RAX], r[REG_RCX], r[REG_RDX], r[REG_EFL]))
         _exit(1);
     if (observed == abandon_at) {

@@ -9,7 +9,8 @@ core::arch::global_asm!(
     ".text",
     ".globl mairon_fixture_transfer",
     "mairon_fixture_transfer:",
-    "mov eax, ecx"
+    "mov eax, ecx",
+    "mov ecx, 0"
 );
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(
@@ -17,6 +18,7 @@ core::arch::global_asm!(
     ".globl mairon_fixture_transfer",
     "mairon_fixture_transfer:",
     "mov eax, edi",
+    "mov edi, 0",
     "mov r8, rdx"
 );
 
@@ -41,9 +43,9 @@ fn checked_transfer_uses_an_exclusive_protected_slot() {
     let start = mairon_fixture_transfer as *const u8;
     let end = &raw const mairon_fixture_transfer_end;
     let prefix: &[u8] = if cfg!(windows) {
-        &[0x89, 0xc8]
+        &[0x89, 0xc8, 0xb9, 0, 0, 0, 0]
     } else {
-        &[0x89, 0xf8, 0x49, 0x89, 0xd0]
+        &[0x89, 0xf8, 0xbf, 0, 0, 0, 0, 0x49, 0x89, 0xd0]
     };
     let length = prefix.len() + 23 + 1;
     assert_eq!((end as usize).checked_sub(start as usize), Some(length));

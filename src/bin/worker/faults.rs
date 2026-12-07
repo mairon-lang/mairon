@@ -1,9 +1,9 @@
-//! A verified hosted leaf has no recoverable integer arithmetic or illegal
+//! A verified hosted leaf has no recoverable memory-access, integer arithmetic or illegal
 //! instruction fault. Terminate this one-shot worker on these fault paths.
 
 #[cfg(target_os = "linux")]
 pub(super) fn install() -> Option<()> {
-    // Install both dispositions before unblocking pending faults. The
+    // Install the dispositions before unblocking pending faults. The
     // dedicated worker does not need to restore the issuer's signal mask.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
@@ -12,7 +12,7 @@ pub(super) fn install() -> Option<()> {
         if libc::sigemptyset(&mut action.sa_mask) != 0 || libc::sigemptyset(&mut signals) != 0 {
             return None;
         }
-        for signal in [libc::SIGFPE, libc::SIGILL] {
+        for signal in [libc::SIGFPE, libc::SIGILL, libc::SIGSEGV, libc::SIGBUS] {
             if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0
                 || libc::sigaddset(&mut signals, signal) != 0
             {
@@ -28,7 +28,9 @@ pub(super) fn install() -> Option<()> {
 pub(super) fn install() -> Option<()> {
     use windows_sys::Win32::{
         Foundation::{
+            EXCEPTION_ACCESS_VIOLATION, EXCEPTION_DATATYPE_MISALIGNMENT,
             EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_INT_OVERFLOW,
+            EXCEPTION_IN_PAGE_ERROR,
         },
         System::{
             Diagnostics::Debug::{
@@ -43,7 +45,12 @@ pub(super) fn install() -> Option<()> {
         let code = unsafe { (*(*event).ExceptionRecord).ExceptionCode };
         if matches!(
             code,
-            EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_INT_DIVIDE_BY_ZERO | EXCEPTION_INT_OVERFLOW
+            EXCEPTION_ACCESS_VIOLATION
+                | EXCEPTION_DATATYPE_MISALIGNMENT
+                | EXCEPTION_IN_PAGE_ERROR
+                | EXCEPTION_ILLEGAL_INSTRUCTION
+                | EXCEPTION_INT_DIVIDE_BY_ZERO
+                | EXCEPTION_INT_OVERFLOW
         ) {
             unsafe { TerminateProcess(GetCurrentProcess(), 70) };
             std::process::abort();
@@ -61,12 +68,15 @@ mod tests {
         const CHILD: &str = "MAIRON_TEST_WORKER_FAULT";
         #[cfg(windows)]
         let cases = [
+            windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION,
+            windows_sys::Win32::Foundation::EXCEPTION_DATATYPE_MISALIGNMENT,
+            windows_sys::Win32::Foundation::EXCEPTION_IN_PAGE_ERROR,
             windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION,
             windows_sys::Win32::Foundation::EXCEPTION_INT_DIVIDE_BY_ZERO,
             windows_sys::Win32::Foundation::EXCEPTION_INT_OVERFLOW,
         ];
         #[cfg(target_os = "linux")]
-        let cases = [libc::SIGFPE, libc::SIGILL];
+        let cases = [libc::SIGFPE, libc::SIGILL, libc::SIGSEGV, libc::SIGBUS];
         if let Ok(case) = std::env::var(CHILD) {
             let code = case.parse::<i32>().unwrap();
             assert!(cases.contains(&code));

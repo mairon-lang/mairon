@@ -16,6 +16,7 @@ core::arch::global_asm!(
     "probe_compare:",
     "mov r8, rsi",
     "mov edx, edi",
+    "mov edi, 0",
     "jmp probe_body"
 );
 
@@ -61,7 +62,7 @@ core::arch::global_asm!(
 // Separate public fixture called by the outer handler. A single trap saves
 // the supplied Boolean again. Return its restored EAX to the outer handler.
 #[cfg(windows)]
-core::arch::global_asm!(".text", ".globl probe_nested", "probe_nested:", "mov eax, ecx", "jmp probe_inner");
+core::arch::global_asm!(".text", ".globl probe_nested", "probe_nested:", "mov eax, ecx", "mov ecx, 0", "jmp probe_inner");
 #[cfg(target_os = "linux")]
-core::arch::global_asm!(".text", ".globl probe_nested", "probe_nested:", "mov eax, edi", "jmp probe_inner");
+core::arch::global_asm!(".text", ".globl probe_nested", "probe_nested:", "mov eax, edi", "mov edi, 0", "jmp probe_inner");
 core::arch::global_asm!(".text", ".globl probe_inner", "probe_inner:", "int3", "ret");

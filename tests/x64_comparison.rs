@@ -4,11 +4,10 @@
 
 #[test]
 fn snapshots_of_public_fixtures_at_comparison_boundaries() {
-    // Sample architectural state after each prefix of the unsigned-below
-    // fragment. PUSHFQ immediately follows the prefix, so the observer
-    // cannot alter arithmetic flags before recording them.
+    // PUSHFQ immediately follows each prefix so the observer cannot change
+    // arithmetic flags before recording them.
     macro_rules! snapshot {
-        ($prefix:literal, $left:expr, $right:expr) => {{
+        ($prefix:expr, $left:expr, $right:expr) => {{
             let (mut a, mut c, mut d) = (u64::MAX, $left, $right);
             let flags: u64;
             // SAFETY: these fixed prefixes use only the declared registers
@@ -24,31 +23,59 @@ fn snapshots_of_public_fixtures_at_comparison_boundaries() {
         }};
     }
 
-    for (left, right, bit, cmp_flags) in [(0u64, 0u64, 0u64, 0x44), (0, 1, 1, 0x95), (1, 0, 0, 0)] {
-        let partial = !0xff_u64 | bit;
-        let captured = [
-            snapshot!("", left, right),
-            snapshot!("cmp ecx, edx", left, right),
-            snapshot!("cmp ecx, edx\nsetb al", left, right),
-            snapshot!("cmp ecx, edx\nsetb al\nmovzx eax, al", left, right),
-            snapshot!("cmp ecx, edx\nsetb al\nmovzx eax, al\nmov ecx, 0", left, right),
-            snapshot!("cmp ecx, edx\nsetb al\nmovzx eax, al\nmov ecx, 0\nmov edx, 0", left, right),
-            snapshot!("cmp ecx, edx\nsetb al\nmovzx eax, al\nmov ecx, 0\nmov edx, 0\ncmp ecx, ecx", left, right),
-            snapshot!("cmp ecx, edx\nsetb al\nmovzx eax, al\nmov ecx, 0\nmov edx, 0\ncmp ecx, ecx\nmov eax, 0", left, right),
-        ];
-        assert_eq!(
-            captured,
-            [
-                (u64::MAX, left, right, 0x44),
-                (u64::MAX, left, right, cmp_flags),
-                (partial, left, right, cmp_flags),
-                (bit, left, right, cmp_flags),
-                (bit, 0, right, cmp_flags),
-                (bit, 0, 0, cmp_flags),
-                (bit, 0, 0, 0x44),
-                (0, 0, 0, 0x44),
-            ]
-        );
+    macro_rules! check_boundaries {
+        ($condition:literal, $bit:expr, $left:ident, $right:ident, $cmp_flags:ident) => {{
+            let bit = u64::from($bit);
+            let partial = !0xff_u64 | bit;
+            macro_rules! after_setcc {
+                ($suffix:literal) => {
+                    snapshot!(
+                        concat!("cmp ecx, edx\n", $condition, " al", $suffix),
+                        $left,
+                        $right
+                    )
+                };
+            }
+            let captured = [
+                snapshot!("", $left, $right),
+                snapshot!("cmp ecx, edx", $left, $right),
+                after_setcc!(""),
+                after_setcc!("\nmovzx eax, al"),
+                after_setcc!("\nmovzx eax, al\nmov ecx, 0"),
+                after_setcc!("\nmovzx eax, al\nmov ecx, 0\nmov edx, 0"),
+                after_setcc!("\nmovzx eax, al\nmov ecx, 0\nmov edx, 0\ncmp ecx, ecx"),
+                after_setcc!("\nmovzx eax, al\nmov ecx, 0\nmov edx, 0\ncmp ecx, ecx\nmov eax, 0"),
+            ];
+            assert_eq!(
+                captured,
+                [
+                    (u64::MAX, $left, $right, 0x44),
+                    (u64::MAX, $left, $right, $cmp_flags),
+                    (partial, $left, $right, $cmp_flags),
+                    (bit, $left, $right, $cmp_flags),
+                    (bit, 0, $right, $cmp_flags),
+                    (bit, 0, 0, $cmp_flags),
+                    (bit, 0, 0, 0x44),
+                    (0, 0, 0, 0x44),
+                ]
+            );
+        }};
+    }
+
+    // Exercise equality, unsigned borrow, nibble borrow and low-byte parity.
+    for (left, right, cmp_flags) in [
+        (0u64, 0u64, 0x44),
+        (0, 1, 0x95),
+        (1, 0, 0),
+        (16, 1, 0x14),
+        (u16::MAX as u64, 0, 0x04),
+    ] {
+        check_boundaries!("setb", left < right, left, right, cmp_flags);
+        check_boundaries!("setae", left >= right, left, right, cmp_flags);
+        check_boundaries!("sete", left == right, left, right, cmp_flags);
+        check_boundaries!("setne", left != right, left, right, cmp_flags);
+        check_boundaries!("setbe", left <= right, left, right, cmp_flags);
+        check_boundaries!("seta", left > right, left, right, cmp_flags);
     }
 }
 
