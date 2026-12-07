@@ -7,14 +7,22 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install test dependencies
+      - name: Install Linux test dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential z3
+
+      - name: Install Rust toolchain
+        run: |
           rustup toolchain install stable --profile minimal -c rustfmt -c clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -22,7 +30,8 @@ jobs:
       - name: Check formatting
         run: cargo +stable fmt --check
 
-      - name: Measure the runner toolchain
+      - name: Measure the Linux runner toolchain
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           rustc_path="$(rustup which --toolchain stable rustc)"
@@ -55,8 +64,79 @@ jobs:
             printf 'FORGE_NATIVE_TOOLCHAIN_SHA256=%s\n' "$toolchain_digest"
           } >> "$GITHUB_ENV"
 
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+
+      - name: Measure the Windows runner toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = 'z3-4.15.4'
+          $archive = "$tag-x64-win.zip"
+          $asset = (gh api repos/Z3Prover/z3/releases/tags/$tag | ConvertFrom-Json).assets |
+            Where-Object name -eq $archive
+          gh release download $tag --repo Z3Prover/z3 --pattern $archive --dir $env:RUNNER_TEMP
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          if ("sha256:$((Get-FileHash $zip).Hash)" -ne $asset.digest) { throw 'Z3 release digest mismatch' }
+          Expand-Archive $zip $env:RUNNER_TEMP
+          $z3 = Join-Path $env:RUNNER_TEMP "$tag-x64-win/bin/z3.exe"
+          $rustc = rustup which --toolchain stable rustc
+          $sysroot = & $rustc --print sysroot
+          $linker = (Get-Command link.exe).Source
+          $libs = $env:LIB.Split(';', [StringSplitOptions]::RemoveEmptyEntries)
+          cargo +stable build --locked
+          $digest = & ./target/debug/forge.exe toolchain-id $sysroot $linker @libs
+          @(
+            "FORGE_TRUSTED_RUSTC=$rustc"
+            "FORGE_TRUSTED_RUSTC_SHA256=$((Get-FileHash $rustc).Hash)"
+            "FORGE_TRUSTED_Z3=$z3"
+            "FORGE_TRUSTED_Z3_SHA256=$((Get-FileHash $z3).Hash)"
+            "FORGE_NATIVE_SYSROOT=$sysroot"
+            "FORGE_NATIVE_LINKER=$linker"
+            "FORGE_NATIVE_LIB_DIRS=$($libs -join ';')"
+            "FORGE_NATIVE_TOOLCHAIN_SHA256=$digest"
+          ) >> $env:GITHUB_ENV
+
       - name: Run Clippy
         run: cargo +stable clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo +stable test --locked
+
+      - name: Check saved-context delivery
+        working-directory: tests/host_context
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location $env:RUNNER_TEMP
+          $src = Join-Path $env:GITHUB_WORKSPACE tests/host_context
+          rustc +stable --edition 2021 --emit=obj -C panic=abort "$src/comparison.rs" -o fixture.obj
+          if ($IsWindows) {
+            cl /std:c11 /nologo /W4 /WX /O2 "$src/delivery.c" fixture.obj /Fe:probe.exe
+          } else {
+            cc -Wall -Wextra -Werror -O2 "$src/delivery.c" fixture.obj -o probe
+          }
+          foreach ($value in 0,1) {
+            & ./probe $value
+            foreach ($stop in 0,1,2,3,4,5,6,'n2','n4') { & ./probe $value $stop }
+          }
+          Pop-Location
+
+  proofs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and kernel-check formal models
+        working-directory: proofs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends coq
+          for model in $(coqdep -sort *.v); do coqc "$model"; done
+          models=(*.v)
+          coqchk -silent "${models[@]%.v}"

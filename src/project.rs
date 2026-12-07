@@ -356,7 +356,7 @@ fn build_credential(
         .map_err(|e| e.to_string())?;
     let file = crate::staging::locked_file(&path, true).map_err(|e| e.to_string())?;
     let measured = crate::council::inscription::read(&file)?;
-    let (checked, steps) = crate::council::credential::replay(&measured)?;
+    let (checked, steps) = crate::council::credential::replay_read_discard(&measured)?;
     if checked.result() != entry.result()
         || checked.windows() != cfg!(windows)
         || checked.entry().is_empty()

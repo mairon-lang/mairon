@@ -84,6 +84,23 @@ mod supported {
         Some(handle.into())
     }
 
+    // Evidence of baseline process setup only. Any future live-secret path
+    // also needs processor and saved-context qualification before acquisition.
+    struct ProtectedWorker(());
+
+    impl ProtectedWorker {
+        fn establish() -> Option<Self> {
+            protect_crash_context()?;
+            crate::faults::install()?;
+            Some(Self(()))
+        }
+
+        fn read_discard(self, digest: [u8; 32], image: &[u8]) -> Option<u16> {
+            mairon_host::UnseenSource::issue(digest, input_pipe()?)
+                .invoke(image)
+                .ok()
+        }
+    }
     pub(super) fn invoke() -> Option<()> {
         let mut args = std::env::args_os().skip(1);
         let digest = args.next()?;
@@ -93,10 +110,7 @@ mod supported {
         }
         let digest = decode(digest.to_str()?, 32)?.try_into().ok()?;
         let image = decode(image.to_str()?, 16384)?;
-        protect_crash_context()?;
-        crate::faults::install()?;
-        let grant = mairon_host::UnseenSource::issue(digest, input_pipe()?);
-        let result = grant.invoke(&image).ok()?;
+        let result = ProtectedWorker::establish()?.read_discard(digest, &image)?;
         let mut reply = io::stdout().lock();
         reply.write_all(&result.to_le_bytes()).ok()?;
         reply.flush().ok()

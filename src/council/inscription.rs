@@ -134,7 +134,7 @@ pub fn verify(path: &std::path::Path) -> Result<serde_json::Value, String> {
     }
     let bytes = read(file)?;
     if bytes.len() >= FOOTER && bytes[bytes.len() - FOOTER + 11] == 4 {
-        let (claim, steps) = super::credential::replay(&bytes)?;
+        let (claim, steps) = super::credential::replay_read_discard(&bytes)?;
         return Ok(serde_json::json!({
             "outcome": "hosted-read-discard-verified",
             "target": if claim.windows() { "windows-x64" } else { "linux-x86-64" },

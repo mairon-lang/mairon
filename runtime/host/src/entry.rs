@@ -1,11 +1,11 @@
 //! Invoke only the position-independent leaf returned by Council's closed
 //! credential rule. The mapping holds public instructions, never input data.
-use crate::credential::Checked;
+use crate::credential::CheckedReadDiscard;
 use std::{io, ptr::NonNull};
 
 pub(super) struct Entry(NonNull<u8>);
 impl Entry {
-    pub(super) fn prepare(claim: &Checked<'_>) -> io::Result<Self> {
+    pub(super) fn prepare(claim: &CheckedReadDiscard<'_>) -> io::Result<Self> {
         if claim.windows() != cfg!(windows) {
             return Err(io::Error::other("credential target differs from host"));
         }

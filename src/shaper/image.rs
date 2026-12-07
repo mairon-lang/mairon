@@ -233,7 +233,7 @@ mod tests {
         let plan = check::check(&project).unwrap().credential_entry().unwrap();
         for windows in [false, true] {
             let image = credential(&plan, windows);
-            let (claim, _) = council::credential::replay(&image).unwrap();
+            let (claim, _) = council::credential::replay_read_discard(&image).unwrap();
             let start = claim.entry().as_ptr() as usize - image.as_ptr() as usize;
             let end = image.len() - 32;
             for byte in start..start + claim.entry().len() {
@@ -243,7 +243,7 @@ mod tests {
                     let digest = Sha256::digest(&modified[..end]);
                     modified[end..].copy_from_slice(&digest);
                     assert!(
-                        council::credential::replay(&modified).is_err(),
+                        council::credential::replay_read_discard(&modified).is_err(),
                         "accepted mutation at byte {byte}, bit {bit}, windows={windows}"
                     );
                 }

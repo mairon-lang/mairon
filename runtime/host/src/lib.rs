@@ -43,7 +43,7 @@ impl UnseenSource {
         if artifact.len() > 16384 || Sha256::digest(artifact)[..] != self.expected_artifact {
             return Err(io::Error::other("credential artifact is not authorized"));
         }
-        let (claim, _) = credential::replay(artifact).map_err(io::Error::other)?;
+        let (claim, _) = credential::replay_read_discard(artifact).map_err(io::Error::other)?;
         let entry = entry::Entry::prepare(&claim)?;
         let mut word = self.read()?;
         let result = entry.run(&mut word);

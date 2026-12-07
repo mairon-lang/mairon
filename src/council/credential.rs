@@ -13,13 +13,13 @@ const FOOTER: usize = HEADER + 32;
 const CONTRACT: &[u8] = b"MAIHOST\x02\x01\x02\x03\x04";
 const STORAGE_SIZE: usize = 4;
 
-pub struct Checked<'a> {
+pub struct CheckedReadDiscard<'a> {
     windows: bool,
     result: u16,
     entry: &'a [u8],
 }
 
-impl Checked<'_> {
+impl CheckedReadDiscard<'_> {
     pub fn windows(&self) -> bool {
         self.windows
     }
@@ -30,7 +30,7 @@ impl Checked<'_> {
         self.entry
     }
 }
-pub fn replay(bytes: &[u8]) -> Result<(Checked<'_>, &[u8]), String> {
+pub fn replay_read_discard(bytes: &[u8]) -> Result<(CheckedReadDiscard<'_>, &[u8]), String> {
     let base = bytes
         .len()
         .checked_sub(FOOTER)
@@ -113,7 +113,7 @@ pub fn replay(bytes: &[u8]) -> Result<(Checked<'_>, &[u8]), String> {
         return Err("hosted storage evidence disagrees with executable".into());
     }
     Ok((
-        Checked {
+        CheckedReadDiscard {
             windows,
             result,
             entry,
