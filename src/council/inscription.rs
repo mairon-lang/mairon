@@ -34,7 +34,7 @@ pub fn append(
     if base + FOOTER + proof.len() > MAX_SIZE {
         return Err("inscribed image exceeds validation limit".into());
     }
-    super::literal::check(&image, cfg!(windows), word.value())?;
+    rule.check_image(&image, cfg!(windows), word.value(), proof)?;
     let mut header = [0; HEADER];
     header[..8].copy_from_slice(MAGIC);
     header[8..14].copy_from_slice(&[1, 1, 1, 1, if cfg!(windows) { 1 } else { 2 }, 2]);
@@ -60,10 +60,99 @@ pub enum Rule {
     Literal = 1,
     Arithmetic = 2,
     PublicProgram = 3,
+    NativeAdd = 5,
+    Machine = 6,
 }
 impl Rule {
+    fn check_image(
+        self,
+        image: &[u8],
+        windows: bool,
+        value: u16,
+        proof: &[u8],
+    ) -> Result<(), String> {
+        if self == Self::Machine {
+            let (leaf, field) = if windows { (1024, 0x1b8) } else { (8192, 208) };
+            let raw = image
+                .get(field..field + 4)
+                .ok_or("truncated machine layout")?;
+            let size = u32::from_le_bytes(raw.try_into().unwrap()) as usize;
+            if !(6..=512).contains(&size) || image.len() != if windows { 2048 } else { leaf + size }
+            {
+                return Err("invalid machine leaf extent".into());
+            }
+            super::machine::check(&image[leaf..leaf + size], value)?;
+            return Self::check_extended_layout(image, windows, leaf, size, value);
+        }
+        if self != Self::NativeAdd {
+            return super::literal::check(image, windows, value);
+        }
+        let [0, lo, hi, tail @ ..] = proof else {
+            return Err("invalid addition prefix".into());
+        };
+        if tail.is_empty() || tail.len() > 404 || !tail.len().is_multiple_of(4) {
+            return Err("invalid addition chain length".into());
+        }
+        let size = 6 + 5 * (tail.len() / 4);
+        let leaf = if windows { 1024 } else { 8192 };
+        if image.len() != (if windows { 2048 } else { leaf + size })
+            || image[leaf..leaf + 5] != [0xb8, *lo, *hi, 0, 0]
+            || image[leaf + size - 1] != 0xc3
+        {
+            return Err("invalid addition entry or return".into());
+        }
+        let mut result = u16::from_le_bytes([*lo, *hi]);
+        for (step, code) in tail
+            .chunks(4)
+            .zip(image[leaf + 5..leaf + size - 1].chunks(5))
+        {
+            let &[0, a, b, 1] = step else {
+                return Err("invalid addition step".into());
+            };
+            if code != [5, a, b, 0, 0] {
+                return Err("addition instruction disagrees with evidence".into());
+            }
+            result = result
+                .checked_add(u16::from_le_bytes([a, b]))
+                .ok_or("addition overflows u16")?;
+        }
+        if result != value {
+            return Err("invalid addition result".into());
+        }
+        Self::check_extended_layout(image, windows, leaf, size, value)
+    }
+    fn check_extended_layout(
+        image: &[u8],
+        windows: bool,
+        leaf: usize,
+        size: usize,
+        value: u16,
+    ) -> Result<(), String> {
+        // Check the extended mapping before reducing it to the independently
+        // recognized literal layout. All other loader and startup bytes survive.
+        let mut layout = image.to_vec();
+        let fields: &[usize] = if windows { &[0x1b8] } else { &[208, 216, 672] };
+        let width = if windows { 4 } else { 8 };
+        for &offset in fields {
+            let field = &mut layout[offset..offset + width];
+            if field != &(size as u64).to_le_bytes()[..width] {
+                return Err("invalid addition leaf extent".into());
+            }
+            field.copy_from_slice(&6u64.to_le_bytes()[..width]);
+        }
+        if windows {
+            layout[leaf + 6..leaf + size].fill(0);
+        } else {
+            layout.truncate(leaf + 6);
+        }
+        let [lo, hi] = value.to_le_bytes();
+        layout[leaf..leaf + 6].copy_from_slice(&[0xb8, lo, hi, 0, 0, 0xc3]);
+        super::literal::check(&layout, windows, value)
+    }
     pub fn name(self) -> &'static str {
         match self {
+            Self::Machine => "closed-public-machine",
+            Self::NativeAdd => "public-native-add",
             Self::Literal => "public-literal-entry",
             Self::Arithmetic => "closed-expression-entry",
             Self::PublicProgram => "closed-public-program",
@@ -109,6 +198,8 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     let rule = match footer[11] {
         1 if proof.is_empty() => Rule::Literal,
         2 if !proof.is_empty() && replay_expression(proof)? == value => Rule::Arithmetic,
+        6 if super::public::replay(proof)? == value => Rule::Machine,
+        5 if replay_expression(proof)? == value => Rule::NativeAdd,
         3 if super::public::replay(proof)? == value => Rule::PublicProgram,
         _ => return Err("public derivation disagrees with Inscription".into()),
     };
@@ -118,7 +209,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     if Sha256::digest(&bytes[..base + HEADER])[..] != footer[HEADER..] {
         return Err("Inscription digest mismatch".into());
     }
-    super::literal::check(&bytes[..len], windows, value)?;
+    rule.check_image(&bytes[..len], windows, value, proof)?;
     Ok(Claim {
         rule,
         value,
@@ -232,5 +323,37 @@ pub(crate) fn replay_expression(mut proof: &[u8]) -> Result<u16, String> {
     match stack.as_slice() {
         [value] => Ok(*value),
         _ => Err("expected one arithmetic conclusion".into()),
+    }
+}
+
+#[cfg(test)]
+mod addition_tests {
+    use super::Rule;
+
+    #[test]
+    fn replay_checks_each_operand_and_section_capacity() {
+        for windows in [false, true] {
+            let addends = vec![1; 101];
+            let image = crate::shaper::image::addition(2, &addends, windows);
+            let mut proof = vec![0, 2, 0];
+            for _ in &addends {
+                proof.extend([0, 1, 0, 1]);
+            }
+            assert!(Rule::NativeAdd
+                .check_image(&image, windows, 103, &proof)
+                .is_ok());
+            // Same sum and extent, different first two ADD operands.
+            proof[4] = 0;
+            proof[8] = 2;
+            assert!(Rule::NativeAdd
+                .check_image(&image, windows, 103, &proof)
+                .is_err());
+            proof[4] = 1;
+            proof[8] = 1;
+            proof.extend([0, 0, 0, 1]);
+            assert!(Rule::NativeAdd
+                .check_image(&image, windows, 103, &proof)
+                .is_err());
+        }
     }
 }

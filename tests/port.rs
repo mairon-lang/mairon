@@ -987,7 +987,7 @@ fn native_ir_preserves_resolved_module_and_binding_identity() {
         any(windows, target_os = "linux")
     )) {
         assert_eq!(record["pipeline"], "shaper");
-        assert_eq!(record["verification"], "closed-public-program");
+        assert_eq!(record["verification"], "closed-public-machine");
         let verified = Command::new(env!("CARGO_BIN_EXE_forge"))
             .args(["--json", "verify"])
             .arg(&binary)
@@ -1472,7 +1472,7 @@ fn literal_inscription_replays_without_source_and_rejects_rehashed_mutations() {
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
-fn arithmetic_inscription_binds_the_folded_expression() {
+fn arithmetic_inscription_binds_the_machine_result() {
     use sha2::{Digest, Sha256};
     let root = std::env::temp_dir().join(format!("forge-expression-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -1512,10 +1512,11 @@ fn arithmetic_inscription_binds_the_folded_expression() {
         String::from_utf8_lossy(&replay.stderr)
     );
     let record: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
-    assert_eq!(record["outcome"], "closed-expression-entry-verified");
+    assert_eq!(record["outcome"], "closed-public-machine-verified");
     let mut image = fs::read(&bin).unwrap();
     let end = image.len();
-    image[end - 57] = 1; // replace the last remainder with addition
+    let leaf = if cfg!(windows) { 1024 } else { 8192 };
+    image[leaf + 1] ^= 1; // Change the first immediate while retaining the semantic evidence.
     let digest = Sha256::digest(&image[..end - 32]);
     image[end - 32..].copy_from_slice(&digest);
     fs::write(&bin, image).unwrap();
@@ -1774,4 +1775,97 @@ fn hosted_nested_comparison_requires_a_literal_sibling() {
         "function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind b to (x == 7) != (1 == 1) return 0 }",
         Some("unsupported hosted credential operation"),
     );
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn native_addition_replays_and_rejects_rehashed_instruction_changes() {
+    use sha2::{Digest, Sha256};
+    let root = std::env::temp_dir().join(format!("forge-native-add-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("sum.mai");
+    let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
+    fs::write(&source, "function main() -> u16 { return 65520 + 10 + 5 }").unwrap();
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let build = Command::new(forge)
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::remove_file(source).unwrap();
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(run.stdout, b"65535\n");
+    let verify = || {
+        Command::new(forge)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .output()
+            .unwrap()
+    };
+    let replay = verify();
+    assert!(replay.status.success());
+    let record: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(record["outcome"], "public-native-add-verified");
+    let image = fs::read(&bin).unwrap();
+    let start = if cfg!(windows) { 1024 } else { 8192 };
+    for pos in start..start + 16 {
+        let mut bad = image.clone();
+        bad[pos] ^= 1;
+        let end = bad.len() - 32;
+        let digest = Sha256::digest(&bad[..end]);
+        bad[end..].copy_from_slice(&digest);
+        fs::write(&bin, bad).unwrap();
+        assert!(!verify().status.success());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn public_machine_preserves_live_values_through_calls_branches_and_spills() {
+    let dir = std::env::temp_dir().join(format!("forge-machine-frames-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("frames.mai");
+    let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
+    let forge = env!("CARGO_BIN_EXE_forge");
+    for (flag, expected) in [("true", 41), ("false", 15)] {
+        let program=format!("function choose(flag:bool, a:u16, b:u16)->u16 {{ if flag {{return a}} else {{return b}} }} function main()->u16 {{bind a to 3 * 7 bind b to 4 * 5 bind c to 9 - 2 bind d to 32 / 4 bind v to choose({flag}, a + b, c + d) return v }}");
+        // Both argument expressions are evaluated before the selection.
+        fs::write(&source, program).unwrap();
+        let build = Command::new(forge)
+            .args(["--json", "build"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let record: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
+        assert_eq!(record["verification"], "closed-public-machine");
+        let run = Command::new(&bin).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(run.stdout, format!("{expected}\n").as_bytes());
+        let image = fs::read(&bin).unwrap();
+        let (offset, size_at) = if cfg!(windows) {
+            (1024, 0x1b8)
+        } else {
+            (8192, 208)
+        };
+        let size = u32::from_le_bytes(image[size_at..size_at + 4].try_into().unwrap()) as usize;
+        assert!(image[offset..offset + size]
+            .windows(3)
+            .any(|w| w == [0x89, 0x44, 0x24]));
+        fs::remove_file(&bin).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -349,7 +349,7 @@ fn build_credential(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o700);
     }
-    let bytes = shaper::image::credential(entry, cfg!(windows));
+    let bytes = shaper::image::credential(entry, cfg!(windows))?;
     options
         .open(&path)
         .and_then(|mut f| f.write_all(&bytes))
@@ -381,40 +381,70 @@ fn build_native(
         target_arch = "x86_64",
         any(windows, target_os = "linux")
     )) {
-        if let Some(expr) = native.entry_expression() {
-            let mut proof = Vec::new();
-            if let Some(value) = shaper::constant_expression(expr, &mut proof)? {
-                crate::council::inscription::match_expression(expr, &proof)?;
-                let expected = crate::council::inscription::replay_expression(&proof)?;
-                let checked =
-                    crate::council::check_word(expected, &shaper::load_public_result(value))?;
-                let rule = if matches!(expr, check::native::Expr::Constant(_)) {
-                    proof.clear();
-                    crate::council::inscription::Rule::Literal
-                } else {
-                    crate::council::inscription::Rule::Arithmetic
-                };
-                return publish_literal(&checked, &proof, rule, output);
-            }
-        }
-        let proof = crate::council::public::subject(native)?;
-        let result = crate::council::public::replay(&proof)?;
-        let word = crate::council::check_word(result, &shaper::load_public_result(result))?;
-        return publish_literal(
-            &word,
-            &proof,
-            crate::council::inscription::Rule::PublicProgram,
-            output,
-        );
+        return build_machine(native, output);
     }
     let generated = crate::council::check_rust(native, shaper::lower(native))?;
     crate::bootstrap::compile(&generated, output)
 }
 
-fn publish_literal(
+fn build_machine(
+    native: &check::native::Program,
+    output: &Path,
+) -> Result<serde_json::Value, String> {
+    use crate::council::inscription::Rule;
+    let ir = shaper::Functions::lower(native)?;
+    let computed = ir.closed_result()?;
+    if let Some(expr) = native.entry_expression() {
+        if let check::native::Expr::Constant(n) = expr {
+            let word = crate::council::check_word(*n, &shaper::load_public_result(computed))?;
+            return publish_public(
+                &word,
+                &[],
+                Rule::Literal,
+                &shaper::image::literal(computed, cfg!(windows)),
+                output,
+            );
+        }
+        if let Some((first, addends)) = ir.immediate_add() {
+            let mut proof = vec![0];
+            proof.extend(first.to_le_bytes());
+            for n in &addends {
+                proof.push(0);
+                proof.extend(n.to_le_bytes());
+                proof.push(1);
+            }
+            crate::council::inscription::match_expression(expr, &proof)?;
+            let expected = crate::council::inscription::replay_expression(&proof)?;
+            let word = crate::council::check_word(expected, &shaper::load_public_result(computed))?;
+            return publish_public(
+                &word,
+                &proof,
+                Rule::NativeAdd,
+                &shaper::image::addition(first, &addends, cfg!(windows)),
+                output,
+            );
+        }
+    }
+    let proof = crate::council::public::subject(native)?;
+    let result = crate::council::public::replay(&proof)?;
+    let word = crate::council::check_word(result, &shaper::load_public_result(computed))?;
+    let (rule, image) = match ir.encode() {
+        Some(code) => (
+            Rule::Machine,
+            shaper::image::public_leaf(&code, cfg!(windows)),
+        ),
+        None => (
+            Rule::PublicProgram,
+            shaper::image::literal(computed, cfg!(windows)),
+        ),
+    };
+    publish_public(&word, &proof, rule, &image, output)
+}
+fn publish_public(
     word: &crate::council::CheckedWord,
     proof: &[u8],
     rule: crate::council::inscription::Rule,
+    image: &[u8],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     use sha2::{Digest, Sha256};
@@ -430,8 +460,7 @@ fn publish_literal(
             options.mode(0o700);
         }
         let mut file = options.open(&path).map_err(|e| e.to_string())?;
-        file.write_all(&shaper::image::literal(word.value(), cfg!(windows)))
-            .map_err(|e| e.to_string())?;
+        file.write_all(image).map_err(|e| e.to_string())?;
         file.rewind().map_err(|e| e.to_string())?;
         crate::council::inscription::append(&mut file, word, proof, rule)?;
     }
@@ -445,7 +474,7 @@ fn publish_literal(
     {
         return Err("Inscription does not establish the admitted literal entry".into());
     }
-    let record = serde_json::json!({"schema":"forge.native-build.v1","pipeline":"shaper","validation_boundary":"x86-64-literal-program","verification":rule.name(),"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))});
+    let record = serde_json::json!({"schema":"forge.native-build.v1","pipeline":"shaper","validation_boundary":if rule == crate::council::inscription::Rule::NativeAdd {"x86-64-public-add"} else if rule == crate::council::inscription::Rule::Machine {"x86-64-public-machine"} else {"x86-64-literal-program"},"verification":rule.name(),"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))});
     crate::staging::publish(&file, &path, output)
         .map_err(|e| format!("could not publish {}: {e}", output.display()))?;
     Ok(record)

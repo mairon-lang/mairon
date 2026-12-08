@@ -249,3 +249,4 @@ mod erase;
 pub(crate) mod public;
 
 mod layout;
+mod machine;

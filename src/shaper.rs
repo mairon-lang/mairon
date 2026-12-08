@@ -1,39 +1,13 @@
+mod functions;
 pub(crate) mod image;
 mod machine;
 use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Program, Scalar};
+pub(crate) use functions::Functions;
 
 /// x86-64 B8 id. Writing EAX also clears the upper half of RAX.
 pub fn load_public_result(value: u16) -> [u8; 5] {
     let [lo, hi] = value.to_le_bytes();
     [0xb8, lo, hi, 0, 0]
-}
-
-pub fn constant_expression(expr: &Expr, proof: &mut Vec<u8>) -> Result<Option<u16>, String> {
-    match expr {
-        Expr::Constant(v) => {
-            proof.push(0);
-            proof.extend_from_slice(&v.to_le_bytes());
-            Ok(Some(*v))
-        }
-        Expr::Binary(op, l, r) => {
-            let Some(a) = constant_expression(l, proof)? else {
-                return Ok(None);
-            };
-            let Some(b) = constant_expression(r, proof)? else {
-                return Ok(None);
-            };
-            let (code, value) = match op {
-                Arithmetic::Add => (1, a.checked_add(b)),
-                Arithmetic::Subtract => (2, a.checked_sub(b)),
-                Arithmetic::Multiply => (3, a.checked_mul(b)),
-                Arithmetic::Divide => (4, a.checked_div(b)),
-                Arithmetic::Remainder => (5, a.checked_rem(b)),
-            };
-            proof.push(code);
-            Ok(Some(value.ok_or("undefined native constant expression")?))
-        }
-        _ => Ok(None),
-    }
 }
 
 fn rust_type(s: Scalar) -> &'static str {

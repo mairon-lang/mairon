@@ -5,7 +5,7 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
-Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons and both conditional arms. A public entry takes no arguments, returns `u16` and prints that value as a decimal line. Choose a new output path with `-o` when needed.
+Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons and both conditional arms. A public entry takes no arguments, returns `u16` and prints that value as a decimal line. A `closed-public-machine-verified` receipt covers the closed invocation and its checked x86-64 leaf. Choose a new output path with `-o` when needed.
 
 Use single quotes to escape a keyword as a name, such as `'shadow'`. `myself` and `itself` are reserved even when quoted. Use `bind name to expression` for immutable locals and `start name at expression` for mutable locals. `to` and `at` also work as ordinary names.
 

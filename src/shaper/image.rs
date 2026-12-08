@@ -28,6 +28,32 @@ pub(crate) fn literal(value: u16, windows: bool) -> Vec<u8> {
     image
 }
 
+/// Select the immediate ADD form for a closed two-literal arithmetic block.
+pub(crate) fn addition(left: u16, addends: &[u16], windows: bool) -> Vec<u8> {
+    let mut code = super::load_public_result(left).to_vec();
+    for n in addends {
+        let [lo, hi] = n.to_le_bytes();
+        code.extend([5, lo, hi, 0, 0]);
+    }
+    code.push(0xc3);
+    public_leaf(&code, windows)
+}
+pub(crate) fn public_leaf(code: &[u8], windows: bool) -> Vec<u8> {
+    let size = code.len();
+    let mut image = literal(0, windows);
+    let at = if windows {
+        word(&mut image, 0x98 + 240 + 40 + 8, size as u32);
+        0x400
+    } else {
+        image.resize(0x2000 + size, 0);
+        for offset in [0xd0, 0xd8, 0x2a0] {
+            wide(&mut image, offset, size as u64);
+        }
+        0x2000
+    };
+    put(&mut image, at, code);
+    image
+}
 fn elf() -> Vec<u8> {
     let mut image = vec![0; 0x2006];
     put(&mut image, 0, b"\x7fELF\x02\x01\x01");
@@ -177,7 +203,10 @@ fn pe() -> Vec<u8> {
 /// A credential program has two distinct entry points. OS launch always
 /// denies acquisition. The hosted leaf is a position-independent leaf with
 /// no imports, relocations, spills or application-selected addresses.
-pub(crate) fn credential(plan: &crate::check::native::CredentialEntry, windows: bool) -> Vec<u8> {
+pub(crate) fn credential(
+    plan: &crate::check::native::CredentialEntry,
+    windows: bool,
+) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
     let result = plan.result();
     let mut image = literal(result, windows);
@@ -201,7 +230,7 @@ pub(crate) fn credential(plan: &crate::check::native::CredentialEntry, windows: 
     if windows {
         word(&mut image, 0x714, 0x1000 + deny.len() as u32);
     }
-    let (hosted, storage) = super::machine::HostedLeaf::lower(plan, windows).encode();
+    let (hosted, storage) = super::functions::hosted(plan, windows)?;
     put(&mut image, start + 32, &hosted);
     let length = image.len() as u64;
     image.resize(image.len().next_multiple_of(4096), 0);
@@ -214,7 +243,7 @@ pub(crate) fn credential(plan: &crate::check::native::CredentialEntry, windows: 
     image.extend(length.to_le_bytes());
     let digest = Sha256::digest(&image);
     image.extend(digest);
-    image
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -232,7 +261,7 @@ mod tests {
         let project = AdmittedProject::untrusted_fixture(&programs, &imports).unwrap();
         let plan = check::check(&project).unwrap().credential_entry().unwrap();
         for windows in [false, true] {
-            let image = credential(&plan, windows);
+            let image = credential(&plan, windows).unwrap();
             let (claim, _) = council::credential::replay_read_discard(&image).unwrap();
             let start = claim.entry().as_ptr() as usize - image.as_ptr() as usize;
             let end = image.len() - 32;
