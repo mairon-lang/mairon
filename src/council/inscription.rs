@@ -38,6 +38,9 @@ pub fn append(
     let mut header = [0; HEADER];
     header[..8].copy_from_slice(MAGIC);
     header[8..14].copy_from_slice(&[1, 1, 1, 1, if cfg!(windows) { 1 } else { 2 }, 2]);
+    if matches!(rule, Rule::PublicProgram | Rule::Machine) {
+        header[8] = 4;
+    }
     header[11] = rule as u8;
     header[14..16].copy_from_slice(&word.value().to_le_bytes());
     header[16..].copy_from_slice(&(image.len() as u64).to_le_bytes());
@@ -176,7 +179,8 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         .checked_sub(FOOTER)
         .ok_or("missing Inscription")?;
     let footer = &bytes[base..];
-    if &footer[..8] != MAGIC || footer[8..11] != [1, 1, 1] || footer[13] != 2 {
+    let version = if matches!(footer[11], 3 | 6) { 4 } else { 1 };
+    if &footer[..8] != MAGIC || footer[8..11] != [version, 1, 1] || footer[13] != 2 {
         return Err("missing or unsupported public-entry Inscription".into());
     }
     let windows = match footer[12] {
@@ -198,9 +202,13 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     let rule = match footer[11] {
         1 if proof.is_empty() => Rule::Literal,
         2 if !proof.is_empty() && replay_expression(proof)? == value => Rule::Arithmetic,
-        6 if super::public::replay(proof)? == value => Rule::Machine,
+        6 if super::public::replay(proof.get(32..).ok_or("missing source binding")?)? == value => {
+            Rule::Machine
+        }
         5 if replay_expression(proof)? == value => Rule::NativeAdd,
-        3 if super::public::replay(proof)? == value => Rule::PublicProgram,
+        3 if super::public::replay(proof.get(32..).ok_or("missing source binding")?)? == value => {
+            Rule::PublicProgram
+        }
         _ => return Err("public derivation disagrees with Inscription".into()),
     };
     if bytes[..len].windows(MAGIC.len()).any(|w| w == MAGIC) {
@@ -218,13 +226,25 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     })
 }
 
-pub fn verify(path: &std::path::Path) -> Result<serde_json::Value, String> {
+type SourceModules<'a> = (
+    &'a [crate::parser::Program<'a>],
+    &'a [std::collections::HashMap<String, usize>],
+    [u8; 32],
+);
+
+pub fn verify(
+    path: &std::path::Path,
+    source: Option<SourceModules<'_>>,
+) -> Result<serde_json::Value, String> {
     let file = crate::staging::locked_file(path, false).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("verification requires a regular executable file".into());
     }
     let bytes = read(file)?;
     if bytes.len() >= FOOTER && bytes[bytes.len() - FOOTER + 11] == 4 {
+        if source.is_some() {
+            return Err("source correspondence for hosted entries is unsupported".into());
+        }
         let (claim, steps) = super::credential::replay_read_discard(&bytes)?;
         return Ok(serde_json::json!({
             "outcome": "hosted-read-discard-verified",
@@ -243,11 +263,90 @@ pub fn verify(path: &std::path::Path) -> Result<serde_json::Value, String> {
         }));
     }
     let claim = replay(&bytes)?;
-    Ok(
-        serde_json::json!({"outcome":format!("{}-verified",claim.rule.name()),"target":if claim.windows {"windows-x64"} else {"linux-x86-64"},"result":claim.value,"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))}),
-    )
+    let mut record = serde_json::json!({"outcome":format!("{}-verified",claim.rule.name()),"target":if claim.windows {"windows-x64"} else {"linux-x86-64"},"result":claim.value,"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))});
+    if let Some((programs, imports, digest)) = source {
+        if matches!(claim.rule, Rule::Machine | Rule::PublicProgram) {
+            let (binding, semantic) = claim.proof.split_at(32);
+            if binding != digest {
+                return Err(
+                    "source snapshot differs from the recorded refinement and program inputs"
+                        .into(),
+                );
+            }
+            record["interval_evidence"] = super::source::check(programs, imports, semantic)?;
+            record["source_correspondence"] = "resolved-public-project-v1".into();
+            return Ok(record);
+        }
+        let [program] = programs else {
+            return Err("expression replay requires one source module".into());
+        };
+        match_source(program, &claim)?;
+        record["source_correspondence"] = "closed-u16-expression-v1".into();
+    }
+    Ok(record)
 }
 
+fn match_source(program: &crate::parser::Program, claim: &Claim) -> Result<(), String> {
+    use crate::parser::{Exit, Expression};
+    let [main] = program.functions.as_slice() else {
+        return Err("source replay requires one main function".into());
+    };
+    if !program.imports.is_empty()
+        || !program.types.is_empty()
+        || !program.resources.is_empty()
+        || main.name.text != "main"
+        || main.public
+        || !main.parameters.is_empty()
+        || main.result.name.text != "u16"
+        || main.result.borrow.is_some()
+        || main.result.inner.is_some()
+        || !main.effects.is_empty()
+        || !main.body.statements.is_empty()
+    {
+        return Err("unsupported source contract for expression replay".into());
+    }
+    let Exit::Return(expr) = &main.body.exit else {
+        return Err("source replay requires a public return expression".into());
+    };
+    fn derive(expr: &Expression, out: &mut Vec<u8>) -> Result<(), String> {
+        match expr {
+            Expression::Atom(t) if t.kind == "number" => {
+                let value = t
+                    .integer()
+                    .ok()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .ok_or("invalid word literal")?;
+                out.push(0);
+                out.extend(value.to_le_bytes());
+            }
+            Expression::Binary(op, a, b) => {
+                derive(a, out)?;
+                derive(b, out)?;
+                out.push(match op.text {
+                    "+" => 1,
+                    "-" => 2,
+                    "*" => 3,
+                    "/" => 4,
+                    "%" => 5,
+                    _ => return Err("unsupported source operator".into()),
+                });
+            }
+            _ => return Err("unsupported source operand".into()),
+        }
+        Ok(())
+    }
+    let mut tape = Vec::new();
+    derive(expr, &mut tape)?;
+    let matches = match claim.rule {
+        Rule::Literal => tape.len() == 3,
+        Rule::NativeAdd | Rule::Arithmetic => tape == claim.proof,
+        Rule::PublicProgram | Rule::Machine => false,
+    };
+    if !matches || replay_expression(&tape)? != claim.value {
+        return Err("source expression disagrees with executable evidence".into());
+    }
+    Ok(())
+}
 pub(crate) fn match_expression(
     expr: &crate::check::native::Expr,
     proof: &[u8],

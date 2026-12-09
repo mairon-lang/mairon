@@ -999,6 +999,20 @@ fn native_ir_preserves_resolved_module_and_binding_identity() {
             String::from_utf8_lossy(&verified.stderr)
         );
         let claim: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+        let correspondence = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "verify"])
+            .arg(&binary)
+            .arg("--source")
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert!(
+            correspondence.status.success(),
+            "{}",
+            String::from_utf8_lossy(&correspondence.stderr)
+        );
+        let checked: serde_json::Value = serde_json::from_slice(&correspondence.stdout).unwrap();
+        assert_eq!(checked["source_modules"].as_array().unwrap().len(), 2);
         assert_eq!(claim["result"], 13);
     } else {
         assert_eq!(record["pipeline"], "rust-bootstrap");
@@ -1494,6 +1508,23 @@ fn arithmetic_inscription_binds_the_machine_result() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
+    let verify_source = || {
+        Command::new(forge)
+            .arg("verify")
+            .arg(&bin)
+            .arg("--source")
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    assert!(verify_source().status.success());
+    // Commuting the factors preserves the return value but changes the recorded expression.
+    fs::write(
+        &source,
+        "function main() -> u16 { return ((8 * 12 + 4) / 5 - 2) % 7 }",
+    )
+    .unwrap();
+    assert!(!verify_source().status.success());
     fs::remove_file(source).unwrap();
     let run = Command::new(&bin).output().unwrap();
     assert!(run.status.success());
@@ -1577,15 +1608,15 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
     // input travels over stdin. The worker must not consult ambient input
     // or produce a public result on authorization, replay, or read failure.
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let worker = |digest: [u8; 32], artifact: &[u8], input: std::process::Stdio| {
+    let worker = |digest: [u8; 32], artifact: &std::path::Path, input: std::process::Stdio| {
         Command::new(env!("CARGO_BIN_EXE_mairon-host"))
             .arg(hex(&digest))
-            .arg(hex(artifact))
+            .arg(artifact)
             .stdin(input)
             .output()
             .unwrap()
     };
-    let completed = worker(identity, &image, pipe(&[0x34, 0x12]).into());
+    let completed = worker(identity, &output, pipe(&[0x34, 0x12]).into());
     assert!(completed.status.success());
     assert_eq!(completed.stdout, 0u16.to_le_bytes());
     assert!(completed.stderr.is_empty());
@@ -1595,7 +1626,7 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
     drop(closed);
     let undelivered = Command::new(env!("CARGO_BIN_EXE_mairon-host"))
         .arg(hex(&identity))
-        .arg(hex(&image))
+        .arg(&output)
         .stdin(pipe(&[0x34, 0x12]))
         .stdout(reply)
         .output()
@@ -1604,15 +1635,23 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
     assert!(undelivered.stderr.is_empty());
     let mut unread = pipe(&[0xab, 0xcd]);
     let bad_image = b"unqualified live comparison";
+    let invalid = output.with_extension("invalid");
+    fs::write(&invalid, bad_image).unwrap();
+    let oversized = output.with_extension("oversized");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(mairon_host::MAX_ARTIFACT_BYTES as u64 + 1)
+        .unwrap();
     for rejected in [
-        worker([0; 32], &image, unread.try_clone().unwrap().into()),
+        worker(identity, &oversized, unread.try_clone().unwrap().into()),
+        worker([0; 32], &output, unread.try_clone().unwrap().into()),
         worker(
             Sha256::digest(bad_image).into(),
-            bad_image,
+            &invalid,
             unread.try_clone().unwrap().into(),
         ),
-        worker(identity, &image, pipe(&[0xab]).into()),
-        worker(identity, &image, fs::File::open(&output).unwrap().into()),
+        worker(identity, &output, pipe(&[0xab]).into()),
+        worker(identity, &output, fs::File::open(&output).unwrap().into()),
     ] {
         assert!(!rejected.status.success());
         assert!(rejected.stdout.is_empty() && rejected.stderr.is_empty());
@@ -1797,6 +1836,34 @@ fn native_addition_replays_and_rejects_rehashed_instruction_changes() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
+    let check_source = || {
+        Command::new(forge)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .arg("--source")
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let verified = check_source();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(
+        record["source_sha256"],
+        format!("{:x}", Sha256::digest(fs::read(&source).unwrap()))
+    );
+    for other in [
+        "function main()->u16{return 65520 + 5 + 10}",
+        "function main()->u16{return 65535}",
+        "type Positive = u16 where itself > 0 function main()->u16{return 65520 + 10 + 5}",
+    ] {
+        fs::write(&source, other).unwrap();
+        assert!(!check_source().status.success());
+    }
     fs::remove_file(source).unwrap();
     let run = Command::new(&bin).output().unwrap();
     assert!(run.status.success());
@@ -1866,6 +1933,90 @@ fn public_machine_preserves_live_values_through_calls_branches_and_spills() {
             .windows(3)
             .any(|w| w == [0x89, 0x44, 0x24]));
         fs::remove_file(&bin).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn source_replay_checks_refinement_for_every_argument() {
+    let dir = std::env::temp_dir().join(format!("forge-source-contract-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
+    let text="type Small = u16 where itself <= 3 function reduce(n:u16)->Small {return n % 4} function consume(n:Small)->u16 {return n} function forward(n:u16)->u16 {bind x to n % 4 return consume(x)} function main()->u16{return forward(reduce(0))}";
+    fs::write(&source, text).unwrap();
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let build = Command::new(forge)
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let verify = || {
+        Command::new(forge)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .arg("--source")
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let good = verify();
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    fs::write(&source, text.replace("<= 3", "<= 4")).unwrap();
+    assert!(
+        !verify().status.success(),
+        "a weaker but valid replacement contract must fail"
+    );
+    fs::write(&source, text.replace("<= 3", "<= 2")).unwrap();
+    let bad = verify();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("refinement"));
+    // Keep the machine result and source digest intact. A replacement predicate
+    // must still hold for the actual argument in source-free replay.
+    fs::remove_file(&source).unwrap();
+    let standalone = || {
+        Command::new(forge)
+            .arg("verify")
+            .arg(&bin)
+            .output()
+            .unwrap()
+    };
+    assert!(standalone().status.success());
+    let original = fs::read(&bin).unwrap();
+    let predicate = br#"["LessEqual",3]"#;
+    let offsets: Vec<_> = original
+        .windows(predicate.len())
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == predicate).then_some(i))
+        .collect();
+    assert_eq!(offsets.len(), 2);
+    for (offset, kind) in offsets.into_iter().zip(["return", "parameter"]) {
+        let mut image = original.clone();
+        image.splice(
+            offset..offset + predicate.len(),
+            br#"["Greater",3]"#.iter().copied(),
+        );
+        use sha2::{Digest, Sha256};
+        let end = image.len() - 32;
+        let digest = Sha256::digest(&image[..end]);
+        image[end..].copy_from_slice(&digest);
+        fs::write(&bin, image).unwrap();
+        let invalid = standalone();
+        assert!(!invalid.status.success());
+        assert!(String::from_utf8_lossy(&invalid.stderr)
+            .contains(&format!("violates recorded {kind} refinement")));
     }
     fs::remove_dir_all(dir).unwrap();
 }

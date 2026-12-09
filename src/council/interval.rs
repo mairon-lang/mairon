@@ -8,24 +8,24 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAX: u64 = u16::MAX as u64;
 #[derive(Clone, Copy)]
-struct Range(u64, u64);
+pub(super) struct Range(u64, u64);
 
-const WORD: Range = Range(0, MAX);
+pub(super) const WORD: Range = Range(0, MAX);
 
-struct Domain {
-    range: Range,
+pub(super) struct Domain {
+    pub(super) range: Range,
     excluded: BTreeSet<u64>,
 }
 
 impl Domain {
-    fn contains(&self, range: Range) -> bool {
+    pub(super) fn contains(&self, range: Range) -> bool {
         self.range.0 <= range.0
             && range.1 <= self.range.1
             && self.excluded.range(range.0..=range.1).next().is_none()
     }
 }
 
-fn domain(ty: &Refinement<'_>) -> Option<Domain> {
+pub(super) fn domain(ty: &Refinement<'_>) -> Option<Domain> {
     let mut r = WORD;
     let mut excluded = BTreeSet::new();
     for (op, k) in &ty.conditions {
@@ -50,7 +50,7 @@ fn domain(ty: &Refinement<'_>) -> Option<Domain> {
     Some(Domain { range: r, excluded })
 }
 
-fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option<Range> {
+pub(super) fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option<Range> {
     let r = match e {
         Expression::Atom(t) if t.kind == "number" => {
             let n = t.integer().ok()?;

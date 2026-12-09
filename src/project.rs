@@ -59,6 +59,44 @@ struct Source {
     start: usize,
 }
 
+fn project_digest(sources: &[Source], imports: &[HashMap<String, usize>]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"mairon-public-source-v1");
+    for (source, edges) in sources.iter().zip(imports) {
+        hash.update((source.text.len() as u64).to_le_bytes());
+        hash.update(source.text.as_bytes());
+        let mut edges: Vec<_> = edges.iter().collect();
+        edges.sort_unstable_by_key(|(name, _)| *name);
+        hash.update((edges.len() as u64).to_le_bytes());
+        for (name, index) in edges {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update((*index as u64).to_le_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+pub(crate) fn verify_with_source(
+    artifact: &Path,
+    source: &Path,
+) -> Result<serde_json::Value, Report> {
+    let (sources, imports) = load_sources(source)?;
+    let mut budget = crate::budget::TOKENS;
+    let programs = sources
+        .iter()
+        .map(|s| s.parse_counted(&mut budget))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut record = crate::council::inscription::verify(
+        artifact,
+        Some((&programs, &imports, project_digest(&sources, &imports))),
+    )?;
+    let manifest = module_manifest(&sources, &imports);
+    record["source_sha256"] = manifest[0]["sha256"].clone();
+    record["source_modules"] = manifest;
+    Ok(record)
+}
 pub fn read_input(path: &Path) -> std::io::Result<String> {
     read_snapshot(&path.canonicalize()?, crate::budget::SOURCE_BYTES)
 }
@@ -296,7 +334,12 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         let mut record = if let Some(entry) = verified.credential_entry() {
             build_credential(&entry, output)?
         } else {
-            build_native(&verified.native().map_err(report)?, output)?
+            build_native(
+                &verified.native().map_err(report)?,
+                &programs,
+                project_digest(&sources, &imports),
+                output,
+            )?
         };
         record["modules"] = modules.into();
         if crate::json_errors() {
@@ -375,13 +418,15 @@ fn build_credential(
 
 fn build_native(
     native: &check::native::Program,
+    modules: &[parser::Program],
+    source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     if cfg!(all(
         target_arch = "x86_64",
         any(windows, target_os = "linux")
     )) {
-        return build_machine(native, output);
+        return build_machine(native, modules, source_digest, output);
     }
     let generated = crate::council::check_rust(native, shaper::lower(native))?;
     crate::bootstrap::compile(&generated, output)
@@ -389,6 +434,8 @@ fn build_native(
 
 fn build_machine(
     native: &check::native::Program,
+    modules: &[parser::Program],
+    source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     use crate::council::inscription::Rule;
@@ -425,8 +472,8 @@ fn build_machine(
             );
         }
     }
-    let proof = crate::council::public::subject(native)?;
-    let result = crate::council::public::replay(&proof)?;
+    let semantic = crate::council::public::subject(native, modules)?;
+    let result = crate::council::public::replay(&semantic)?;
     let word = crate::council::check_word(result, &shaper::load_public_result(computed))?;
     let (rule, image) = match ir.encode() {
         Some(code) => (
@@ -438,6 +485,7 @@ fn build_machine(
             shaper::image::literal(computed, cfg!(windows)),
         ),
     };
+    let proof = [source_digest.as_slice(), &semantic].concat();
     publish_public(&word, &proof, rule, &image, output)
 }
 fn publish_public(
@@ -585,7 +633,13 @@ mod tests {
         fs::write(&path, "function main() -> u16 { return 19 }").unwrap();
         let output = dir.join(format!("snapshot{}", std::env::consts::EXE_SUFFIX));
         let native = verified.native().unwrap();
-        let record = build_native(&native, &output).unwrap();
+        let record = build_native(
+            &native,
+            &programs,
+            project_digest(std::slice::from_ref(&source), &imports),
+            &output,
+        )
+        .unwrap();
         if cfg!(all(
             target_arch = "x86_64",
             any(windows, target_os = "linux")

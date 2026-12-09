@@ -1,12 +1,12 @@
 //! One-shot trusted worker. The issuer starts its approved worker executable
-//! with the public artifact digest and image in hex, and designates a separate
+//! with the public artifact hex digest and artifact path, and designates a separate
 //! inherited input pipe. Only the public u16 reply is written to stdout.
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[path = "worker/faults.rs"]
 mod faults;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod supported {
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
 
     #[cfg(target_os = "linux")]
     fn protect_crash_context() -> Option<()> {
@@ -56,6 +56,31 @@ mod supported {
             .collect()
     }
 
+    // Snapshot one regular file. Only these bytes reach digest verification,
+    // Council replay and executable mapping, even if the pathname changes.
+    fn artifact_snapshot(path: &std::path::Path) -> Option<Vec<u8>> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1);
+        }
+        let file = options.open(path).ok()?;
+        let info = file.metadata().ok()?;
+        let limit = mairon_host::MAX_ARTIFACT_BYTES;
+        if !info.is_file() || info.len() > limit as u64 {
+            return None;
+        }
+        let mut image = Vec::with_capacity(info.len() as usize);
+        file.take(limit as u64 + 1).read_to_end(&mut image).ok()?;
+        (image.len() <= limit).then_some(image)
+    }
     #[cfg(target_os = "linux")]
     fn input_pipe() -> Option<io::PipeReader> {
         use std::os::fd::{AsFd, AsRawFd};
@@ -109,7 +134,7 @@ mod supported {
             return None;
         }
         let digest = decode(digest.to_str()?, 32)?.try_into().ok()?;
-        let image = decode(image.to_str()?, 16384)?;
+        let image = artifact_snapshot(image.as_ref())?;
         let result = ProtectedWorker::establish()?.read_discard(digest, &image)?;
         let mut reply = io::stdout().lock();
         reply.write_all(&result.to_le_bytes()).ok()?;

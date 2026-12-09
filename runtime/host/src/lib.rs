@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 mod erase;
 use std::{io, ptr::NonNull};
 
+/// Maximum authenticated artifact snapshot, matching the Inscription file budget.
+pub const MAX_ARTIFACT_BYTES: usize = 1 << 20;
+
 pub struct UnseenSource {
     provider: io::PipeReader,
     issuer_process: u32,
@@ -40,7 +43,9 @@ impl UnseenSource {
     /// constructs this host-side object.
     #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     pub fn invoke(self, artifact: &[u8]) -> io::Result<u16> {
-        if artifact.len() > 16384 || Sha256::digest(artifact)[..] != self.expected_artifact {
+        if artifact.len() > MAX_ARTIFACT_BYTES
+            || Sha256::digest(artifact)[..] != self.expected_artifact
+        {
             return Err(io::Error::other("credential artifact is not authorized"));
         }
         let (claim, _) = credential::replay_read_discard(artifact).map_err(io::Error::other)?;

@@ -1,6 +1,6 @@
 //! Replay of a closed, pure semantic program. Deserialization yields ordinary
 //! syntax, never a checker-issued Program. The only conclusion is the public
-//! value of one invocation. No refinement or source-identity claim is issued.
+//! value of one invocation, including the recorded parameter and return contracts of its calls.
 use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Function, Program, Scalar};
 use std::collections::{HashMap, HashSet};
 
@@ -9,16 +9,69 @@ type Table<'a> = HashMap<usize, &'a Function>;
 const MAX_PROOF: usize = 1_000_000;
 const MAX_STEPS: usize = 1_000_000;
 
-pub fn subject(program: &Program) -> Result<Vec<u8>> {
-    let bytes =
-        serde_json::to_vec(&(program.entry(), program.functions())).map_err(|e| e.to_string())?;
+#[derive(Clone, Copy, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+enum ContractSite {
+    Parameter(usize),
+    Return,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WordContract {
+    function: usize,
+    site: ContractSite,
+    conditions: Vec<(Comparison, u64)>,
+}
+
+pub(super) fn contracts(programs: &[crate::parser::Program]) -> Result<Vec<WordContract>> {
+    let mut contracts = Vec::new();
+    let mut predicate_budget = MAX_PROOF / 8;
+    for module in programs {
+        let types: HashMap<_, _> = module.types.iter().map(|t| (t.name.text, t)).collect();
+        for f in &module.functions {
+            let sites = f
+                .parameters
+                .iter()
+                .map(|(name, ty)| (ContractSite::Parameter(name.offset), ty))
+                .chain(std::iter::once((ContractSite::Return, &f.result)));
+            for (site, ty) in sites {
+                if let Some(refinement) = types.get(ty.name.text) {
+                    // Every encoded predicate occupies more than eight bytes.
+                    predicate_budget = predicate_budget
+                        .checked_sub(refinement.conditions.len())
+                        .ok_or("public refinement contracts exceed evidence budget")?;
+                    let conditions = refinement
+                        .conditions
+                        .iter()
+                        .map(|(op, k)| {
+                            Comparison::resolve(*op)
+                                .map(|cmp| (cmp, *k))
+                                .map_err(|e| e.2.text)
+                        })
+                        .collect::<Result<_>>()?;
+                    contracts.push(WordContract {
+                        function: f.name.offset,
+                        site,
+                        conditions,
+                    });
+                }
+            }
+        }
+    }
+    Ok(contracts)
+}
+
+pub fn subject(program: &Program, modules: &[crate::parser::Program]) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&(program.entry(), program.functions(), contracts(modules)?))
+        .map_err(|e| e.to_string())?;
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
     }
     Ok(bytes)
 }
 
-pub fn replay(bytes: &[u8]) -> Result<u16> {
+type Subject = (usize, Vec<Function>, Vec<WordContract>);
+fn decode(bytes: &[u8]) -> Result<Subject> {
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
     }
@@ -49,11 +102,16 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
             _ => (),
         }
     }
-    let (entry, functions): (usize, Vec<Function>) =
+    let (entry, functions, contracts): Subject =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid public evidence: {e}"))?;
-    if serde_json::to_vec(&(entry, &functions)).map_err(|e| e.to_string())? != bytes {
+    if serde_json::to_vec(&(entry, &functions, &contracts)).map_err(|e| e.to_string())? != bytes {
         return Err("noncanonical public evidence".into());
     }
+    Ok((entry, functions, contracts))
+}
+
+pub fn replay(bytes: &[u8]) -> Result<u16> {
+    let (entry, functions, contracts) = decode(bytes)?;
     let table: Table = functions.iter().map(|f| (f.id, f)).collect();
     if table.len() != functions.len() {
         return Err("duplicate public function".into());
@@ -79,8 +137,34 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
     for f in &functions {
         height(f.id, &edges, &mut heights, &mut HashSet::new())?;
     }
+    let mut obligations = HashMap::new();
+    let parameters: HashMap<_, _> = functions
+        .iter()
+        .flat_map(|f| f.parameters.iter().map(move |(id, ty)| ((f.id, *id), *ty)))
+        .collect();
+    for c in &contracts {
+        let key = (c.function, c.site);
+        let ty = match c.site {
+            ContractSite::Parameter(id) => parameters.get(&(c.function, id)).copied(),
+            ContractSite::Return if c.function != entry => table.get(&c.function).map(|f| f.result),
+            ContractSite::Return => None,
+        };
+        if ty != Some(Scalar::Word)
+            || c.conditions.is_empty()
+            || obligations.insert(key, c.conditions.as_slice()).is_some()
+        {
+            return Err("invalid public refinement contract".into());
+        }
+    }
     let mut steps = MAX_STEPS;
-    let value = run_block(&main.body, &mut HashMap::new(), &table, &mut steps, 0)?;
+    let value = run_block(
+        &main.body,
+        &mut HashMap::new(),
+        &table,
+        &obligations,
+        &mut steps,
+        0,
+    )?;
     value.word()
 }
 
@@ -229,10 +313,36 @@ fn charge(steps: &mut usize, depth: usize) -> Result<()> {
     *steps -= 1;
     Ok(())
 }
+type Obligations<'a> = HashMap<(usize, ContractSite), &'a [(Comparison, u64)]>;
+
+fn check_value(
+    value: Value,
+    function: usize,
+    site: ContractSite,
+    obligations: &Obligations,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<Value> {
+    if let Some(conditions) = obligations.get(&(function, site)) {
+        let word = u64::from(value.word()?);
+        for &(op, bound) in *conditions {
+            charge(steps, depth)?;
+            if !compare(op, word, bound) {
+                let kind = match site {
+                    ContractSite::Parameter(_) => "parameter",
+                    ContractSite::Return => "return",
+                };
+                return Err(format!("public call violates recorded {kind} refinement"));
+            }
+        }
+    }
+    Ok(value)
+}
 fn run_expr(
     e: &Expr,
     locals: &HashMap<usize, Value>,
     table: &Table,
+    obligations: &Obligations,
     steps: &mut usize,
     depth: usize,
 ) -> Result<Value> {
@@ -242,8 +352,8 @@ fn run_expr(
         Expr::Bool(v) => Value::Bool(*v),
         Expr::Local(id) => *locals.get(id).ok_or("missing local value")?,
         Expr::Binary(op, a, b) => {
-            let a = run_expr(a, locals, table, steps, depth + 1)?.word()?;
-            let b = run_expr(b, locals, table, steps, depth + 1)?.word()?;
+            let a = run_expr(a, locals, table, obligations, steps, depth + 1)?.word()?;
+            let b = run_expr(b, locals, table, obligations, steps, depth + 1)?.word()?;
             Value::Word(
                 match op {
                     Arithmetic::Add => a.checked_add(b),
@@ -256,8 +366,8 @@ fn run_expr(
             )
         }
         Expr::Compare(op, a, b) => {
-            let a = run_expr(a, locals, table, steps, depth + 1)?;
-            let b = run_expr(b, locals, table, steps, depth + 1)?;
+            let a = run_expr(a, locals, table, obligations, steps, depth + 1)?;
+            let b = run_expr(b, locals, table, obligations, steps, depth + 1)?;
             Value::Bool(match a {
                 Value::Word(x) => compare(*op, x, b.word()?),
                 Value::Bool(x) => compare(*op, x, b.boolean()?),
@@ -267,9 +377,28 @@ fn run_expr(
             let f = table.get(id).ok_or("missing public callee")?;
             let mut frame = HashMap::new();
             for ((id, _), arg) in f.parameters.iter().zip(args) {
-                frame.insert(*id, run_expr(arg, locals, table, steps, depth + 1)?);
+                let value = run_expr(arg, locals, table, obligations, steps, depth + 1)?;
+                frame.insert(
+                    *id,
+                    check_value(
+                        value,
+                        f.id,
+                        ContractSite::Parameter(*id),
+                        obligations,
+                        steps,
+                        depth,
+                    )?,
+                );
             }
-            run_block(&f.body, &mut frame, table, steps, depth + 1)?
+            let result = run_block(&f.body, &mut frame, table, obligations, steps, depth + 1)?;
+            check_value(
+                result,
+                f.id,
+                ContractSite::Return,
+                obligations,
+                steps,
+                depth,
+            )?
         }
     })
 }
@@ -277,19 +406,20 @@ fn run_block(
     mut b: &Block,
     locals: &mut HashMap<usize, Value>,
     table: &Table,
+    obligations: &Obligations,
     steps: &mut usize,
     depth: usize,
 ) -> Result<Value> {
     loop {
         charge(steps, depth)?;
         for (id, e) in &b.bindings {
-            let value = run_expr(e, locals, table, steps, depth + 1)?;
+            let value = run_expr(e, locals, table, obligations, steps, depth + 1)?;
             locals.insert(*id, value);
         }
         b = match &b.exit {
-            Exit::Return(e) => return run_expr(e, locals, table, steps, depth + 1),
+            Exit::Return(e) => return run_expr(e, locals, table, obligations, steps, depth + 1),
             Exit::When { condition, yes, no } => {
-                if run_expr(condition, locals, table, steps, depth + 1)?.boolean()? {
+                if run_expr(condition, locals, table, obligations, steps, depth + 1)?.boolean()? {
                     yes
                 } else {
                     no
@@ -331,6 +461,7 @@ mod tests {
                     exit,
                 },
             }],
+            Vec::<WordContract>::new(),
         ))
         .unwrap()
     }

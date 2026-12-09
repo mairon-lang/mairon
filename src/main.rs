@@ -91,9 +91,23 @@ fn run() -> Result<(), Report> {
     }) {
         budget::contain_compiler()?;
     }
+    if let [command, artifact, flag, source] = args.as_slice() {
+        if command == "verify" && flag == "--source" {
+            let record = project::verify_with_source(artifact.as_ref(), source.as_ref())?;
+            if json_errors() {
+                println!("{record}")
+            } else {
+                println!(
+                    "verified source expression and executable returning {}",
+                    record["result"]
+                )
+            }
+            return Ok(());
+        }
+    }
     if let [command, path] = args.as_slice() {
         if command == "verify" {
-            let record = council::inscription::verify(path.as_ref())?;
+            let record = council::inscription::verify(path.as_ref(), None)?;
             if json_errors() {
                 println!("{record}");
             } else {
@@ -163,7 +177,7 @@ fn run() -> Result<(), Report> {
         [command, _] if matches!(command.to_str(), Some("lex" | "parse" | "check")) => None,
         [command, _, option, config] if command == "check" && option == "--shadow-config" =>
             Some(std::path::Path::new(config)),
-        _ => return Err("usage: forge <lex|parse|check> <file.mai>\n       forge check <file.mai> --shadow-config <file>\n       forge <verify-calls|verify-intervals> <file.mai> <record.json>\n       forge build <file.mai> [-o <executable>]\n       forge verify <executable>".into()),
+        _ => return Err("usage: forge <lex|parse|check> <file.mai>\n       forge check <file.mai> --shadow-config <file>\n       forge <verify-calls|verify-intervals> <file.mai> <record.json>\n       forge build <file.mai> [-o <executable>]\n       forge verify <executable> [--source <file.mai>]".into()),
     };
     let path = args[1].to_string_lossy();
     if args[0] == "check" {

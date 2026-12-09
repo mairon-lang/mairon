@@ -392,7 +392,7 @@ impl VerifiedProject<'_> {
 }
 
 impl Comparison {
-    pub(super) fn resolve(op: Token<'_>) -> Result<Self, Diagnostic> {
+    pub(crate) fn resolve(op: Token<'_>) -> Result<Self, Diagnostic> {
         Ok(match op.text {
             "==" => Comparison::Equal,
             "!=" => Comparison::Unequal,
@@ -415,7 +415,7 @@ impl Comparison {
     }
 }
 impl Arithmetic {
-    pub(super) fn resolve(op: Token<'_>) -> Result<Self, Diagnostic> {
+    pub(crate) fn resolve(op: Token<'_>) -> Result<Self, Diagnostic> {
         Ok(match op.text {
             "+" => Arithmetic::Add,
             "-" => Arithmetic::Subtract,
