@@ -1,4 +1,5 @@
 //! A solver-free sufficient rule for straight-line integer returns.
+use crate::check::native::{Arithmetic, Comparison};
 use crate::{
     parser::{Exit, Expression, Program, Refinement, Statement},
     Diagnostic,
@@ -26,22 +27,32 @@ impl Domain {
 }
 
 pub(super) fn domain(ty: &Refinement<'_>) -> Option<Domain> {
+    let conditions = ty
+        .conditions
+        .iter()
+        .map(|(op, k)| Some((Comparison::resolve(*op).ok()?, *k)));
+    make_domain(conditions)
+}
+
+pub(super) fn make_domain(
+    conditions: impl Iterator<Item = Option<(Comparison, u64)>>,
+) -> Option<Domain> {
     let mut r = WORD;
     let mut excluded = BTreeSet::new();
-    for (op, k) in &ty.conditions {
-        match op.text {
-            "==" => {
-                r.0 = r.0.max(*k);
-                r.1 = r.1.min(*k);
+    for condition in conditions {
+        let (op, k) = condition?;
+        match op {
+            Comparison::Equal => {
+                r.0 = r.0.max(k);
+                r.1 = r.1.min(k);
             }
-            ">=" => r.0 = r.0.max(*k),
-            ">" => r.0 = r.0.max(k.checked_add(1)?),
-            "<=" => r.1 = r.1.min(*k),
-            "<" => r.1 = r.1.min(k.checked_sub(1)?),
-            "!=" => {
-                excluded.insert(*k);
+            Comparison::GreaterEqual => r.0 = r.0.max(k),
+            Comparison::Greater => r.0 = r.0.max(k.checked_add(1)?),
+            Comparison::LessEqual => r.1 = r.1.min(k),
+            Comparison::Less => r.1 = r.1.min(k.checked_sub(1)?),
+            Comparison::Unequal => {
+                excluded.insert(k);
             }
-            _ => return None,
         }
     }
     if r.0 > r.1 || excluded.range(r.0..=r.1).count() as u64 > r.1 - r.0 {
@@ -50,6 +61,54 @@ pub(super) fn domain(ty: &Refinement<'_>) -> Option<Domain> {
     Some(Domain { range: r, excluded })
 }
 
+impl Range {
+    pub(super) fn literal(n: u16) -> Self {
+        Self(n.into(), n.into())
+    }
+
+    /// Hull of words satisfying the comparison on this arm. Interior holes
+    /// stay in the hull, so subsequent checks remain conservative.
+    pub(super) fn branch(self, op: Comparison, k: u64, taken: bool) -> Option<Self> {
+        use Comparison::*;
+        let op = if taken {
+            op
+        } else {
+            match op {
+                Equal => Unequal,
+                Unequal => Equal,
+                Less => GreaterEqual,
+                LessEqual => Greater,
+                Greater => LessEqual,
+                GreaterEqual => Less,
+            }
+        };
+        let Self(lo, hi) = self;
+        let range = match op {
+            Equal => Self(lo.max(k), hi.min(k)),
+            Unequal if k == lo => Self(lo + 1, hi),
+            Unequal if k == hi => Self(lo, hi.checked_sub(1)?),
+            Unequal => self,
+            Less => Self(lo, hi.min(k.checked_sub(1)?)),
+            LessEqual => Self(lo, hi.min(k)),
+            Greater => Self(lo.max(k.checked_add(1)?), hi),
+            GreaterEqual => Self(lo.max(k), hi),
+        };
+        (range.0 <= range.1).then_some(range)
+    }
+
+    pub(super) fn arithmetic(self, op: Arithmetic, b: Self) -> Option<Self> {
+        let a = self;
+        let r = match op {
+            Arithmetic::Add => Range(a.0 + b.0, a.1 + b.1),
+            Arithmetic::Subtract => Range(a.0.checked_sub(b.1)?, a.1 - b.0),
+            Arithmetic::Multiply => Range(a.0 * b.0, a.1 * b.1),
+            Arithmetic::Divide if b.0 > 0 => Range(a.0 / b.1, a.1 / b.0),
+            Arithmetic::Remainder if b.0 > 0 => Range(0, a.1.min(b.1 - 1)),
+            _ => return None,
+        };
+        (r.1 <= MAX).then_some(r)
+    }
+}
 pub(super) fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option<Range> {
     let r = match e {
         Expression::Atom(t) if t.kind == "number" => {
@@ -61,14 +120,7 @@ pub(super) fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option
         Expression::Binary(op, a, b) => {
             let a = evaluate(a, env)?;
             let b = evaluate(b, env)?;
-            match op.text {
-                "+" => Range(a.0 + b.0, a.1 + b.1),
-                "-" => Range(a.0.checked_sub(b.1)?, a.1 - b.0),
-                "*" => Range(a.0 * b.0, a.1 * b.1),
-                "/" if b.0 > 0 => Range(0, a.1),
-                "%" if b.0 > 0 => Range(0, b.1 - 1),
-                _ => return None,
-            }
+            return a.arithmetic(Arithmetic::resolve(*op).ok()?, b);
         }
         _ => return None,
     };

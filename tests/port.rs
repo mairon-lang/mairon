@@ -1944,7 +1944,7 @@ fn source_replay_checks_refinement_for_every_argument() {
     fs::create_dir(&dir).unwrap();
     let source = dir.join("main.mai");
     let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
-    let text="type Small = u16 where itself <= 3 function reduce(n:u16)->Small {return n % 4} function consume(n:Small)->u16 {return n} function forward(n:u16)->u16 {bind x to n % 4 return consume(x)} function main()->u16{return forward(reduce(0))}";
+    let text="type Small = u16 where itself <= 3 function reduce(n:u16)->Small {return n % 4} function consume(n:Small)->u16 {return n} function forward(n:u16)->u16 {bind x to n % 3 return consume(x)} function unused(n:u16)->u16 {if n == 0 {return 0} else {return consume(n % 4)}} function main()->u16{return forward(reduce(0))}";
     fs::write(&source, text).unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
     let build = Command::new(forge)
@@ -1984,7 +1984,7 @@ fn source_replay_checks_refinement_for_every_argument() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("refinement"));
     // Keep the machine result and source digest intact. A replacement predicate
-    // must still hold for the actual argument in source-free replay.
+    // must hold even for other inputs and for the call in the unused branch.
     fs::remove_file(&source).unwrap();
     let standalone = || {
         Command::new(forge)
@@ -2006,7 +2006,7 @@ fn source_replay_checks_refinement_for_every_argument() {
         let mut image = original.clone();
         image.splice(
             offset..offset + predicate.len(),
-            br#"["Greater",3]"#.iter().copied(),
+            br#"["LessEqual",2]"#.iter().copied(),
         );
         use sha2::{Digest, Sha256};
         let end = image.len() - 32;
@@ -2016,7 +2016,7 @@ fn source_replay_checks_refinement_for_every_argument() {
         let invalid = standalone();
         assert!(!invalid.status.success());
         assert!(String::from_utf8_lossy(&invalid.stderr)
-            .contains(&format!("violates recorded {kind} refinement")));
+            .contains(&format!("cannot prove recorded {kind} refinement")));
     }
     fs::remove_dir_all(dir).unwrap();
 }

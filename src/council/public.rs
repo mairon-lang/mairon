@@ -1,6 +1,7 @@
 //! Replay of a closed, pure semantic program. Deserialization yields ordinary
 //! syntax, never a checker-issued Program. The only conclusion is the public
 //! value of one invocation, including the recorded parameter and return contracts of its calls.
+mod ranges;
 use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Function, Program, Scalar};
 use std::collections::{HashMap, HashSet};
 
@@ -156,6 +157,7 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
             return Err("invalid public refinement contract".into());
         }
     }
+    ranges::verify(&functions, &table, &obligations)?;
     let mut steps = MAX_STEPS;
     let value = run_block(
         &main.body,
@@ -471,6 +473,57 @@ mod tests {
             exit: Exit::Return(e),
         })
     }
+    #[test]
+    fn arithmetic_in_unused_bindings_requires_a_proof_for_every_input() {
+        let subject = |op, comparison, bound, guarded| {
+            let checked = Block {
+                bindings: vec![(
+                    3,
+                    Expr::Binary(op, Box::new(Expr::Constant(20)), Box::new(Expr::Local(2))),
+                )],
+                exit: Exit::Return(Expr::Constant(0)),
+            };
+            let unused = Function {
+                id: 4,
+                parameters: vec![(2, Scalar::Word)],
+                result: Scalar::Word,
+                body: if guarded {
+                    Block {
+                        bindings: vec![],
+                        exit: Exit::If {
+                            local: 2,
+                            comparison,
+                            bound,
+                            yes: Box::new(checked),
+                            no: ret(Expr::Constant(0)),
+                        },
+                    }
+                } else {
+                    checked
+                },
+            };
+            let main = Function {
+                id: 1,
+                parameters: vec![],
+                result: Scalar::Word,
+                body: *ret(Expr::Constant(7)),
+            };
+            serde_json::to_vec(&(1, vec![main, unused], Vec::<WordContract>::new())).unwrap()
+        };
+        for (op, guard, bound) in [
+            (Arithmetic::Divide, Comparison::Unequal, 0),
+            (Arithmetic::Remainder, Comparison::Greater, 0),
+            (Arithmetic::Add, Comparison::LessEqual, 65515),
+            (Arithmetic::Subtract, Comparison::LessEqual, 20),
+            (Arithmetic::Multiply, Comparison::LessEqual, 3276),
+        ] {
+            assert_eq!(replay(&subject(op, guard, bound, true)).unwrap(), 7);
+            assert!(replay(&subject(op, guard, bound, false))
+                .unwrap_err()
+                .contains("cannot prove public arithmetic"));
+        }
+    }
+
     #[test]
     fn replay_checks_dead_arms_and_uses_typed_guards() {
         let select = |guard, unselected| {
