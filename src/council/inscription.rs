@@ -242,15 +242,13 @@ pub fn verify(
     }
     let bytes = read(file)?;
     if bytes.len() >= FOOTER && bytes[bytes.len() - FOOTER + 11] == 4 {
-        if source.is_some() {
-            return Err("source correspondence for hosted entries is unsupported".into());
-        }
         let (claim, steps) = super::credential::replay_read_discard(&bytes)?;
-        return Ok(serde_json::json!({
+        let mut record = serde_json::json!({
             "outcome": "hosted-read-discard-verified",
             "target": if claim.windows() { "windows-x64" } else { "linux-x86-64" },
             "protected_steps": steps.len(),
             "requires_host": true,
+            "effect_scope": "single-protected-read-and-erase",
             "result_on_success": claim.result(),
             "confidentiality": {
                 "model": "hosted-architectural-erasure-v2",
@@ -260,10 +258,19 @@ pub fn verify(
                 "secret_operand_timing_qualified": false
             },
             "artifact_sha256": format!("{:x}", Sha256::digest(&bytes))
-        }));
+        });
+        if let Some((programs, _, digest)) = source {
+            if claim.source_digest() != digest {
+                return Err("hosted source snapshot differs from the artifact binding".into());
+            }
+            super::source::check_hosted(programs, claim.result(), steps)?;
+            record["source_correspondence"] = "hosted-read-discard-source-v1".into();
+        }
+        return Ok(record);
     }
     let claim = replay(&bytes)?;
     let mut record = serde_json::json!({"outcome":format!("{}-verified",claim.rule.name()),"target":if claim.windows {"windows-x64"} else {"linux-x86-64"},"result":claim.value,"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))});
+    record["effect_scope"] = "closed-public-computation".into();
     if let Some((programs, imports, digest)) = source {
         if matches!(claim.rule, Rule::Machine | Rule::PublicProgram) {
             let (binding, semantic) = claim.proof.split_at(32);

@@ -1637,12 +1637,30 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
     let bad_image = b"unqualified live comparison";
     let invalid = output.with_extension("invalid");
     fs::write(&invalid, bad_image).unwrap();
+    // Even an authentic Council-verified public image cannot use this grant.
+    fs::write(&path, "function main() -> u16 { return 7 }").unwrap();
+    let public = output.with_extension("public");
+    let build_public = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg("build")
+        .arg(&path)
+        .arg("-o")
+        .arg(&public)
+        .output()
+        .unwrap();
+    assert!(
+        build_public.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_public.stderr)
+    );
+    let public_image = fs::read(&public).unwrap();
+    let public_identity: [u8; 32] = Sha256::digest(&public_image).into();
     let oversized = output.with_extension("oversized");
     fs::File::create(&oversized)
         .unwrap()
         .set_len(mairon_host::MAX_ARTIFACT_BYTES as u64 + 1)
         .unwrap();
     for rejected in [
+        worker(public_identity, &public, unread.try_clone().unwrap().into()),
         worker(identity, &oversized, unread.try_clone().unwrap().into()),
         worker([0; 32], &output, unread.try_clone().unwrap().into()),
         worker(
@@ -1660,17 +1678,22 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
     unread.read_to_end(&mut untouched).unwrap();
     assert_eq!(untouched, [0xab, 0xcd]);
     for input in [[0, 0], [1, 0], [255, 255], [0x12, 0x34]] {
-        let grant = mairon_host::UnseenSource::issue(identity, pipe(&input));
-        assert_eq!(grant.invoke(&image).unwrap(), 0);
+        let grant = mairon_host::ReadDiscardGrant::issue(identity, pipe(&input));
+        assert_eq!(grant.read_discard(&image).unwrap(), 0);
     }
-    assert!(mairon_host::UnseenSource::issue(identity, pipe(&[1]))
-        .invoke(&image)
+    assert!(mairon_host::ReadDiscardGrant::issue(identity, pipe(&[1]))
+        .read_discard(&image)
         .is_err());
     // Authorization and machine validation precede the first provider call.
     let mut unread = pipe(&[0x12, 0x34]);
     assert!(
-        mairon_host::UnseenSource::issue([0; 32], unread.try_clone().unwrap())
-            .invoke(&image)
+        mairon_host::ReadDiscardGrant::issue([0; 32], unread.try_clone().unwrap())
+            .read_discard(&image)
+            .is_err()
+    );
+    assert!(
+        mairon_host::ReadDiscardGrant::issue(public_identity, unread.try_clone().unwrap())
+            .read_discard(&public_image)
             .is_err()
     );
     let start = if cfg!(windows) { 512 } else { 4096 };
@@ -1691,8 +1714,8 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
         bad[pos..].copy_from_slice(&digest);
         let id = Sha256::digest(&bad).into();
         assert!(
-            mairon_host::UnseenSource::issue(id, unread.try_clone().unwrap())
-                .invoke(&bad)
+            mairon_host::ReadDiscardGrant::issue(id, unread.try_clone().unwrap())
+                .read_discard(&bad)
                 .is_err(),
             "mutation at {off}"
         );
@@ -1713,7 +1736,9 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
     let claim: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
     assert_eq!(claim["requires_host"], true);
     assert_eq!(claim["result_on_success"], 0);
-    fs::remove_file(output).unwrap();
+    for artifact in [output, invalid, oversized, public] {
+        fs::remove_file(artifact).unwrap();
+    }
     fs::remove_file(path).unwrap();
 }
 
@@ -1754,15 +1779,45 @@ fn hosted_dead_comparisons_replay_without_materializing_the_input() {
         "{}",
         String::from_utf8_lossy(&nested.stderr)
     );
-    assert_eq!(fs::read(&bin).unwrap(), image);
+    let nested_image = fs::read(&bin).unwrap();
+    // Different source snapshots can have the same executable behavior.
+    assert_ne!(nested_image, image);
+    let verify_source = || {
+        Command::new(forge)
+            .arg("verify")
+            .arg(&bin)
+            .arg("--source")
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let verified = verify_source();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let mut rewritten = nested_image.clone();
+    let comparison = rewritten.len() - 59;
+    assert_eq!(rewritten[comparison], 19); // <= on words
+    rewritten[comparison] = 21; // >= has the same lifetime transition
+    let end = rewritten.len() - 32;
+    let digest = Sha256::digest(&rewritten[..end]);
+    rewritten[end..].copy_from_slice(&digest);
+    fs::write(&bin, &rewritten).unwrap();
+    let rejected = verify_source();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("protected lifetime evidence"));
+    fs::write(&bin, &image).unwrap();
+    assert!(!verify_source().status.success());
     fs::remove_file(source).unwrap();
     for payload in [0u16, 6, 7, 8, u16::MAX] {
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(&payload.to_le_bytes()).unwrap();
         drop(writer);
         assert_eq!(
-            mairon_host::UnseenSource::issue(Sha256::digest(&image).into(), reader)
-                .invoke(&image)
+            mairon_host::ReadDiscardGrant::issue(Sha256::digest(&image).into(), reader)
+                .read_discard(&image)
                 .unwrap(),
             65535
         );

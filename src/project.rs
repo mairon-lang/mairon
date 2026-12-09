@@ -332,7 +332,12 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
             })
             .collect();
         let mut record = if let Some(entry) = verified.credential_entry() {
-            build_credential(&entry, output)?
+            build_credential(
+                &entry,
+                &programs,
+                project_digest(&sources, &imports),
+                output,
+            )?
         } else {
             build_native(
                 &verified.native().map_err(report)?,
@@ -373,6 +378,8 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
 
 fn build_credential(
     entry: &check::native::CredentialEntry,
+    modules: &[parser::Program],
+    source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     use sha2::{Digest, Sha256};
@@ -392,7 +399,7 @@ fn build_credential(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o700);
     }
-    let bytes = shaper::image::credential(entry, cfg!(windows))?;
+    let bytes = shaper::image::credential(entry, source_digest, cfg!(windows))?;
     options
         .open(&path)
         .and_then(|mut f| f.write_all(&bytes))
@@ -400,7 +407,8 @@ fn build_credential(
     let file = crate::staging::locked_file(&path, true).map_err(|e| e.to_string())?;
     let measured = crate::council::inscription::read(&file)?;
     let (checked, steps) = crate::council::credential::replay_read_discard(&measured)?;
-    if checked.result() != entry.result()
+    if checked.source_digest() != source_digest
+        || checked.result() != entry.result()
         || checked.windows() != cfg!(windows)
         || checked.entry().is_empty()
         || !steps
@@ -410,6 +418,7 @@ fn build_credential(
     {
         return Err("hosted artifact disagrees with admitted entry".into());
     }
+    crate::council::source::check_hosted(modules, checked.result(), steps)?;
     crate::staging::publish(&file, &path, output).map_err(|e| e.to_string())?;
     Ok(
         serde_json::json!({"schema":"forge.native-build.v1","pipeline":"shaper","verification":"hosted-read-discard","validation_boundary":"hosted-x86-64","artifact_sha256":format!("{:x}",Sha256::digest(&measured))}),

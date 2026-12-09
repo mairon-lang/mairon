@@ -26,4 +26,10 @@ set "probe_dir=%TEMP%\mairon-context-%RANDOM%-%RANDOM%"
 mkdir "%probe_dir%" && rustc --edition 2021 --emit=obj -C panic=abort comparison.rs -o "%probe_dir%\fixture.obj" && cl /std:c11 /nologo /W4 /WX /O2 delivery.c "%probe_dir%\fixture.obj" /Fo"%probe_dir%\delivery.obj" /Fe:"%probe_dir%\probe.exe" && "%probe_dir%\probe.exe" 0 && "%probe_dir%\probe.exe" 1
 ```
 
-The Windows probe registers its thread stack for WER exclusion and checks that the delivered CONTEXT fits entirely within that range. The Linux probe disables process dumpability and checks the setting before signal delivery. Both probes still observe the saved Boolean in their own handler. It cannot establish coverage of arbitrary nesting, scheduling, dumps, termination or erasure of other saved contexts. It has no credential source and grants no native admission.
+The Windows probe registers its thread stack for WER exclusion and checks that the delivered CONTEXT fits entirely within that range. The Linux probe disables process dumpability and checks the setting before signal delivery. Both probes still observe the saved Boolean in their own handler. It cannot establish coverage of arbitrary nesting, scheduling, dumps, termination or erasure of other saved contexts. The fixture has no credential source and grants no native admission.
+
+## Production admission for live comparisons
+
+A qualified dedicated worker must account for every secret-bearing register, flag and storage location at each interruptible instruction boundary. Resumption must preserve the correct state through nested interruptions. Cancellation, faults and teardown must establish destruction of the final live state and every saved copy, including OS-managed contexts and copies used for debugging or crash reporting. The currently tested local stack exclusion and process dumpability controls cover only the paths above.
+
+Council also needs processor-specific evidence that the actual instruction sequence and storage accesses meet the observation model for operand-dependent timing and speculative execution. The worker must establish that it is running on a covered processor and OS configuration before acquisition. Passing the fixture is evidence about its observed contexts only. The existing host interfaces admit read-and-discard and leave live comparisons disabled.

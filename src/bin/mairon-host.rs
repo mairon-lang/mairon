@@ -111,9 +111,9 @@ mod supported {
 
     // Evidence of baseline process setup only. Any future live-secret path
     // also needs processor and saved-context qualification before acquisition.
-    struct ProtectedWorker(());
+    struct ReadDiscardWorker(());
 
-    impl ProtectedWorker {
+    impl ReadDiscardWorker {
         fn establish() -> Option<Self> {
             protect_crash_context()?;
             crate::faults::install()?;
@@ -121,8 +121,8 @@ mod supported {
         }
 
         fn read_discard(self, digest: [u8; 32], image: &[u8]) -> Option<u16> {
-            mairon_host::UnseenSource::issue(digest, input_pipe()?)
-                .invoke(image)
+            mairon_host::ReadDiscardGrant::issue(digest, input_pipe()?)
+                .read_discard(image)
                 .ok()
         }
     }
@@ -135,7 +135,7 @@ mod supported {
         }
         let digest = decode(digest.to_str()?, 32)?.try_into().ok()?;
         let image = artifact_snapshot(image.as_ref())?;
-        let result = ProtectedWorker::establish()?.read_discard(digest, &image)?;
+        let result = ReadDiscardWorker::establish()?.read_discard(digest, &image)?;
         let mut reply = io::stdout().lock();
         reply.write_all(&result.to_le_bytes()).ok()?;
         reply.flush().ok()

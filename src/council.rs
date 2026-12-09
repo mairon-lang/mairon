@@ -250,4 +250,4 @@ pub(crate) mod public;
 
 mod layout;
 mod machine;
-mod source;
+pub(crate) mod source;

@@ -260,6 +260,127 @@ pub(super) fn check(
     Ok(coverage)
 }
 
+/// Replay the closed hosted source subset without checker-issued types or authority.
+pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u8]) -> Result<()> {
+    use crate::check::native::ProtectedStep;
+    use parser::{Expression, Statement};
+
+    let [module] = programs else {
+        return Err("hosted source replay requires one module".into());
+    };
+    let [main] = module.functions.as_slice() else {
+        return Err("hosted source replay requires a single entry".into());
+    };
+    let [(input, ty)] = main.parameters.as_slice() else {
+        return Err("hosted source replay requires one credential capability".into());
+    };
+    if !module.imports.is_empty()
+        || !module.resources.is_empty()
+        || !module.types.is_empty()
+        || main.name.text != "main"
+        || !main.effects.is_empty()
+        || ty.name.text != "UnseenSource"
+        || ty.inner.is_none_or(|t| t.text != "u16")
+        || ty.borrow.is_some()
+        || main.result.name.text != "u16"
+        || main.result.borrow.is_some()
+        || main.result.inner.is_some()
+    {
+        return Err("unsupported hosted source contract".into());
+    }
+    let [Statement::Bind {
+        name: first,
+        value: Expression::Acquire(_, arg),
+        ..
+    }, rest @ ..] = main.body.statements.as_slice()
+    else {
+        return Err("hosted source replay requires acquisition at entry".into());
+    };
+    if !matches!(arg.as_ref(), Expression::Atom(t) if t.text == input.text && t.kind != "number" && !t.boolean())
+    {
+        return Err("hosted source acquisition must consume the entry capability".into());
+    }
+    if !matches!(&main.body.exit, parser::Exit::Return(Expression::Atom(t)) if
+        t.kind == "number" && t.integer().ok() == Some(u64::from(result)))
+    {
+        return Err("hosted source disagrees with the public result".into());
+    }
+
+    fn literal(expr: &Expression) -> Option<Scalar> {
+        match expr {
+            Expression::Atom(t)
+                if t.kind == "number"
+                    && t.integer().ok().is_some_and(|n| u16::try_from(n).is_ok()) =>
+            {
+                Some(Scalar::Word)
+            }
+            Expression::Atom(t) if t.boolean() => Some(Scalar::Bool),
+            _ => None,
+        }
+    }
+
+    fn consume_step(expected: ProtectedStep, steps: &mut std::slice::Iter<'_, u8>) -> Result<()> {
+        if steps.next().copied() != Some(expected.evidence()) {
+            return Err("hosted source disagrees with protected lifetime evidence".into());
+        }
+        Ok(())
+    }
+
+    fn operand(
+        expr: &Expression,
+        live: &str,
+        ty: Scalar,
+        steps: &mut std::slice::Iter<'_, u8>,
+    ) -> Result<Scalar> {
+        match expr {
+            Expression::Atom(t) if t.text == live && literal(expr).is_none() => Ok(ty),
+            Expression::Binary(op, lhs, rhs) => {
+                let (protected, public_kind) = match (literal(lhs), literal(rhs)) {
+                    (Some(kind), None) => (rhs, kind),
+                    (None, Some(kind)) => (lhs, kind),
+                    _ => return Err("hosted comparison requires one public literal".into()),
+                };
+                let input = operand(protected, live, ty, steps)?;
+                let comparison = Comparison::resolve(*op).map_err(|e| e.2.text)?;
+                if input != public_kind
+                    || (input == Scalar::Bool
+                        && !matches!(comparison, Comparison::Equal | Comparison::Unequal))
+                {
+                    return Err("unsupported hosted comparison operands".into());
+                }
+                consume_step(ProtectedStep::Compare(input, comparison), steps)?;
+                Ok(Scalar::Bool)
+            }
+            _ => Err("hosted source must consume its single live protected value".into()),
+        }
+    }
+
+    let mut declared = HashSet::from([input.text]);
+    let mut live = first.text;
+    if !declared.insert(live) {
+        return Err("duplicate hosted source binding".into());
+    }
+    let mut ty = Scalar::Word;
+    let mut evidence = steps.iter();
+    for stmt in rest {
+        let Statement::Bind { name, value, .. } = stmt else {
+            return Err("unsupported hosted source statement".into());
+        };
+        if !declared.insert(name.text) {
+            return Err("duplicate hosted source binding".into());
+        }
+        ty = operand(value, live, ty, &mut evidence)?;
+        if matches!(value, Expression::Atom(_)) {
+            consume_step(ProtectedStep::Move(ty), &mut evidence)?;
+        }
+        live = name.text;
+    }
+    if !evidence.as_slice().is_empty() {
+        return Err("unused hosted lifetime evidence".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

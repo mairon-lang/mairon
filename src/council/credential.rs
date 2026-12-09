@@ -7,16 +7,17 @@ const HEADER: usize = 24;
 const FOOTER: usize = HEADER + 32;
 // Versioned obligation sequence: consume host grant; read exactly one u16 to
 // locked storage; clear full extent; return public word. No payload field.
-// Version 2 also binds the storage ABI and destruction boundary. Register
+// Version 3 binds the source snapshot as well as the storage ABI and destruction boundary. Register
 // numbers are x86 encoding numbers. The final fields name the first offset
 // after the wipe loop and the RET offset. No caller-supplied policy flags.
-const CONTRACT: &[u8] = b"MAIHOST\x02\x01\x02\x03\x04";
+const CONTRACT: &[u8] = b"MAIHOST\x03\x01\x02\x03\x04";
 const STORAGE_SIZE: usize = 4;
 
 pub struct CheckedReadDiscard<'a> {
     windows: bool,
     result: u16,
     entry: &'a [u8],
+    source_digest: &'a [u8],
 }
 
 impl CheckedReadDiscard<'_> {
@@ -25,6 +26,11 @@ impl CheckedReadDiscard<'_> {
     }
     pub fn result(&self) -> u16 {
         self.result
+    }
+    // The host authenticates the full image and does not consume source evidence.
+    #[allow(dead_code)]
+    pub fn source_digest(&self) -> &[u8] {
+        self.source_digest
     }
     pub fn entry(&self) -> &[u8] {
         self.entry
@@ -36,7 +42,7 @@ pub fn replay_read_discard(bytes: &[u8]) -> Result<(CheckedReadDiscard<'_>, &[u8
         .checked_sub(FOOTER)
         .ok_or("missing hosted Inscription")?;
     let header = &bytes[base..base + HEADER];
-    if &header[..12] != b"MAIINSCR\x01\x01\x01\x04" || header[13] != 3 {
+    if &header[..12] != b"MAIINSCR\x02\x01\x01\x04" || header[13] != 3 {
         return Err("unsupported hosted Inscription".into());
     }
     let windows = match header[12] {
@@ -46,7 +52,8 @@ pub fn replay_read_discard(bytes: &[u8]) -> Result<(CheckedReadDiscard<'_>, &[u8
     };
     let length = if windows { 2048usize } else { 8198usize };
     let pad = length.next_multiple_of(4096);
-    let storage = pad + CONTRACT.len();
+    let source = pad + CONTRACT.len();
+    let storage = source + 32;
     let steps_start = storage + STORAGE_SIZE;
     if base < steps_start
         || base > steps_start + 1024
@@ -117,6 +124,7 @@ pub fn replay_read_discard(bytes: &[u8]) -> Result<(CheckedReadDiscard<'_>, &[u8
             windows,
             result,
             entry,
+            source_digest: &bytes[source..storage],
         },
         steps,
     ))

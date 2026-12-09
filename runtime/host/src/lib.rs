@@ -7,76 +7,19 @@ mod clear;
 mod credential;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod entry;
+#[path = "../../../src/council/erase.rs"]
+mod erase;
 #[path = "../../../src/council/layout.rs"]
 mod layout;
 #[cfg(test)]
 mod transfer_test;
-use sha2::{Digest, Sha256};
-#[path = "../../../src/council/erase.rs"]
-mod erase;
 use std::{io, ptr::NonNull};
 
 /// Maximum authenticated artifact snapshot, matching the Inscription file budget.
 pub const MAX_ARTIFACT_BYTES: usize = 1 << 20;
 
-pub struct UnseenSource {
-    provider: io::PipeReader,
-    issuer_process: u32,
-    expected_artifact: [u8; 32],
-}
-
-impl UnseenSource {
-    /// The trusted issuer supplies an already-open protected input pipe and
-    /// independently authorized artifact identity. No ambient handle lookup.
-    pub fn issue(expected_artifact: [u8; 32], provider: io::PipeReader) -> Self {
-        Self {
-            provider,
-            expected_artifact,
-            issuer_process: std::process::id(),
-        }
-    }
-
-    /// Invoke the exact artifact designated by the trusted issuer. The issuer
-    /// obtains expected_artifact through its own protected authorization path.
-    /// The provider must write directly into the supplied buffer and expose
-    /// only content-independent acquisition status. No public Mairon code
-    /// constructs this host-side object.
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-    pub fn invoke(self, artifact: &[u8]) -> io::Result<u16> {
-        if artifact.len() > MAX_ARTIFACT_BYTES
-            || Sha256::digest(artifact)[..] != self.expected_artifact
-        {
-            return Err(io::Error::other("credential artifact is not authorized"));
-        }
-        let (claim, _) = credential::replay_read_discard(artifact).map_err(io::Error::other)?;
-        let entry = entry::Entry::prepare(&claim)?;
-        let mut word = self.read()?;
-        let result = entry.run(&mut word);
-        word.finish()?;
-        if result != claim.result() {
-            return Err(io::Error::other("invalid hosted return"));
-        }
-        Ok(result)
-    }
-
-    /// Consumes the source on every path. The provider fills the protected
-    /// region directly, and partial reads are erased on failure.
-    fn read(self) -> io::Result<ProtectedWord> {
-        if self.issuer_process != std::process::id() {
-            return Err(io::Error::other(
-                "protected input belongs to another invocation",
-            ));
-        }
-        let mut word = ProtectedWord::allocate()?;
-        // Never propagate provider diagnostics: an external provider could
-        // include input contents in its error text.
-        if !platform::fill(&self.provider, word.slot::<2>()?) {
-            word.finish()?;
-            return Err(io::Error::other("protected input acquisition failed"));
-        }
-        Ok(word)
-    }
-}
+mod read_discard;
+pub use read_discard::ReadDiscardGrant;
 
 /// Opaque to the application. No data accessor, cloning, display, or default.
 struct ProtectedWord {
@@ -86,6 +29,16 @@ struct ProtectedWord {
 }
 
 impl ProtectedWord {
+    fn acquire(provider: &io::PipeReader) -> io::Result<Self> {
+        let mut word = Self::allocate()?;
+        // Never propagate provider diagnostics that might contain input.
+        if !platform::fill(provider, word.slot::<2>()?) {
+            word.finish()?;
+            return Err(io::Error::other("protected input acquisition failed"));
+        }
+        Ok(word)
+    }
+
     fn allocate() -> io::Result<Self> {
         let wipe = clear::CheckedWipe::acquire()?;
         let (address, size) = platform::allocate()?;
@@ -335,9 +288,7 @@ mod tests {
     }
     #[test]
     fn protected_word_acquires_exactly_two_bytes_and_erases() {
-        let mut word = UnseenSource::issue([0; 32], pipe(&[0x34, 0x12]))
-            .read()
-            .unwrap();
+        let mut word = ProtectedWord::acquire(&pipe(&[0x34, 0x12])).unwrap();
         assert_eq!(*word.slot::<2>().unwrap(), [0x34, 0x12]);
         word.erase();
         // SAFETY: this test still owns the live mapping and checks the whole page.
@@ -371,7 +322,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn host_mapping_has_required_kernel_flags() {
-        let word = UnseenSource::issue([0; 32], pipe(&[0, 0])).read().unwrap();
+        let word = ProtectedWord::acquire(&pipe(&[0, 0])).unwrap();
         let wanted = word.base().as_ptr() as usize;
         let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut inside = false;
@@ -397,11 +348,8 @@ mod tests {
     }
     #[test]
     fn truncated_or_failed_input_never_returns_a_word() {
-        assert!(UnseenSource::issue([0; 32], pipe(&[1])).read().is_err());
-        let error = UnseenSource::issue([0; 32], pipe(&[]))
-            .read()
-            .err()
-            .unwrap();
+        assert!(ProtectedWord::acquire(&pipe(&[1])).is_err());
+        let error = ProtectedWord::acquire(&pipe(&[])).err().unwrap();
         assert_eq!(error.to_string(), "protected input acquisition failed");
     }
 }

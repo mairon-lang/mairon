@@ -3,8 +3,8 @@
 use crate::credential::CheckedReadDiscard;
 use std::{io, ptr::NonNull};
 
-pub(super) struct Entry(NonNull<u8>);
-impl Entry {
+pub(super) struct PreparedReadDiscard(NonNull<u8>);
+impl PreparedReadDiscard {
     pub(super) fn prepare(claim: &CheckedReadDiscard<'_>) -> io::Result<Self> {
         if claim.windows() != cfg!(windows) {
             return Err(io::Error::other("credential target differs from host"));
@@ -29,7 +29,7 @@ impl Entry {
         Ok(page)
     }
     pub(super) fn run(&self, word: &mut crate::ProtectedWord) -> u16 {
-        // SAFETY: only prepare constructs Entry. The accepted C ABI body
+        // SAFETY: only prepare constructs PreparedReadDiscard. The accepted C ABI body
         // overwrites the unique nonempty writable range and returns a u16
         // zero-extended into EAX. No relocations or external calls occur.
         unsafe {
@@ -39,7 +39,7 @@ impl Entry {
         }
     }
 }
-impl Drop for Entry {
+impl Drop for PreparedReadDiscard {
     fn drop(&mut self) {
         unsafe { platform::release(self.0) }
     }
