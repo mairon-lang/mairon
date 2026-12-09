@@ -3,7 +3,8 @@ use super::*;
 pub(super) struct TypedProject<'a> {
     pub bounds: HashMap<usize, (usize, usize)>,
     pub sites: Vec<(usize, usize, usize)>,
-    pub refinements: Vec<&'a Refinement<'a>>,
+    pub imports: &'a [HashMap<String, usize>],
+    pub refinements: Vec<(usize, &'a Refinement<'a>)>,
     pub functions: Vec<TypedFunction<'a>>,
     pub symbols: HashMap<usize, usize>,
     pub calls: HashMap<usize, usize>,
@@ -30,6 +31,7 @@ impl<'a> TypedProject<'a> {
             for f in &p.functions {
                 indices.insert(f.name.offset, functions.len());
                 functions.push(TypedFunction {
+                    module: i,
                     syntax: f,
                     result: modules[i].signature_type(f.result)?,
                     parameters: f
@@ -94,7 +96,12 @@ impl<'a> TypedProject<'a> {
             arithmetic: resolver.arithmetic,
             comparisons: resolver.comparisons,
             types: resolver.types,
-            refinements: programs.iter().flat_map(|p| &p.types).collect(),
+            imports,
+            refinements: programs
+                .iter()
+                .enumerate()
+                .flat_map(|(i, p)| p.types.iter().map(move |ty| (i, ty)))
+                .collect(),
             functions,
         })
     }

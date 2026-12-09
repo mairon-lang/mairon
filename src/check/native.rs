@@ -5,6 +5,7 @@ use crate::{lexer::Token, parser, Diagnostic};
 // have public scalar types, and all name operands refer to resolved IDs.
 pub struct Program {
     entry: usize,
+    modules: Vec<Module>,
     functions: Vec<Function>,
     refinements: Vec<WordRefinement>,
 }
@@ -16,6 +17,10 @@ impl Program {
         &self.functions
     }
 
+    pub fn modules(&self) -> &[Module] {
+        &self.modules
+    }
+
     pub fn refinements(&self) -> &[WordRefinement] {
         &self.refinements
     }
@@ -24,7 +29,10 @@ impl Program {
         let [function] = self.functions() else {
             return None;
         };
-        if !self.refinements.is_empty()
+        if self.modules.len() != 1
+            || !self.modules[0].imports.is_empty()
+            || function.exported
+            || !self.refinements.is_empty()
             || function.id != self.entry
             || !function.parameters.is_empty()
             || !function.body.bindings.is_empty()
@@ -57,17 +65,35 @@ impl Signature {
     }
 }
 
+/// Module index is its position in the captured project. Only direct imports
+/// grant access to exported functions. Alias names are bound by source replay.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Module {
+    pub imports: Vec<usize>,
+}
+impl Module {
+    pub fn resolved(aliases: &std::collections::HashMap<String, usize>) -> Self {
+        let mut imports: Vec<_> = aliases.values().copied().collect();
+        imports.sort_unstable();
+        imports.dedup();
+        Self { imports }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WordRefinement {
     pub id: usize,
+    pub module: usize,
     pub conditions: Vec<(Comparison, u64)>,
 }
 
 impl WordRefinement {
-    pub fn lower(source: &parser::Refinement) -> Result<Self, Diagnostic> {
+    pub fn lower(module: usize, source: &parser::Refinement) -> Result<Self, Diagnostic> {
         Ok(Self {
             id: source.name.offset,
+            module,
             conditions: source
                 .conditions
                 .iter()
@@ -81,6 +107,8 @@ impl WordRefinement {
 #[serde(deny_unknown_fields)]
 pub struct Function {
     pub id: usize,
+    pub module: usize,
+    pub exported: bool,
     pub parameters: Vec<(usize, Signature)>,
     pub result: Signature,
     pub body: Block,
@@ -115,8 +143,13 @@ pub enum Expr {
     Bool(bool),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     Local(usize),
-    Call(usize, Vec<Expr>),
+    Call(usize, CallKind, Vec<Expr>),
     Binary(Arithmetic, Box<Expr>, Box<Expr>),
+}
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum CallKind {
+    Local,
+    Imported,
 }
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -322,6 +355,8 @@ impl VerifiedProject<'_> {
             };
             functions.push(Function {
                 id: f.syntax.name.offset,
+                module: f.module,
+                exported: f.syntax.public,
                 parameters: f
                     .syntax
                     .parameters
@@ -335,12 +370,13 @@ impl VerifiedProject<'_> {
         }
         Ok(Program {
             entry: entry.syntax.name.offset,
+            modules: self.typed.imports.iter().map(Module::resolved).collect(),
             functions,
             refinements: self
                 .typed
                 .refinements
                 .iter()
-                .map(|ty| WordRefinement::lower(ty))
+                .map(|&(module, ty)| WordRefinement::lower(module, ty))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -417,8 +453,9 @@ impl VerifiedProject<'_> {
                     t.error("native secret handling requires backend support for zeroization")
                 )
             }
-            Call(_, t, args) => Expr::Call(
+            Call(qualifier, t, args) => Expr::Call(
                 self.resolved(*t)?,
+                if qualifier.is_some() { CallKind::Imported } else { CallKind::Local },
                 args.iter()
                     .map(|arg| self.native_expr(arg))
                     .collect::<Result<_, _>>()?,

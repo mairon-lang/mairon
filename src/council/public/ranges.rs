@@ -65,7 +65,7 @@ impl Checker<'_> {
                     )?,
                 )
             }
-            Expr::Call(id, args) => {
+            Expr::Call(id, _, args) => {
                 // Type replay has already resolved the callee and checked arity.
                 let f = self.table[id];
                 for ((param, _), arg) in f.parameters.iter().zip(args) {

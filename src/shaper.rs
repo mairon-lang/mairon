@@ -95,7 +95,7 @@ fn expression(expr: &Expr) -> String {
             format!("({} {op} {})", expression(a), expression(b))
         }
         Expr::Local(id) => format!("v{id}"),
-        Expr::Call(id, args) => format!(
+        Expr::Call(id, _, args) => format!(
             "f{id}({})",
             args.iter().map(expression).collect::<Vec<_>>().join(", ")
         ),

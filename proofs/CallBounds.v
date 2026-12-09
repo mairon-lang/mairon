@@ -52,3 +52,33 @@ Qed.
 Theorem at_most_64_frames : forall f n, frames f n -> n <= 64.
 Proof. intros f n stack. pose proof (rank_bounds_frames _ _ stack). pose proof (ranks f). lia. Qed.
 End Calls.
+
+(* A local call stays in its module. An imported call must name an exported
+   target reached by a direct import of the calling module. *)
+Section Visibility.
+Variable imports : nat -> list nat.
+
+Definition visible_call (caller target : nat) (qualified exported : bool) : bool :=
+  if qualified then exported && existsb (Nat.eqb target) (imports caller)
+  else Nat.eqb caller target.
+
+Theorem qualified_call_requires_export_and_import :
+  forall caller target exported,
+  visible_call caller target true exported = true <->
+  exported = true /\ In target (imports caller).
+Proof.
+  intros caller target exported.
+  unfold visible_call.
+  rewrite Bool.andb_true_iff, existsb_exists.
+  split.
+  - intros [is_exported [m [present equal]]].
+    apply Nat.eqb_eq in equal. subst m. auto.
+  - intros [is_exported present].
+    split; [exact is_exported|].
+    exists target. split; [exact present|apply Nat.eqb_refl].
+Qed.
+
+Theorem local_call_stays_in_module : forall caller target exported,
+  visible_call caller target false exported = true <-> caller = target.
+Proof. intros. apply Nat.eqb_eq. Qed.
+End Visibility.

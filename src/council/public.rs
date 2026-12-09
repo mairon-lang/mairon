@@ -3,7 +3,8 @@
 //! evaluates the closed entry before admitting a public program to Shaper.
 mod ranges;
 use crate::check::native::{
-    Arithmetic, Block, Comparison, Exit, Expr, Function, Program, Scalar, Signature, WordRefinement,
+    Arithmetic, Block, CallKind, Comparison, Exit, Expr, Function, Module, Program, Scalar,
+    Signature, WordRefinement,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -40,8 +41,12 @@ impl<'a> AdmittedProgram<'a> {
 }
 
 pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
-    let bytes = serde_json::to_vec(&(program.entry(), program.functions(), program.refinements()))
-        .map_err(|e| e.to_string())?;
+    let bytes = encode(
+        program.entry(),
+        program.modules(),
+        program.functions(),
+        program.refinements(),
+    )?;
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
     }
@@ -53,7 +58,16 @@ pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
     })
 }
 
-type Subject = (usize, Vec<Function>, Vec<WordRefinement>);
+pub(super) fn encode(
+    entry: usize,
+    modules: &[Module],
+    functions: &[Function],
+    refinements: &[WordRefinement],
+) -> Result<Vec<u8>> {
+    serde_json::to_vec(&(entry, modules, functions, refinements)).map_err(|e| e.to_string())
+}
+
+type Subject = (usize, Vec<Module>, Vec<Function>, Vec<WordRefinement>);
 fn decode(bytes: &[u8]) -> Result<Subject> {
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
@@ -85,29 +99,31 @@ fn decode(bytes: &[u8]) -> Result<Subject> {
             _ => (),
         }
     }
-    let (entry, functions, contracts): Subject =
+    let (entry, modules, functions, contracts): Subject =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid public evidence: {e}"))?;
-    if serde_json::to_vec(&(entry, &functions, &contracts)).map_err(|e| e.to_string())? != bytes {
+    if encode(entry, &modules, &functions, &contracts)? != bytes {
         return Err("noncanonical public evidence".into());
     }
-    Ok((entry, functions, contracts))
+    Ok((entry, modules, functions, contracts))
 }
 
 pub fn replay(bytes: &[u8]) -> Result<u16> {
-    let (entry, functions, contracts) = decode(bytes)?;
+    let (entry, modules, functions, contracts) = decode(bytes)?;
+    check_modules(&modules)?;
     let table: Table = functions.iter().map(|f| (f.id, f)).collect();
     if table.len() != functions.len() {
         return Err("duplicate public function".into());
     }
     let main = table.get(&entry).ok_or("missing public entry")?;
-    if !main.parameters.is_empty() || main.result != Signature::Word {
+    if main.module != 0 || !main.parameters.is_empty() || main.result != Signature::Word {
         return Err("invalid closed public entry".into());
     }
     let mut declarations: HashSet<_> = table.keys().copied().collect();
     let mut edges = HashMap::new();
     for f in &functions {
         let mut locals = HashMap::new();
-        let calls = edges.entry(f.id).or_insert_with(Vec::new);
+        let module = modules.get(f.module).ok_or("unknown function module")?;
+        let mut calls = Vec::new();
         for &(id, ty) in &f.parameters {
             if !declarations.insert(id) {
                 return Err("duplicate public parameter identity".into());
@@ -119,9 +135,24 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
             f.result.scalar(),
             &mut locals,
             &table,
-            calls,
+            &mut calls,
             &mut declarations,
         )?;
+        let mut targets = Vec::new();
+        for (id, kind) in calls {
+            let callee = table[&id];
+            let visible = match kind {
+                CallKind::Local => callee.module == f.module,
+                CallKind::Imported => {
+                    callee.exported && module.imports.binary_search(&callee.module).is_ok()
+                }
+            };
+            if !visible {
+                return Err("public call lacks module visibility".into());
+            }
+            targets.push(id);
+        }
+        edges.insert(f.id, targets);
     }
     // Memoize the bounds of each function, while charging each call site.
     let mut bounds = HashMap::new();
@@ -130,7 +161,7 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
     }
     let mut definitions = HashMap::new();
     for ty in &contracts {
-        if ty.conditions.is_empty() {
+        if ty.conditions.is_empty() || ty.module >= modules.len() {
             return Err("invalid refinement declaration".into());
         }
         let domain = super::interval::make_domain(ty.conditions.iter().copied().map(Some))
@@ -138,7 +169,7 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
         if !declarations.insert(ty.id) {
             return Err("duplicate refinement declaration identity".into());
         }
-        definitions.insert(ty.id, (ty.conditions.as_slice(), domain));
+        definitions.insert(ty.id, (ty.module, ty.conditions.as_slice(), domain));
     }
     let mut obligations = HashMap::new();
     for f in &functions {
@@ -149,8 +180,11 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
             .chain(std::iter::once((ContractSite::Return, f.result)));
         for (site, ty) in sites {
             if let Signature::RefinedWord(id) = ty {
-                let (conditions, domain) =
+                let (module, conditions, domain) =
                     definitions.get(&id).ok_or("unknown signature refinement")?;
+                if *module != f.module {
+                    return Err("signature refinement belongs to another module".into());
+                }
                 obligations.insert((f.id, site), Obligation { conditions, domain });
             }
         }
@@ -166,6 +200,30 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
         0,
     )?;
     value.word()
+}
+
+fn check_modules(modules: &[Module]) -> Result<()> {
+    if modules.is_empty() || modules.len() > crate::budget::MODULES {
+        return Err("invalid public module count".into());
+    }
+    for module in modules {
+        if module.imports.iter().any(|&id| id >= modules.len())
+            || module.imports.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("invalid public module imports".into());
+        }
+    }
+    let mut reachable = HashSet::new();
+    let mut pending = vec![0];
+    while let Some(id) = pending.pop() {
+        if reachable.insert(id) {
+            pending.extend(&modules[id].imports);
+        }
+    }
+    if reachable.len() != modules.len() {
+        return Err("unreachable public module".into());
+    }
+    Ok(())
 }
 
 fn call_bounds(
@@ -201,13 +259,13 @@ fn check_expr(
     e: &Expr,
     locals: &HashMap<usize, Scalar>,
     table: &Table,
-    calls: &mut Vec<usize>,
+    calls: &mut Vec<(usize, CallKind)>,
 ) -> Result<Scalar> {
     Ok(match e {
         Expr::Constant(_) => Scalar::Word,
         Expr::Bool(_) => Scalar::Bool,
         Expr::Local(id) => *locals.get(id).ok_or("unknown public local")?,
-        Expr::Call(id, args) => {
+        Expr::Call(id, kind, args) => {
             let f = table.get(id).ok_or("unknown public function")?;
             if args.len() != f.parameters.len() {
                 return Err("invalid public argument count".into());
@@ -217,7 +275,7 @@ fn check_expr(
                     return Err("invalid public argument type".into());
                 }
             }
-            calls.push(*id);
+            calls.push((*id, *kind));
             f.result.scalar()
         }
         Expr::Binary(_, a, b) => {
@@ -245,7 +303,7 @@ fn check_block(
     result: Scalar,
     locals: &mut HashMap<usize, Scalar>,
     table: &Table,
-    calls: &mut Vec<usize>,
+    calls: &mut Vec<(usize, CallKind)>,
     declarations: &mut HashSet<usize>,
 ) -> Result<()> {
     for (id, e) in &b.bindings {
@@ -385,7 +443,7 @@ fn run_expr(
                 Value::Bool(x) => compare(*op, x, b.boolean()?),
             })
         }
-        Expr::Call(id, args) => {
+        Expr::Call(id, _, args) => {
             let f = table.get(id).ok_or("missing public callee")?;
             let mut frame = HashMap::new();
             for ((id, _), arg) in f.parameters.iter().zip(args) {
@@ -464,8 +522,11 @@ mod tests {
     fn closed(exit: Exit) -> Vec<u8> {
         serde_json::to_vec(&(
             1,
+            vec![Module { imports: vec![] }],
             vec![Function {
                 id: 1,
+                module: 0,
+                exported: false,
                 parameters: vec![],
                 result: Signature::Word,
                 body: Block {
@@ -484,9 +545,68 @@ mod tests {
         })
     }
     #[test]
+    fn replay_enforces_direct_import_and_export_for_calls() {
+        let subject = |imports, exported, kind, refinement_owner| {
+            let modules = [
+                Module { imports },
+                Module { imports: vec![2] },
+                Module { imports: vec![] },
+            ];
+            let functions = [
+                Function {
+                    id: 1,
+                    module: 0,
+                    exported: false,
+                    parameters: vec![],
+                    result: Signature::Word,
+                    body: *ret(Expr::Call(4, kind, vec![Expr::Constant(7)])),
+                },
+                Function {
+                    id: 4,
+                    module: 2,
+                    exported,
+                    parameters: vec![(5, Signature::RefinedWord(6))],
+                    result: Signature::Word,
+                    body: *ret(Expr::Local(5)),
+                },
+            ];
+            let refinements = [WordRefinement {
+                id: 6,
+                module: refinement_owner,
+                conditions: vec![(Comparison::Equal, 7)],
+            }];
+            encode(1, &modules, &functions, &refinements).unwrap()
+        };
+        assert_eq!(
+            replay(&subject(vec![1, 2], true, CallKind::Imported, 2)).unwrap(),
+            7
+        );
+        for (imports, exported, kind) in [
+            (vec![1], true, CallKind::Imported),
+            (vec![1, 2], false, CallKind::Imported),
+            (vec![1, 2], true, CallKind::Local),
+        ] {
+            assert!(replay(&subject(imports, exported, kind, 2))
+                .unwrap_err()
+                .contains("call lacks module visibility"));
+        }
+        assert!(replay(&subject(vec![1, 2], true, CallKind::Imported, 1))
+            .unwrap_err()
+            .contains("refinement belongs to another module"));
+        assert!(replay(&subject(vec![1, 3], true, CallKind::Imported, 2))
+            .unwrap_err()
+            .contains("invalid public module imports"));
+        assert!(replay(&subject(vec![2], true, CallKind::Imported, 2))
+            .unwrap_err()
+            .contains("unreachable public module"));
+    }
+
+    #[test]
     fn replay_charges_repeated_calls_in_uninvoked_functions() {
         let mut functions = vec![Function {
             id: 0,
+            module: 0,
+            exported: false,
             parameters: vec![],
             result: Signature::Word,
             body: *ret(Expr::Constant(7)),
@@ -494,16 +614,24 @@ mod tests {
         for id in 1..=19 {
             functions.push(Function {
                 id,
+                module: 0,
+                exported: false,
                 parameters: vec![],
                 result: Signature::Word,
                 body: Block {
-                    bindings: vec![(100 + id, Expr::Call(id - 1, vec![]))],
-                    exit: Exit::Return(Expr::Call(id - 1, vec![])),
+                    bindings: vec![(100 + id, Expr::Call(id - 1, CallKind::Local, vec![]))],
+                    exit: Exit::Return(Expr::Call(id - 1, CallKind::Local, vec![])),
                 },
             });
         }
         let subject = |functions: &[Function]| {
-            serde_json::to_vec(&(0, functions, Vec::<WordRefinement>::new())).unwrap()
+            serde_json::to_vec(&(
+                0,
+                vec![Module { imports: vec![] }],
+                functions,
+                Vec::<WordRefinement>::new(),
+            ))
+            .unwrap()
         };
         assert_eq!(replay(&subject(&functions[..19])).unwrap(), 7);
         assert!(replay(&subject(&functions))
@@ -516,20 +644,31 @@ mod tests {
         let subject = |definitions: Vec<WordRefinement>| {
             let main = Function {
                 id: 1,
+                module: 0,
+                exported: false,
                 parameters: vec![],
                 result: Signature::Word,
-                body: *ret(Expr::Call(4, vec![Expr::Constant(0)])),
+                body: *ret(Expr::Call(4, CallKind::Local, vec![Expr::Constant(0)])),
             };
             let callee = Function {
                 id: 4,
+                module: 0,
+                exported: false,
                 parameters: vec![(2, Signature::RefinedWord(6))],
                 result: Signature::RefinedWord(6),
                 body: *ret(Expr::Local(2)),
             };
-            serde_json::to_vec(&(1, vec![main, callee], definitions)).unwrap()
+            serde_json::to_vec(&(
+                1,
+                vec![Module { imports: vec![] }],
+                vec![main, callee],
+                definitions,
+            ))
+            .unwrap()
         };
         let refined = |id, op, bound| WordRefinement {
             id,
+            module: 0,
             conditions: vec![(op, bound)],
         };
         let valid = || refined(6, Comparison::Equal, 0);
@@ -562,6 +701,8 @@ mod tests {
             };
             let unused = Function {
                 id: 4,
+                module: 0,
+                exported: false,
                 parameters: vec![(2, Signature::Word)],
                 result: Signature::Word,
                 body: if guarded {
@@ -581,11 +722,19 @@ mod tests {
             };
             let main = Function {
                 id: 1,
+                module: 0,
+                exported: false,
                 parameters: vec![],
                 result: Signature::Word,
                 body: *ret(Expr::Constant(7)),
             };
-            serde_json::to_vec(&(1, vec![main, unused], Vec::<WordRefinement>::new())).unwrap()
+            serde_json::to_vec(&(
+                1,
+                vec![Module { imports: vec![] }],
+                vec![main, unused],
+                Vec::<WordRefinement>::new(),
+            ))
+            .unwrap()
         };
         for (op, guard, bound) in [
             (Arithmetic::Divide, Comparison::Unequal, 0),
@@ -617,8 +766,8 @@ mod tests {
         for bad in [
             Expr::Bool(true),
             Expr::Local(33),
-            Expr::Call(1, vec![]),
-            Expr::Call(99, vec![]),
+            Expr::Call(1, CallKind::Local, vec![]),
+            Expr::Call(99, CallKind::Local, vec![]),
         ] {
             assert!(replay(&select(Expr::Bool(true), bad)).is_err());
         }

@@ -74,7 +74,7 @@ impl Function {
             Expr::Compare(op, a, b) => {
                 Op::Compare(*op, self.expr(a, ops, locals)?, self.expr(b, ops, locals)?)
             }
-            Expr::Call(id, args) => Op::Call(
+            Expr::Call(id, _, args) => Op::Call(
                 *id,
                 args.iter()
                     .map(|arg| self.expr(arg, ops, locals))

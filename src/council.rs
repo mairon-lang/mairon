@@ -40,7 +40,7 @@ impl Reader<'_> {
             }
             Expr::Local(id) => self.take(&format!("v{id}")),
             Expr::Constant(n) => self.take(&format!("{n}u16")),
-            Expr::Call(id, args) => {
+            Expr::Call(id, _, args) => {
                 self.take(&format!("f{id}("))?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {

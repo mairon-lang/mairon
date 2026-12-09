@@ -26,7 +26,7 @@ impl Domain {
     }
 }
 
-pub(super) fn domain(ty: &Refinement<'_>) -> Option<Domain> {
+fn domain(ty: &Refinement<'_>) -> Option<Domain> {
     let conditions = ty
         .conditions
         .iter()
@@ -109,7 +109,7 @@ impl Range {
         (r.1 <= MAX).then_some(r)
     }
 }
-pub(super) fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option<Range> {
+fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option<Range> {
     let r = match e {
         Expression::Atom(t) if t.kind == "number" => {
             let n = t.integer().ok()?;

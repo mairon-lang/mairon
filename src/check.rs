@@ -97,6 +97,7 @@ pub mod native;
 mod typed;
 
 struct TypedFunction<'a> {
+    module: usize,
     syntax: &'a Function<'a>,
     result: Type<'a>,
     parameters: Vec<Type<'a>>,

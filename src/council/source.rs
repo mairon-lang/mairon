@@ -1,8 +1,8 @@
 //! Reconstruct a project's public semantic program directly from parsed
 //! source. Declaration offsets bind each use to its lexical declaration.
-use super::interval::{self, Domain, Range};
 use crate::check::native::{
-    Arithmetic, Block, Comparison, Exit, Expr, Function, Scalar, Signature, WordRefinement,
+    Arithmetic, Block, CallKind, Comparison, Exit, Expr, Function, Module, Scalar, Signature,
+    WordRefinement,
 };
 use crate::parser;
 use std::collections::{HashMap, HashSet};
@@ -24,8 +24,6 @@ fn signature(ty: &parser::SignatureType, refinements: &HashMap<&str, usize>) -> 
 }
 
 struct Names<'a, 'p> {
-    contracts: &'p HashMap<usize, Vec<Option<&'p Domain>>>,
-    ranges: HashMap<&'a str, Range>,
     imports: &'p HashMap<String, usize>,
     exports: &'p [HashMap<&'a str, usize>],
     functions: HashMap<&'a str, usize>,
@@ -33,23 +31,12 @@ struct Names<'a, 'p> {
 }
 
 impl<'a> Names<'a, '_> {
-    fn call(&self, id: usize, args: &[parser::Expression<'a>]) -> Result<Expr> {
-        let parameters = self.contracts.get(&id).ok_or("missing source signature")?;
-        if parameters.len() != args.len() {
-            return Err("source call arity mismatch".into());
-        }
-        let mut operands = Vec::new();
-        for (arg, domain) in args.iter().zip(parameters) {
-            if let Some(domain) = domain {
-                if !interval::evaluate(arg, &self.ranges).is_some_and(|r| domain.contains(r)) {
-                    return Err(
-                        "source argument refinement lacks an independent interval proof".into(),
-                    );
-                }
-            }
-            operands.push(self.expr(arg)?);
-        }
-        Ok(Expr::Call(id, operands))
+    fn call(&self, id: usize, kind: CallKind, args: &[parser::Expression<'a>]) -> Result<Expr> {
+        let operands = args
+            .iter()
+            .map(|arg| self.expr(arg))
+            .collect::<Result<_>>()?;
+        Ok(Expr::Call(id, kind, operands))
     }
 
     fn expr(&self, e: &parser::Expression<'a>) -> Result<Expr> {
@@ -87,7 +74,7 @@ impl<'a> Names<'a, '_> {
                 let id = *self.exports[target]
                     .get(name.text)
                     .ok_or("source call requires exported function")?;
-                self.call(id, args)?
+                self.call(id, CallKind::Imported, args)?
             }
             Call(None, name, args) if !matches!(name.text, "Unseen" | "UnseenSource") => self
                 .call(
@@ -95,6 +82,7 @@ impl<'a> Names<'a, '_> {
                         .functions
                         .get(name.text)
                         .ok_or("unresolved source function")?,
+                    CallKind::Local,
                     args,
                 )?,
             _ => return Err("unsupported public source expression".into()),
@@ -116,9 +104,6 @@ impl<'a> Names<'a, '_> {
             bindings.push((name.offset, self.expr(value)?));
             if self.locals.insert(name.text, name.offset).is_some() {
                 return Err("duplicate source local".into());
-            }
-            if let Some(range) = interval::evaluate(value, &self.ranges) {
-                self.ranges.insert(name.text, range);
             }
             declared.push(name.text);
         }
@@ -149,7 +134,6 @@ impl<'a> Names<'a, '_> {
         };
         for name in declared {
             self.locals.remove(name);
-            self.ranges.remove(name);
         }
         Ok(Block { bindings, exit })
     }
@@ -178,37 +162,8 @@ pub(super) fn check(
                 .collect()
         })
         .collect();
-    let domains = programs
-        .iter()
-        .map(|p| {
-            p.types
-                .iter()
-                .map(|t| {
-                    Ok((
-                        t.name.text,
-                        interval::domain(t).ok_or("invalid refinement domain")?,
-                    ))
-                })
-                .collect::<Result<HashMap<_, _>>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let contracts = programs
-        .iter()
-        .zip(&domains)
-        .flat_map(|(p, types)| {
-            p.functions.iter().map(move |f| {
-                (
-                    f.name.offset,
-                    f.parameters
-                        .iter()
-                        .map(|(_, t)| types.get(t.name.text))
-                        .collect(),
-                )
-            })
-        })
-        .collect();
     let mut functions = Vec::new();
-    for ((p, aliases), types) in programs.iter().zip(imports).zip(&domains) {
+    for (module, (p, aliases)) in programs.iter().zip(imports).enumerate() {
         if !p.resources.is_empty() {
             return Err("unsupported source resource".into());
         }
@@ -218,8 +173,6 @@ pub(super) fn check(
             .map(|t| (t.name.text, t.name.offset))
             .collect::<HashMap<_, _>>();
         let mut names = Names {
-            contracts: &contracts,
-            ranges: HashMap::new(),
             imports: aliases,
             exports: &exports,
             functions: p
@@ -236,38 +189,30 @@ pub(super) fn check(
             }
             let mut parameters = Vec::new();
             for (name, t) in &f.parameters {
-                let kind = signature(t, &refinements)?;
-                if kind.scalar() == Scalar::Word {
-                    names.ranges.insert(
-                        name.text,
-                        types.get(t.name.text).map_or(interval::WORD, |d| d.range),
-                    );
+                parameters.push((name.offset, signature(t, &refinements)?));
+                if names.locals.insert(name.text, name.offset).is_some() {
+                    return Err("duplicate source parameter".into());
                 }
-                parameters.push((name.offset, kind));
-                names.locals.insert(name.text, name.offset);
-            }
-            if refinements.contains_key(f.result.name.text)
-                && coverage["proved"].get(f.name.offset.to_string()).is_none()
-            {
-                return Err("source return refinement lacks an independent interval proof".into());
             }
             functions.push(Function {
                 id: f.name.offset,
+                module,
+                exported: f.public,
                 parameters,
                 result: signature(&f.result, &refinements)?,
                 body: names.block(&f.body)?,
             });
             names.locals.clear();
-            names.ranges.clear();
         }
     }
     let refinements = programs
         .iter()
-        .flat_map(|p| &p.types)
-        .map(WordRefinement::lower)
+        .enumerate()
+        .flat_map(|(i, p)| p.types.iter().map(move |ty| WordRefinement::lower(i, ty)))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| e.2.text)?;
-    let bytes = serde_json::to_vec(&(entry, functions, refinements)).map_err(|e| e.to_string())?;
+    let modules = imports.iter().map(Module::resolved).collect::<Vec<_>>();
+    let bytes = super::public::encode(entry, &modules, &functions, &refinements)?;
     if bytes != proof {
         return Err("source declarations or body disagree with semantic evidence".into());
     }
@@ -398,11 +343,21 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
 #[cfg(test)]
 mod tests {
     #[test]
-    fn rejects_call_with_an_excluded_value_even_in_an_unused_function() {
-        let source = "type Allowed = u16 where itself != 3 function consume(n:Allowed)->u16{return n} function unused(n:u16)->u16{return consume(n % 4)} function main()->u16{return 0}";
-        let parsed =
-            crate::parser::parse(crate::lexer::lex(source).unwrap(), source.len()).unwrap();
-        let err = super::check(&[parsed], &[Default::default()], &[]).unwrap_err();
-        assert!(err.contains("source argument refinement"), "{err}");
+    fn source_reconstruction_requires_an_exported_qualified_target() {
+        let parse =
+            |text| crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap();
+        let mut programs = [
+            parse("import helper function main()->u16{return helper.value()}"),
+            parse("function value()->u16{return 7}"),
+        ];
+        let imports = [
+            std::collections::HashMap::from([("helper".into(), 1)]),
+            Default::default(),
+        ];
+        let error = super::check(&programs, &imports, &[]).unwrap_err();
+        assert!(error.contains("requires exported function"), "{error}");
+        programs[1].functions[0].public = true;
+        let error = super::check(&programs, &imports, &[]).unwrap_err();
+        assert!(error.contains("disagree with semantic evidence"), "{error}");
     }
 }
