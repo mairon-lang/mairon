@@ -6,6 +6,7 @@ use crate::{lexer::Token, parser, Diagnostic};
 pub struct Program {
     entry: usize,
     functions: Vec<Function>,
+    refinements: Vec<WordRefinement>,
 }
 impl Program {
     pub fn entry(&self) -> usize {
@@ -15,11 +16,16 @@ impl Program {
         &self.functions
     }
 
+    pub fn refinements(&self) -> &[WordRefinement] {
+        &self.refinements
+    }
+
     pub fn entry_expression(&self) -> Option<&Expr> {
         let [function] = self.functions() else {
             return None;
         };
-        if function.id != self.entry
+        if !self.refinements.is_empty()
+            || function.id != self.entry
             || !function.parameters.is_empty()
             || !function.body.bindings.is_empty()
         {
@@ -36,12 +42,47 @@ pub enum Scalar {
     Word,
     Bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Signature {
+    Word,
+    RefinedWord(usize),
+    Bool,
+}
+impl Signature {
+    pub fn scalar(self) -> Scalar {
+        match self {
+            Self::Word | Self::RefinedWord(_) => Scalar::Word,
+            Self::Bool => Scalar::Bool,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordRefinement {
+    pub id: usize,
+    pub conditions: Vec<(Comparison, u64)>,
+}
+
+impl WordRefinement {
+    pub fn lower(source: &parser::Refinement) -> Result<Self, Diagnostic> {
+        Ok(Self {
+            id: source.name.offset,
+            conditions: source
+                .conditions
+                .iter()
+                .map(|(op, bound)| Ok((Comparison::resolve(*op)?, *bound)))
+                .collect::<Result<_, Diagnostic>>()?,
+        })
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Function {
     pub id: usize,
-    pub parameters: Vec<(usize, Scalar)>,
-    pub result: Scalar,
+    pub parameters: Vec<(usize, Signature)>,
+    pub result: Signature,
     pub body: Block,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -267,8 +308,9 @@ impl VerifiedProject<'_> {
                 return Err(effect.error("native builds currently support only pure functions"));
             }
             let scalar = |ty: &Type| match ty {
-                Type::Integer(_) => Ok(Scalar::Word),
-                Type::Bool => Ok(Scalar::Bool),
+                Type::Integer(None) => Ok(Signature::Word),
+                Type::Integer(Some(ty)) => Ok(Signature::RefinedWord(ty.name.offset)),
+                Type::Bool => Ok(Signature::Bool),
                 Type::Secret | Type::SecretBool => Err(f
                     .syntax
                     .name
@@ -294,6 +336,12 @@ impl VerifiedProject<'_> {
         Ok(Program {
             entry: entry.syntax.name.offset,
             functions,
+            refinements: self
+                .typed
+                .refinements
+                .iter()
+                .map(|ty| WordRefinement::lower(ty))
+                .collect::<Result<_, _>>()?,
         })
     }
 

@@ -1999,7 +1999,7 @@ fn source_replay_checks_refinement_for_every_argument() {
     fs::create_dir(&dir).unwrap();
     let source = dir.join("main.mai");
     let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
-    let text="type Small = u16 where itself <= 3 function reduce(n:u16)->Small {return n % 4} function consume(n:Small)->u16 {return n} function forward(n:u16)->u16 {bind x to n % 3 return consume(x)} function unused(n:u16)->u16 {if n == 0 {return 0} else {return consume(n % 4)}} function main()->u16{return forward(reduce(0))}";
+    let text="type Small = u16 where itself <= 3 type InputSmall = u16 where itself <= 3 function reduce(n:u16)->Small {return n % 4} function consume(n:InputSmall)->u16 {return n} function forward(n:u16)->u16 {bind x to n % 3 return consume(x)} function unused(n:u16)->u16 {if n == 0 {return 0} else {return consume(n % 4)}} function main()->u16{return forward(reduce(0))}";
     fs::write(&source, text).unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
     let build = Command::new(forge)

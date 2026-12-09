@@ -341,7 +341,6 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         } else {
             build_native(
                 &verified.native().map_err(report)?,
-                &programs,
                 project_digest(&sources, &imports),
                 output,
             )?
@@ -427,7 +426,6 @@ fn build_credential(
 
 fn build_native(
     native: &check::native::Program,
-    modules: &[parser::Program],
     source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
@@ -435,7 +433,7 @@ fn build_native(
         target_arch = "x86_64",
         any(windows, target_os = "linux")
     )) {
-        return build_machine(native, modules, source_digest, output);
+        return build_machine(native, source_digest, output);
     }
     let generated = crate::council::check_rust(native, shaper::lower(native))?;
     crate::bootstrap::compile(&generated, output)
@@ -443,12 +441,13 @@ fn build_native(
 
 fn build_machine(
     native: &check::native::Program,
-    modules: &[parser::Program],
     source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     use crate::council::inscription::Rule;
-    let ir = shaper::Functions::lower(native)?;
+    let admitted = crate::council::public::admit(native)?;
+    let result = admitted.result();
+    let ir = shaper::Functions::lower(&admitted)?;
     let computed = ir.closed_result()?;
     if let Some(expr) = native.entry_expression() {
         if let check::native::Expr::Constant(n) = expr {
@@ -481,8 +480,6 @@ fn build_machine(
             );
         }
     }
-    let semantic = crate::council::public::subject(native, modules)?;
-    let result = crate::council::public::replay(&semantic)?;
     let word = crate::council::check_word(result, &shaper::load_public_result(computed))?;
     let (rule, image) = match ir.encode() {
         Some(code) => (
@@ -494,7 +491,7 @@ fn build_machine(
             shaper::image::literal(computed, cfg!(windows)),
         ),
     };
-    let proof = [source_digest.as_slice(), &semantic].concat();
+    let proof = [source_digest.as_slice(), admitted.subject()].concat();
     publish_public(&word, &proof, rule, &image, output)
 }
 fn publish_public(
@@ -644,7 +641,6 @@ mod tests {
         let native = verified.native().unwrap();
         let record = build_native(
             &native,
-            &programs,
             project_digest(std::slice::from_ref(&source), &imports),
             &output,
         )

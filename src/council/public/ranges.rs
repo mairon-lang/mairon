@@ -1,11 +1,11 @@
 //! Check recorded call and return contracts for every body in the acyclic program.
 use super::{Block, ContractSite, Exit, Expr, Function, Obligations, Result, Scalar, Table};
-use crate::council::interval::{make_domain, Domain, Range, WORD};
+use crate::council::interval::{Range, WORD};
 use std::collections::HashMap;
 
 struct Checker<'a> {
     table: &'a Table<'a>,
-    domains: HashMap<(usize, ContractSite), Domain>,
+    obligations: &'a Obligations<'a>,
 }
 
 pub(super) fn verify(
@@ -13,21 +13,15 @@ pub(super) fn verify(
     table: &Table,
     obligations: &Obligations,
 ) -> Result<()> {
-    let mut domains = HashMap::new();
-    for (&key, conditions) in obligations {
-        let domain = make_domain(conditions.iter().copied().map(Some))
-            .ok_or("uninhabited recorded refinement")?;
-        domains.insert(key, domain);
-    }
-    let checker = Checker { table, domains };
+    let checker = Checker { table, obligations };
     for f in functions {
         let mut locals = HashMap::new();
         for &(id, ty) in &f.parameters {
-            if ty == Scalar::Word {
+            if ty.scalar() == Scalar::Word {
                 let range = checker
-                    .domains
+                    .obligations
                     .get(&(f.id, ContractSite::Parameter(id)))
-                    .map_or(WORD, |d| d.range);
+                    .map_or(WORD, |o| o.domain.range);
                 locals.insert(id, range);
             }
         }
@@ -38,8 +32,8 @@ pub(super) fn verify(
 
 impl Checker<'_> {
     fn require(&self, id: usize, site: ContractSite, r: Option<Range>) -> Result<()> {
-        if let Some(domain) = self.domains.get(&(id, site)) {
-            if !r.is_some_and(|r| domain.contains(r)) {
+        if let Some(domain) = self.obligations.get(&(id, site)) {
+            if !r.is_some_and(|r| domain.domain.contains(r)) {
                 let kind = match site {
                     ContractSite::Parameter(_) => "parameter",
                     ContractSite::Return => "return",
@@ -81,10 +75,10 @@ impl Checker<'_> {
                         self.expr(arg, locals)?,
                     )?;
                 }
-                (f.result == Scalar::Word).then(|| {
-                    self.domains
+                (f.result.scalar() == Scalar::Word).then(|| {
+                    self.obligations
                         .get(&(*id, ContractSite::Return))
-                        .map_or(WORD, |d| d.range)
+                        .map_or(WORD, |o| o.domain.range)
                 })
             }
         })

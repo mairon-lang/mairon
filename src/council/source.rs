@@ -1,20 +1,25 @@
 //! Reconstruct a project's public semantic program directly from parsed
 //! source. Declaration offsets bind each use to its lexical declaration.
 use super::interval::{self, Domain, Range};
-use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Function, Scalar};
+use crate::check::native::{
+    Arithmetic, Block, Comparison, Exit, Expr, Function, Scalar, Signature, WordRefinement,
+};
 use crate::parser;
 use std::collections::{HashMap, HashSet};
 type Result<T> = std::result::Result<T, String>;
 
-fn scalar(ty: &parser::SignatureType, refinements: &HashSet<&str>) -> Result<Scalar> {
+fn signature(ty: &parser::SignatureType, refinements: &HashMap<&str, usize>) -> Result<Signature> {
     if ty.inner.is_some() || ty.borrow.is_some() {
         return Err("unsupported source parameter or return type".into());
     }
     match ty.name.text {
-        "bool" => Ok(Scalar::Bool),
-        "u16" => Ok(Scalar::Word),
-        n if refinements.contains(n) => Ok(Scalar::Word),
-        _ => Err("unsupported public source type".into()),
+        "bool" => Ok(Signature::Bool),
+        "u16" => Ok(Signature::Word),
+        name => refinements
+            .get(name)
+            .copied()
+            .map(Signature::RefinedWord)
+            .ok_or_else(|| "unsupported public source type".into()),
     }
 }
 
@@ -207,7 +212,11 @@ pub(super) fn check(
         if !p.resources.is_empty() {
             return Err("unsupported source resource".into());
         }
-        let refinements = p.types.iter().map(|t| t.name.text).collect::<HashSet<_>>();
+        let refinements = p
+            .types
+            .iter()
+            .map(|t| (t.name.text, t.name.offset))
+            .collect::<HashMap<_, _>>();
         let mut names = Names {
             contracts: &contracts,
             ranges: HashMap::new(),
@@ -227,8 +236,8 @@ pub(super) fn check(
             }
             let mut parameters = Vec::new();
             for (name, t) in &f.parameters {
-                let kind = scalar(t, &refinements)?;
-                if matches!(kind, Scalar::Word) {
+                let kind = signature(t, &refinements)?;
+                if kind.scalar() == Scalar::Word {
                     names.ranges.insert(
                         name.text,
                         types.get(t.name.text).map_or(interval::WORD, |d| d.range),
@@ -237,7 +246,7 @@ pub(super) fn check(
                 parameters.push((name.offset, kind));
                 names.locals.insert(name.text, name.offset);
             }
-            if refinements.contains(f.result.name.text)
+            if refinements.contains_key(f.result.name.text)
                 && coverage["proved"].get(f.name.offset.to_string()).is_none()
             {
                 return Err("source return refinement lacks an independent interval proof".into());
@@ -245,15 +254,20 @@ pub(super) fn check(
             functions.push(Function {
                 id: f.name.offset,
                 parameters,
-                result: scalar(&f.result, &refinements)?,
+                result: signature(&f.result, &refinements)?,
                 body: names.block(&f.body)?,
             });
             names.locals.clear();
             names.ranges.clear();
         }
     }
-    let bytes = serde_json::to_vec(&(entry, functions, super::public::contracts(programs)?))
-        .map_err(|e| e.to_string())?;
+    let refinements = programs
+        .iter()
+        .flat_map(|p| &p.types)
+        .map(WordRefinement::lower)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| e.2.text)?;
+    let bytes = serde_json::to_vec(&(entry, functions, refinements)).map_err(|e| e.to_string())?;
     if bytes != proof {
         return Err("source declarations or body disagree with semantic evidence".into());
     }

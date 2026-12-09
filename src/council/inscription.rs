@@ -39,7 +39,7 @@ pub fn append(
     header[..8].copy_from_slice(MAGIC);
     header[8..14].copy_from_slice(&[1, 1, 1, 1, if cfg!(windows) { 1 } else { 2 }, 2]);
     if matches!(rule, Rule::PublicProgram | Rule::Machine) {
-        header[8] = 4;
+        header[8] = 5;
     }
     header[11] = rule as u8;
     header[14..16].copy_from_slice(&word.value().to_le_bytes());
@@ -179,7 +179,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         .checked_sub(FOOTER)
         .ok_or("missing Inscription")?;
     let footer = &bytes[base..];
-    let version = if matches!(footer[11], 3 | 6) { 4 } else { 1 };
+    let version = if matches!(footer[11], 3 | 6) { 5 } else { 1 };
     if &footer[..8] != MAGIC || footer[8..11] != [version, 1, 1] || footer[13] != 2 {
         return Err("missing or unsupported public-entry Inscription".into());
     }

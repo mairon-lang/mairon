@@ -23,13 +23,13 @@ pub fn lower(program: &Program) -> String {
         let params = f
             .parameters
             .iter()
-            .map(|(id, ty)| format!("v{id}: {}", rust_type(*ty)))
+            .map(|(id, ty)| format!("v{id}: {}", rust_type(ty.scalar())))
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
             "fn f{}({params}) -> {} {{\n",
             f.id,
-            rust_type(f.result)
+            rust_type(f.result.scalar())
         ));
         emit_block(&mut out, &f.body);
         out.push_str("}\n");

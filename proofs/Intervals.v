@@ -93,3 +93,40 @@ Proof.
     exists result. split; [eapply bind_value; eauto|exact valid].
 Qed.
 End Blocks.
+
+(* Signatures identify a declaration. The premise for checking a return
+   or argument is taken from that declaration in the same environment. *)
+Section NamedRefinements.
+Variable types : nat -> option (list (comparison * nat)).
+Variable functions : nat -> option (list nat * block).
+
+Definition satisfies_named (id : nat) (v : word) : Prop :=
+  exists predicates, types id = Some predicates /\
+    Forall (fun c => compare (fst c) (number v) (snd c) = true) predicates.
+
+Theorem certified_named_argument : forall rho e id predicates lo hi,
+  types id = Some predicates ->
+  certified rho e lo hi ->
+  Forall (covers lo hi) predicates ->
+  exists v, evaluates functions rho e v /\ satisfies_named id v.
+Proof.
+  intros rho e id predicates lo hi declaration certificate conditions.
+  destruct (certified_evaluates functions rho e lo hi certificate) as [v [ev bounds]].
+  exists v. split; [exact ev|].
+  exists predicates. split; [exact declaration|].
+  rewrite Forall_forall in *. intros condition member.
+  eapply covered_predicate; eauto.
+Qed.
+
+Theorem certified_named_return : forall rho body id predicates,
+  types id = Some predicates ->
+  certified_block predicates rho body ->
+  exists v, returns functions rho body v /\ satisfies_named id v.
+Proof.
+  intros rho body id predicates declaration certificate.
+  destruct (certified_return_satisfies functions predicates rho body certificate)
+    as [v [returned valid]].
+  exists v. split; [exact returned|].
+  exists predicates. auto.
+Qed.
+End NamedRefinements.

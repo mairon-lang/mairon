@@ -1,77 +1,59 @@
 //! Replay of a closed, pure semantic program. Deserialization yields ordinary
-//! syntax, never a checker-issued Program. The only conclusion is the public
-//! value of one invocation, including the recorded parameter and return contracts of its calls.
+//! syntax. Council checks their contracts and call bounds independently and
+//! evaluates the closed entry before admitting a public program to Shaper.
 mod ranges;
-use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Function, Program, Scalar};
+use crate::check::native::{
+    Arithmetic, Block, Comparison, Exit, Expr, Function, Program, Scalar, Signature, WordRefinement,
+};
 use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, String>;
 type Table<'a> = HashMap<usize, &'a Function>;
 const MAX_PROOF: usize = 1_000_000;
 const MAX_STEPS: usize = 1_000_000;
+const MAX_CALLS: usize = 1_000_000;
+const MAX_FRAMES: usize = 64;
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum ContractSite {
     Parameter(usize),
     Return,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct WordContract {
-    function: usize,
-    site: ContractSite,
-    conditions: Vec<(Comparison, u64)>,
+/// Council's admission of the exact immutable public program used by Shaper.
+pub(crate) struct AdmittedProgram<'a> {
+    program: &'a Program,
+    subject: Vec<u8>,
+    result: u16,
 }
 
-pub(super) fn contracts(programs: &[crate::parser::Program]) -> Result<Vec<WordContract>> {
-    let mut contracts = Vec::new();
-    let mut predicate_budget = MAX_PROOF / 8;
-    for module in programs {
-        let types: HashMap<_, _> = module.types.iter().map(|t| (t.name.text, t)).collect();
-        for f in &module.functions {
-            let sites = f
-                .parameters
-                .iter()
-                .map(|(name, ty)| (ContractSite::Parameter(name.offset), ty))
-                .chain(std::iter::once((ContractSite::Return, &f.result)));
-            for (site, ty) in sites {
-                if let Some(refinement) = types.get(ty.name.text) {
-                    // Every encoded predicate occupies more than eight bytes.
-                    predicate_budget = predicate_budget
-                        .checked_sub(refinement.conditions.len())
-                        .ok_or("public refinement contracts exceed evidence budget")?;
-                    let conditions = refinement
-                        .conditions
-                        .iter()
-                        .map(|(op, k)| {
-                            Comparison::resolve(*op)
-                                .map(|cmp| (cmp, *k))
-                                .map_err(|e| e.2.text)
-                        })
-                        .collect::<Result<_>>()?;
-                    contracts.push(WordContract {
-                        function: f.name.offset,
-                        site,
-                        conditions,
-                    });
-                }
-            }
-        }
+impl<'a> AdmittedProgram<'a> {
+    pub(crate) fn program(&self) -> &'a Program {
+        self.program
     }
-    Ok(contracts)
+    pub(crate) fn subject(&self) -> &[u8] {
+        &self.subject
+    }
+    pub(crate) fn result(&self) -> u16 {
+        self.result
+    }
 }
 
-pub fn subject(program: &Program, modules: &[crate::parser::Program]) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(&(program.entry(), program.functions(), contracts(modules)?))
+pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
+    let bytes = serde_json::to_vec(&(program.entry(), program.functions(), program.refinements()))
         .map_err(|e| e.to_string())?;
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
     }
-    Ok(bytes)
+    let result = replay(&bytes)?;
+    Ok(AdmittedProgram {
+        program,
+        subject: bytes,
+        result,
+    })
 }
 
-type Subject = (usize, Vec<Function>, Vec<WordContract>);
+type Subject = (usize, Vec<Function>, Vec<WordRefinement>);
 fn decode(bytes: &[u8]) -> Result<Subject> {
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
@@ -118,43 +100,59 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
         return Err("duplicate public function".into());
     }
     let main = table.get(&entry).ok_or("missing public entry")?;
-    if !main.parameters.is_empty() || main.result != Scalar::Word {
+    if !main.parameters.is_empty() || main.result != Signature::Word {
         return Err("invalid closed public entry".into());
     }
+    let mut declarations: HashSet<_> = table.keys().copied().collect();
     let mut edges = HashMap::new();
     for f in &functions {
         let mut locals = HashMap::new();
         let calls = edges.entry(f.id).or_insert_with(Vec::new);
         for &(id, ty) in &f.parameters {
-            if locals.insert(id, ty).is_some() {
-                return Err("duplicate public parameter".into());
+            if !declarations.insert(id) {
+                return Err("duplicate public parameter identity".into());
             }
+            locals.insert(id, ty.scalar());
         }
-        check_block(&f.body, f.result, &mut locals, &table, calls)?;
+        check_block(
+            &f.body,
+            f.result.scalar(),
+            &mut locals,
+            &table,
+            calls,
+            &mut declarations,
+        )?;
     }
-    // Check acyclicity and maximum call depth across *all* arms before
-    // evaluating any path. Memoize heights to avoid expanding shared callees.
-    let mut heights = HashMap::new();
+    // Memoize the bounds of each function, while charging each call site.
+    let mut bounds = HashMap::new();
     for f in &functions {
-        height(f.id, &edges, &mut heights, &mut HashSet::new())?;
+        call_bounds(f.id, &edges, &mut bounds, &mut HashSet::new())?;
+    }
+    let mut definitions = HashMap::new();
+    for ty in &contracts {
+        if ty.conditions.is_empty() {
+            return Err("invalid refinement declaration".into());
+        }
+        let domain = super::interval::make_domain(ty.conditions.iter().copied().map(Some))
+            .ok_or("uninhabited recorded refinement")?;
+        if !declarations.insert(ty.id) {
+            return Err("duplicate refinement declaration identity".into());
+        }
+        definitions.insert(ty.id, (ty.conditions.as_slice(), domain));
     }
     let mut obligations = HashMap::new();
-    let parameters: HashMap<_, _> = functions
-        .iter()
-        .flat_map(|f| f.parameters.iter().map(move |(id, ty)| ((f.id, *id), *ty)))
-        .collect();
-    for c in &contracts {
-        let key = (c.function, c.site);
-        let ty = match c.site {
-            ContractSite::Parameter(id) => parameters.get(&(c.function, id)).copied(),
-            ContractSite::Return if c.function != entry => table.get(&c.function).map(|f| f.result),
-            ContractSite::Return => None,
-        };
-        if ty != Some(Scalar::Word)
-            || c.conditions.is_empty()
-            || obligations.insert(key, c.conditions.as_slice()).is_some()
-        {
-            return Err("invalid public refinement contract".into());
+    for f in &functions {
+        let sites = f
+            .parameters
+            .iter()
+            .map(|(id, ty)| (ContractSite::Parameter(*id), *ty))
+            .chain(std::iter::once((ContractSite::Return, f.result)));
+        for (site, ty) in sites {
+            if let Signature::RefinedWord(id) = ty {
+                let (conditions, domain) =
+                    definitions.get(&id).ok_or("unknown signature refinement")?;
+                obligations.insert((f.id, site), Obligation { conditions, domain });
+            }
         }
     }
     ranges::verify(&functions, &table, &obligations)?;
@@ -170,28 +168,33 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
     value.word()
 }
 
-fn height(
+fn call_bounds(
     id: usize,
     edges: &HashMap<usize, Vec<usize>>,
-    done: &mut HashMap<usize, usize>,
+    done: &mut HashMap<usize, (usize, usize)>,
     active: &mut HashSet<usize>,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     if let Some(&v) = done.get(&id) {
         return Ok(v);
     }
-    if active.len() >= 64 || !active.insert(id) {
+    if active.len() >= MAX_FRAMES || !active.insert(id) {
         return Err("invalid public call graph".into());
     }
-    let mut h = 1;
+    let (mut depth, mut count) = (1, 1);
     for &callee in &edges[&id] {
-        h = h.max(1 + height(callee, edges, done, active)?);
+        let (callee_depth, callee_count) = call_bounds(callee, edges, done, active)?;
+        depth = depth.max(1 + callee_depth);
+        count += callee_count;
+        if count > MAX_CALLS {
+            return Err("public call count exceeds budget".into());
+        }
     }
-    if h > 64 {
+    if depth > MAX_FRAMES {
         return Err("public call depth exceeds budget".into());
     }
-    done.insert(id, h);
+    done.insert(id, (depth, count));
     active.remove(&id);
-    Ok(h)
+    Ok((depth, count))
 }
 
 fn check_expr(
@@ -210,12 +213,12 @@ fn check_expr(
                 return Err("invalid public argument count".into());
             }
             for (arg, (_, ty)) in args.iter().zip(&f.parameters) {
-                if check_expr(arg, locals, table, calls)? != *ty {
+                if check_expr(arg, locals, table, calls)? != ty.scalar() {
                     return Err("invalid public argument type".into());
                 }
             }
             calls.push(*id);
-            f.result
+            f.result.scalar()
         }
         Expr::Binary(_, a, b) => {
             if check_expr(a, locals, table, calls)? != Scalar::Word
@@ -243,12 +246,14 @@ fn check_block(
     locals: &mut HashMap<usize, Scalar>,
     table: &Table,
     calls: &mut Vec<usize>,
+    declarations: &mut HashSet<usize>,
 ) -> Result<()> {
     for (id, e) in &b.bindings {
         let ty = check_expr(e, locals, table, calls)?;
-        if locals.insert(*id, ty).is_some() {
-            return Err("duplicate public local".into());
+        if !declarations.insert(*id) {
+            return Err("duplicate public local identity".into());
         }
+        locals.insert(*id, ty);
     }
     match &b.exit {
         Exit::Return(e) => {
@@ -260,15 +265,15 @@ fn check_block(
             if locals.get(local) != Some(&Scalar::Word) {
                 return Err("invalid public word guard".into());
             }
-            check_block(yes, result, locals, table, calls)?;
-            check_block(no, result, locals, table, calls)?;
+            check_block(yes, result, locals, table, calls, declarations)?;
+            check_block(no, result, locals, table, calls, declarations)?;
         }
         Exit::When { condition, yes, no } => {
             if check_expr(condition, locals, table, calls)? != Scalar::Bool {
                 return Err("expected public Boolean guard".into());
             }
-            check_block(yes, result, locals, table, calls)?;
-            check_block(no, result, locals, table, calls)?;
+            check_block(yes, result, locals, table, calls, declarations)?;
+            check_block(no, result, locals, table, calls, declarations)?;
         }
     }
     for (id, _) in &b.bindings {
@@ -315,7 +320,12 @@ fn charge(steps: &mut usize, depth: usize) -> Result<()> {
     *steps -= 1;
     Ok(())
 }
-type Obligations<'a> = HashMap<(usize, ContractSite), &'a [(Comparison, u64)]>;
+struct Obligation<'a> {
+    conditions: &'a [(Comparison, u64)],
+    domain: &'a super::interval::Domain,
+}
+
+type Obligations<'a> = HashMap<(usize, ContractSite), Obligation<'a>>;
 
 fn check_value(
     value: Value,
@@ -325,9 +335,9 @@ fn check_value(
     steps: &mut usize,
     depth: usize,
 ) -> Result<Value> {
-    if let Some(conditions) = obligations.get(&(function, site)) {
+    if let Some(obligation) = obligations.get(&(function, site)) {
         let word = u64::from(value.word()?);
-        for &(op, bound) in *conditions {
+        for &(op, bound) in obligation.conditions {
             charge(steps, depth)?;
             if !compare(op, word, bound) {
                 let kind = match site {
@@ -457,13 +467,13 @@ mod tests {
             vec![Function {
                 id: 1,
                 parameters: vec![],
-                result: Scalar::Word,
+                result: Signature::Word,
                 body: Block {
                     bindings: vec![],
                     exit,
                 },
             }],
-            Vec::<WordContract>::new(),
+            Vec::<WordRefinement>::new(),
         ))
         .unwrap()
     }
@@ -473,6 +483,73 @@ mod tests {
             exit: Exit::Return(e),
         })
     }
+    #[test]
+    fn replay_charges_repeated_calls_in_uninvoked_functions() {
+        let mut functions = vec![Function {
+            id: 0,
+            parameters: vec![],
+            result: Signature::Word,
+            body: *ret(Expr::Constant(7)),
+        }];
+        for id in 1..=19 {
+            functions.push(Function {
+                id,
+                parameters: vec![],
+                result: Signature::Word,
+                body: Block {
+                    bindings: vec![(100 + id, Expr::Call(id - 1, vec![]))],
+                    exit: Exit::Return(Expr::Call(id - 1, vec![])),
+                },
+            });
+        }
+        let subject = |functions: &[Function]| {
+            serde_json::to_vec(&(0, functions, Vec::<WordRefinement>::new())).unwrap()
+        };
+        assert_eq!(replay(&subject(&functions[..19])).unwrap(), 7);
+        assert!(replay(&subject(&functions))
+            .unwrap_err()
+            .contains("call count exceeds budget"));
+    }
+
+    #[test]
+    fn replay_requires_unique_and_inhabited_nominal_refinements() {
+        let subject = |definitions: Vec<WordRefinement>| {
+            let main = Function {
+                id: 1,
+                parameters: vec![],
+                result: Signature::Word,
+                body: *ret(Expr::Call(4, vec![Expr::Constant(0)])),
+            };
+            let callee = Function {
+                id: 4,
+                parameters: vec![(2, Signature::RefinedWord(6))],
+                result: Signature::RefinedWord(6),
+                body: *ret(Expr::Local(2)),
+            };
+            serde_json::to_vec(&(1, vec![main, callee], definitions)).unwrap()
+        };
+        let refined = |id, op, bound| WordRefinement {
+            id,
+            conditions: vec![(op, bound)],
+        };
+        let valid = || refined(6, Comparison::Equal, 0);
+        assert_eq!(replay(&subject(vec![valid()])).unwrap(), 0);
+        assert!(replay(&subject(vec![]))
+            .unwrap_err()
+            .contains("unknown signature refinement"));
+        assert!(replay(&subject(vec![valid(), valid()]))
+            .unwrap_err()
+            .contains("duplicate refinement"));
+        assert!(
+            replay(&subject(vec![valid(), refined(2, Comparison::Equal, 0)]))
+                .unwrap_err()
+                .contains("duplicate refinement")
+        );
+        assert!(replay(&subject(vec![refined(6, Comparison::Less, 0)]))
+            .unwrap_err()
+            .contains("uninhabited"));
+    }
+
     #[test]
     fn arithmetic_in_unused_bindings_requires_a_proof_for_every_input() {
         let subject = |op, comparison, bound, guarded| {
@@ -485,8 +562,8 @@ mod tests {
             };
             let unused = Function {
                 id: 4,
-                parameters: vec![(2, Scalar::Word)],
-                result: Scalar::Word,
+                parameters: vec![(2, Signature::Word)],
+                result: Signature::Word,
                 body: if guarded {
                     Block {
                         bindings: vec![],
@@ -505,10 +582,10 @@ mod tests {
             let main = Function {
                 id: 1,
                 parameters: vec![],
-                result: Scalar::Word,
+                result: Signature::Word,
                 body: *ret(Expr::Constant(7)),
             };
-            serde_json::to_vec(&(1, vec![main, unused], Vec::<WordContract>::new())).unwrap()
+            serde_json::to_vec(&(1, vec![main, unused], Vec::<WordRefinement>::new())).unwrap()
         };
         for (op, guard, bound) in [
             (Arithmetic::Divide, Comparison::Unequal, 0),

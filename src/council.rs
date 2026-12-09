@@ -168,10 +168,10 @@ fn validate(program: &Program, source: &str) -> Result {
                 r.take(", ")?;
             }
             r.take(&format!("v{id}: "))?;
-            r.scalar(*ty)?;
+            r.scalar(ty.scalar())?;
         }
         r.take(") -> ")?;
-        r.scalar(f.result)?;
+        r.scalar(f.result.scalar())?;
         r.take(" {\n")?;
         r.block(&f.body)?;
         r.take("}\n")?;

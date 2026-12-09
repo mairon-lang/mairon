@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct TypedProject<'a> {
     pub bounds: HashMap<usize, (usize, usize)>,
     pub sites: Vec<(usize, usize, usize)>,
+    pub refinements: Vec<&'a Refinement<'a>>,
     pub functions: Vec<TypedFunction<'a>>,
     pub symbols: HashMap<usize, usize>,
     pub calls: HashMap<usize, usize>,
@@ -93,6 +94,7 @@ impl<'a> TypedProject<'a> {
             arithmetic: resolver.arithmetic,
             comparisons: resolver.comparisons,
             types: resolver.types,
+            refinements: programs.iter().flat_map(|p| &p.types).collect(),
             functions,
         })
     }

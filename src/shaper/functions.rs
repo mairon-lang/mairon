@@ -1,7 +1,7 @@
 //! Function-local virtual registers and explicit control-flow successors.
 //! All scalar registers in this IR are public. An owned protected page has
 //! a separate consuming operand type and cannot enter a scalar register.
-use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Program, Scalar};
+use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Signature};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
@@ -36,7 +36,7 @@ struct BasicBlock {
     end: End,
 }
 enum Parameters {
-    Public(Vec<(usize, Scalar)>),
+    Public(Vec<(usize, Signature)>),
     ProtectedPage(super::machine::LockedPage),
 }
 struct Function {
@@ -131,7 +131,10 @@ impl Function {
     }
 }
 impl Functions {
-    pub(crate) fn lower(p: &Program) -> Result<Self, String> {
+    pub(crate) fn lower(
+        admitted: &crate::council::public::AdmittedProgram,
+    ) -> Result<Self, String> {
+        let p = admitted.program();
         let mut functions = HashMap::new();
         for source in p.functions() {
             let mut f = Function {
