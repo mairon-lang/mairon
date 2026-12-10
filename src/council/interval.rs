@@ -26,7 +26,7 @@ impl Domain {
     }
 }
 
-fn domain(ty: &Refinement<'_>) -> Option<Domain> {
+pub(super) fn domain(ty: &Refinement<'_>) -> Option<Domain> {
     let conditions = ty
         .conditions
         .iter()

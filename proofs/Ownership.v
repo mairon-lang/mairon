@@ -1,0 +1,60 @@
+(* A single resolved ownership slot. Scoped calls release only the loans
+   they created. Parameter transfer and branch frames are outside this model. *)
+From Coq Require Import Bool Arith.
+
+Inductive slot :=
+| dead
+| available
+| shared (others : nat)
+| exclusive.
+
+Definition move (s : slot) : option slot :=
+  match s with available => Some dead | _ => None end.
+
+Definition borrow_shared (s : slot) : option slot :=
+  match s with
+  | available => Some (shared 0)
+  | shared n => Some (shared (S n))
+  | _ => None
+  end.
+
+Definition borrow_exclusive (writable : bool) (s : slot) : option slot :=
+  match s with available => if writable then Some exclusive else None | _ => None end.
+
+Definition end_shared (s : slot) : option slot :=
+  match s with
+  | shared 0 => Some available
+  | shared (S n) => Some (shared n)
+  | _ => None
+  end.
+
+Definition end_exclusive (s : slot) : option slot :=
+  match s with exclusive => Some available | _ => None end.
+
+Theorem successful_move_consumes_available : forall s next,
+  move s = Some next -> s = available /\ next = dead.
+Proof. destruct s; simpl; intros next accepted; inversion accepted; auto. Qed.
+
+Theorem last_shared_loan_restores_exact_slot : forall s loaned,
+  borrow_shared s = Some loaned -> end_shared loaned = Some s.
+Proof. destruct s; simpl; intros loaned accepted; inversion accepted; reflexivity. Qed.
+
+Theorem exclusive_loan_requires_writable_available : forall writable s loaned,
+  borrow_exclusive writable s = Some loaned ->
+  writable = true /\ s = available /\ end_exclusive loaned = Some s.
+Proof.
+  destruct writable, s; simpl; intros loaned accepted; inversion accepted; auto.
+Qed.
+
+Theorem active_loans_prevent_consumption :
+  (forall n, move (shared n) = None) /\ move exclusive = None.
+Proof. split; reflexivity. Qed.
+
+Inductive authority := file_read | other.
+
+Definition may_open (disk : bool) (permit : authority) : bool :=
+  disk && match permit with file_read => true | other => false end.
+
+Theorem opening_requires_effect_and_authority : forall disk permit,
+  may_open disk permit = true -> disk = true /\ permit = file_read.
+Proof. destruct disk, permit; simpl; intros accepted; try discriminate; auto. Qed.

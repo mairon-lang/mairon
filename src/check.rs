@@ -10,27 +10,27 @@ use std::collections::{HashMap, HashSet};
 
 // A missing refinement represents the complete primitive u16 domain.
 type Domain<'a> = Option<&'a Refinement<'a>>;
-const UNSEEN_WORD_SOURCE: Resource<'static> = Resource {
+pub(crate) const UNSEEN_WORD_SOURCE: Resource<'static> = Resource {
     name: "UnseenSource<u16>",
     declaration: None,
 };
-const FILE_READ: Resource<'static> = Resource {
+pub(crate) const FILE_READ: Resource<'static> = Resource {
     name: "FileRead",
     declaration: None,
 };
-const FILE_HANDLE: Resource<'static> = Resource {
+pub(crate) const FILE_HANDLE: Resource<'static> = Resource {
     name: "FileHandle",
     declaration: None,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Resource<'a> {
+pub(crate) struct Resource<'a> {
     name: &'a str,
-    declaration: Option<usize>,
+    pub(crate) declaration: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
-enum Type<'a> {
+pub(crate) enum Type<'a> {
     Integer(Domain<'a>),
     Bool,
     SecretBool,
@@ -93,12 +93,13 @@ fn inhabited(ty: &Refinement<'_>) -> bool {
 mod evidence;
 pub(crate) use evidence::verify_call_record;
 mod flow;
+pub(crate) use flow::Origins;
 pub mod native;
-mod typed;
+pub(crate) mod typed;
 use typed::{BindingDecl, Body, Contract, End, Instruction, Local, Term, TermKind, TypedFunction};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Effect {
+pub(crate) enum Effect {
     Console,
     Disk,
     Network,
@@ -127,6 +128,7 @@ pub struct VerifiedProject<'a> {
     typed: typed::TypedProject<'a>,
     trusted: Vec<Token<'a>>,
     flows: HashMap<usize, flow::Origins>,
+    numeric: crate::council::semantic::numeric::Coverage,
 }
 
 impl<'a> VerifiedProject<'a> {
@@ -139,6 +141,10 @@ impl<'a> VerifiedProject<'a> {
                 "may_depend_on_trusted_refinement":origins.assumption}))
         }).collect()
     }
+    pub fn numeric_evidence(&self) -> impl serde::Serialize + '_ {
+        &self.numeric
+    }
+
     pub fn call_evidence(&self) -> serde_json::Value {
         serde_json::json!({"bounds":self.typed.bounds,"sites":self.typed.sites})
     }
@@ -196,11 +202,15 @@ pub fn check<'a>(
         }
         checker.block(&function.contract, &function.body, state)?;
     }
+    crate::council::semantic::replay(&typed, project, &trusted)?;
+    let numeric = crate::council::semantic::numeric::check(&typed)?;
     let flows = flow::summaries(&typed);
+    crate::council::semantic::verify_flows(&typed, &flows)?;
     Ok(VerifiedProject {
         typed,
         trusted,
         flows,
+        numeric,
     })
 }
 

@@ -2,8 +2,8 @@ use super::*;
 
 // Conservative return provenance. Confidentiality is enforced separately by
 // the typed checker. A refinement proof never clears an origin.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Origins {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Origins {
     pub arguments: bool,
     pub external: bool,
     pub assumption: bool,

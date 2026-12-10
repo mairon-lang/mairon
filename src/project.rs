@@ -372,7 +372,7 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         let intervals = crate::council::interval_evidence(&programs).map_err(report)?;
         println!(
             "{}",
-            serde_json::json!({"schema":"forge.check.v1","outcome":if sites.is_empty() {"verified"}else{"verified-with-trusted-assumptions"},"trusted_operations":sites,"modules":modules,"call_evidence":verified.call_evidence(),"return_flows":verified.return_flows(),"interval_evidence":intervals})
+            serde_json::json!({"schema":"forge.check.v1","outcome":if sites.is_empty() {"verified"}else{"verified-with-trusted-assumptions"},"trusted_operations":sites,"modules":modules,"call_evidence":verified.call_evidence(),"return_flows":verified.return_flows(),"numeric_replay":verified.numeric_evidence(),"interval_evidence":intervals})
         );
     }
     Ok(())

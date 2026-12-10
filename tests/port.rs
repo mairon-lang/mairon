@@ -2075,3 +2075,71 @@ fn source_replay_checks_refinement_for_every_argument() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
+    let source = "
+        type Small = u16 where itself <= 3
+        type Zero = u16 where itself == 0
+        type One = u16 where itself == 1
+        function reduce(n:u16) -> Small { return n % 4 }
+        function probe(permit:show FileRead, n:u16) -> Small ! {Disk} {
+            if bind file to Disk.open(permit) {
+                Disk.close(file)
+                return reduce(n)
+            } else {
+                if n <= 3 { return n } else { return 0 }
+            }
+        }
+        function same(n:u16) -> Zero { return n - n }
+        function offset(n:u16) -> One {
+            if n < 65535 {
+                bind successor to n + 1
+                bind copy to successor
+                return copy - n
+            } else { return 1 }
+        }
+        function ordered(a:u16, b:u16) -> u16 {
+            if a >= b { return a - b } else { return 0 }
+        }";
+    let dir = std::env::temp_dir().join(format!("forge-numeric-replay-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("main.mai");
+    fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["--json", "check"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let numeric = &receipt["numeric_replay"];
+    let covers = |section: &str, function: &str, site: &str, kind: &str| {
+        let id = source.find(function).unwrap();
+        let offset = source.find(site).unwrap();
+        numeric[section].as_array().unwrap().iter().any(|entry| {
+            entry["function"] == id && entry["offset"] == offset && entry["kind"] == kind
+        })
+    };
+    assert!(covers("proved", "reduce(n", "% 4", "arithmetic"));
+    assert!(covers("proved", "probe(permit", "reduce(n)", "return"));
+    assert!(covers(
+        "proved",
+        "probe(permit",
+        "n } else { return 0 }",
+        "return"
+    ));
+    assert!(covers("proved", "same(n", "- n", "arithmetic"));
+    assert!(covers("proved", "same(n", "- n", "return"));
+    assert!(covers("proved", "offset(n", "+ 1", "arithmetic"));
+    assert!(covers("proved", "offset(n", "- n\n", "arithmetic"));
+    assert!(covers("proved", "offset(n", "- n\n", "return"));
+    assert!(covers("forge_checked", "ordered(a", "- b", "arithmetic"));
+    assert!(!covers("proved", "ordered(a", "- b", "arithmetic"));
+    assert_eq!(numeric["trusted_returns"], serde_json::json!([]));
+}

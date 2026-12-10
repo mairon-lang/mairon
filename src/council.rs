@@ -250,4 +250,5 @@ pub(crate) mod public;
 
 mod layout;
 mod machine;
+pub(crate) mod semantic;
 pub(crate) mod source;

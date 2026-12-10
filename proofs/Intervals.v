@@ -1,4 +1,4 @@
-From Coq Require Import Arith Lia List.
+From Coq Require Import Arith Lia List ZArith.
 Require Import PublicIntegers.
 
 Definition inside (l h x : nat) := l <= x /\ x <= h.
@@ -9,8 +9,8 @@ Inductive endpoints : arithmetic -> nat -> nat -> nat -> nat -> nat -> nat -> Pr
 | plus_range a b c d : endpoints add a b c d (a+c) (b+d)
 | minus_range a b c d : d <= a -> endpoints sub a b c d (a-d) (b-c)
 | times_range a b c d : endpoints mul a b c d (a*c) (b*d)
-| div_range a b c d : 0 < c -> endpoints divide a b c d 0 b
-| rem_range a b c d : 0 < c -> endpoints remainder a b c d 0 (d-1).
+| div_range a b c d : 0 < c -> endpoints divide a b c d (a / d) (b / c)
+| rem_range a b c d : 0 < c -> endpoints remainder a b c d 0 (Nat.min b (d-1)).
 
 Lemma endpoint_sound : forall op a b c d l h x y,
   endpoints op a b c d l h -> inside a b x -> inside c d y ->
@@ -21,9 +21,54 @@ Proof.
   - exists (x+y). lia.
   - exists (x-y). lia.
   - exists (x*y). nia.
-  - exists (Nat.div x y). split; [lia|].
-    assert (x / y <= x) by (apply Nat.div_le_upper_bound; nia). lia.
-  - exists (Nat.modulo x y). assert (x mod y < y) by (apply Nat.mod_upper_bound; lia). lia.
+  - exists (Nat.div x y). split; [lia|]. split.
+    + transitivity (a / y).
+      * apply Nat.div_le_compat_l; lia.
+      * apply Nat.div_le_mono; lia.
+    + transitivity (b / y).
+      * apply Nat.div_le_mono; lia.
+      * apply Nat.div_le_compat_l; lia.
+  - exists (Nat.modulo x y). split; [lia|]. split; [lia|].
+    apply Nat.min_glb.
+    + assert (x = y * (x / y) + x mod y) by (apply Nat.div_mod; lia).
+      nia.
+    + assert (x mod y < y) by (apply Nat.mod_upper_bound; lia). lia.
+Qed.
+
+(* Offsets are mathematical integers. Constructing a relation does not bypass
+   the word bound on the computation that established the relation. *)
+Definition at_offset (v : word) (origin delta : Z) :=
+  Z.of_nat (number v) = (origin + delta)%Z.
+
+Lemma evaluated_offset_add : forall x y r origin delta,
+  at_offset x origin delta -> computes add (number x) (number y) (number r) ->
+  at_offset r origin (delta + Z.of_nat (number y))%Z.
+Proof. unfold at_offset, computes. intros. lia. Qed.
+
+Lemma evaluated_offset_subtract : forall x y r origin delta,
+  at_offset x origin delta -> computes sub (number x) (number y) (number r) ->
+  at_offset r origin (delta - Z.of_nat (number y))%Z.
+Proof. unfold at_offset, computes. intros x y r origin delta hx [ordered result]. lia. Qed.
+
+Theorem common_origin_subtraction : forall functions rho x y vx vy origin dx dy,
+  evaluates functions rho x vx -> evaluates functions rho y vy ->
+  at_offset vx origin dx -> at_offset vy origin dy ->
+  (0 <= dx - dy < 65536)%Z ->
+  exists v, evaluates functions rho (binary sub x y) v /\
+    Z.of_nat (number v) = (dx - dy)%Z.
+Proof.
+  intros functions rho x y vx vy origin dx dy ex ey hx hy fits.
+  unfold at_offset in hx, hy.
+  assert (ordered : number vy <= number vx) by lia.
+  assert (valid : number vx - number vy < 65536).
+  { apply Nat.le_lt_trans with (number vx).
+    - apply Nat.le_sub_l.
+    - exact (proj2_sig vx). }
+  exists (exist _ (number vx - number vy) valid).
+  split.
+  - eapply binary_value; [exact ex | exact ey |]. split; [exact ordered | reflexivity].
+  - change (Z.of_nat (number vx - number vy) = dx - dy)%Z.
+    rewrite Nat2Z.inj_sub by exact ordered. lia.
 Qed.
 
 Section Rules.

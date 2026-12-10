@@ -2,21 +2,22 @@ use super::*;
 use native::{Arithmetic, CallKind, Comparison};
 
 /// Resolved program. Only the source checker can promote it to a VerifiedProject.
-pub(super) struct TypedProject<'a> {
+pub(crate) struct TypedProject<'a> {
     pub source_digest: [u8; 32],
     pub bounds: HashMap<usize, (usize, usize)>,
     pub sites: Vec<(usize, usize, usize)>,
     pub imports: &'a [HashMap<String, usize>],
     pub refinements: Vec<(usize, &'a Refinement<'a>)>,
+    pub resources: Vec<(usize, Resource<'a>)>,
     pub functions: Vec<TypedFunction<'a>>,
 }
 
-pub(super) struct TypedFunction<'a> {
+pub(crate) struct TypedFunction<'a> {
     pub contract: Contract<'a>,
     pub body: Body<'a>,
 }
 
-pub(super) struct Contract<'a> {
+pub(crate) struct Contract<'a> {
     pub module: usize,
     pub name: Token<'a>,
     pub exported: bool,
@@ -37,29 +38,29 @@ impl Contract<'_> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct BindingDecl<'a> {
+pub(crate) struct BindingDecl<'a> {
     pub name: Token<'a>,
     pub ty: Type<'a>,
     pub writable: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Local<'a> {
+pub(crate) struct Local<'a> {
     pub site: Token<'a>,
     pub declaration: BindingDecl<'a>,
 }
 
-pub(super) struct Body<'a> {
+pub(crate) struct Body<'a> {
     pub statements: Vec<Instruction<'a>>,
     pub exit: End<'a>,
 }
 
-pub(super) enum Instruction<'a> {
+pub(crate) enum Instruction<'a> {
     Bind(BindingDecl<'a>, Term<'a>),
     Close { site: Token<'a>, handle: Local<'a> },
 }
 
-pub(super) enum End<'a> {
+pub(crate) enum End<'a> {
     Return {
         value: Term<'a>,
         trusted: Option<Token<'a>>,
@@ -85,13 +86,13 @@ pub(super) enum End<'a> {
     },
 }
 
-pub(super) struct Term<'a> {
+pub(crate) struct Term<'a> {
     pub site: Token<'a>,
     pub ty: Type<'a>,
     pub kind: TermKind<'a>,
 }
 
-pub(super) enum TermKind<'a> {
+pub(crate) enum TermKind<'a> {
     Word(u16),
     Bool(bool),
     Read(Local<'a>),
@@ -204,6 +205,21 @@ impl<'a> TypedProject<'a> {
             sites,
             imports,
             functions,
+            resources: programs
+                .iter()
+                .enumerate()
+                .flat_map(|(module, p)| {
+                    p.resources.iter().map(move |site| {
+                        (
+                            module,
+                            Resource {
+                                name: site.text,
+                                declaration: Some(site.offset),
+                            },
+                        )
+                    })
+                })
+                .collect(),
             refinements: programs
                 .iter()
                 .enumerate()
