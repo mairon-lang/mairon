@@ -51,6 +51,41 @@ impl Polynomial {
         Some(product)
     }
 
+    pub(super) fn exact_quotient(mut self, divisor: i64) -> Option<Self> {
+        if divisor <= 0 {
+            return None;
+        }
+        for coefficient in self.0.values_mut() {
+            if *coefficient % divisor != 0 {
+                return None;
+            }
+            *coefficient /= divisor;
+        }
+        Some(self)
+    }
+
+    pub(super) fn as_offset(&self) -> Option<super::Offset> {
+        let mut terms = self.0.iter();
+        let (first, constant) = match terms.next() {
+            Some((factors, &coefficient)) if factors.is_empty() => (terms.next(), coefficient),
+            first => (first, 0),
+        };
+        let origin = match first {
+            None => None,
+            Some((factors, 1)) if terms.next().is_none() => {
+                let [origin] = factors.as_ref() else {
+                    return None;
+                };
+                Some(*origin)
+            }
+            _ => return None,
+        };
+        Some(super::Offset {
+            origin,
+            delta: constant,
+        })
+    }
+
     fn accumulate(&mut self, factors: Box<[Origin]>, coefficient: i64) -> Option<()> {
         let previous = self.0.get(&factors).copied().unwrap_or(0);
         let coefficient = previous.checked_add(coefficient)?;

@@ -481,17 +481,23 @@ fn build_machine(
         }
     }
     let word = crate::council::check_word(result, &shaper::load_public_result(computed))?;
-    let (rule, image) = match ir.encode() {
-        Some(code) => (
+    let (rule, image, proof) = match ir.compile(cfg!(windows)) {
+        Some(compiled) => (
             Rule::Machine,
-            shaper::image::public_leaf(&code, cfg!(windows)),
+            shaper::image::public_leaf(&compiled.code, cfg!(windows)),
+            crate::council::inscription::encode_machine_proof(
+                native.source_digest(),
+                admitted.semantic_digest(),
+                &compiled.functions,
+                admitted.subject(),
+            )?,
         ),
         None => (
             Rule::PublicProgram,
             shaper::image::literal(computed, cfg!(windows)),
+            [native.source_digest().as_slice(), admitted.subject()].concat(),
         ),
     };
-    let proof = [native.source_digest().as_slice(), admitted.subject()].concat();
     publish_public(&word, &proof, rule, &image, output)
 }
 fn publish_public(

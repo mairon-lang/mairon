@@ -40,8 +40,23 @@ pub(crate) fn addition(left: u16, addends: &[u16], windows: bool) -> Vec<u8> {
 }
 pub(crate) fn public_leaf(code: &[u8], windows: bool) -> Vec<u8> {
     let size = code.len();
+    assert!(
+        (6..=super::MAX_CODE_SIZE).contains(&size),
+        "public native code size out of bounds"
+    );
     let mut image = literal(0, windows);
     let at = if windows {
+        let raw_size = size.next_multiple_of(512);
+        let extra = raw_size - 512;
+        if extra > 0 {
+            let rdata = image[0x600..0x800].to_vec();
+            image.resize(0x800 + extra, 0);
+            image[0x600..0x600 + extra].fill(0);
+            put(&mut image, 0x600 + extra, &rdata);
+            word(&mut image, 0x98 + 4, (0x200 + raw_size) as u32);
+            word(&mut image, 0x98 + 240 + 40 + 16, raw_size as u32);
+            word(&mut image, 0x98 + 240 + 80 + 20, (0x600 + extra) as u32);
+        }
         word(&mut image, 0x98 + 240 + 40 + 8, size as u32);
         0x400
     } else {

@@ -228,14 +228,20 @@ struct Replay<'a, 'r> {
 
 impl Replay<'_, '_> {
     fn arithmetic(&mut self, op: Arithmetic, left: Word, right: Word) -> Option<Word> {
-        let result = left.arithmetic(op, right, &mut self.relations)?;
+        let mut result = left.arithmetic(op, right, &mut self.relations)?;
         // Normalize the evidence only after checking the written operation.
         // Separate calls do not supply a reusable operand identity.
         if let (None, Some(left), Some(right)) = (result.offset, left.offset, right.offset) {
-            Some(result.with_origin(self.arithmetic_origins.origin(op, left, right)))
-        } else {
-            Some(result)
+            if let Some(exact) = self.arithmetic_origins.exact_division(op, left, right) {
+                if exact.origin.is_none() {
+                    return Some(Word::literal(u16::try_from(exact.delta).ok()?));
+                }
+                result.offset = Some(exact);
+            } else {
+                result = result.with_origin(self.arithmetic_origins.origin(op, left, right));
+            }
         }
+        Some(result)
     }
 
     fn start_range(&self, ty: Type<'_>) -> Option<Range> {

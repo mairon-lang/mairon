@@ -21,11 +21,42 @@ enum ContractSite {
     Return,
 }
 
+/// Independently validated public semantic program decoded from untrusted bytes.
+/// Restricted construction: only `replay_program` may issue this value after
+/// canonical decoding, type/visibility/call-bound checks, universal domain
+/// range checks, and closed entry evaluation all succeed.
+pub(crate) struct VerifiedPublicProgram {
+    entry: usize,
+    functions: Vec<Function>,
+    bounds: HashMap<usize, (usize, usize)>,
+    result: u16,
+    semantic_digest: [u8; 32],
+}
+
+impl VerifiedPublicProgram {
+    pub(crate) fn entry(&self) -> usize {
+        self.entry
+    }
+    pub(crate) fn functions(&self) -> &[Function] {
+        &self.functions
+    }
+    pub(crate) fn bounds(&self) -> &HashMap<usize, (usize, usize)> {
+        &self.bounds
+    }
+    pub(crate) fn result(&self) -> u16 {
+        self.result
+    }
+    pub(crate) fn semantic_digest(&self) -> &[u8; 32] {
+        &self.semantic_digest
+    }
+}
+
 /// Council's admission of the exact immutable public program used by Shaper.
 pub(crate) struct AdmittedProgram<'a> {
     program: &'a Program,
     subject: Vec<u8>,
     result: u16,
+    semantic_digest: [u8; 32],
 }
 
 impl<'a> AdmittedProgram<'a> {
@@ -37,6 +68,9 @@ impl<'a> AdmittedProgram<'a> {
     }
     pub(crate) fn result(&self) -> u16 {
         self.result
+    }
+    pub(crate) fn semantic_digest(&self) -> &[u8; 32] {
+        &self.semantic_digest
     }
 }
 
@@ -50,11 +84,12 @@ pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
     }
-    let result = replay(&bytes)?;
+    let verified = replay_program(&bytes)?;
     Ok(AdmittedProgram {
         program,
         subject: bytes,
-        result,
+        result: verified.result,
+        semantic_digest: verified.semantic_digest,
     })
 }
 
@@ -108,6 +143,11 @@ fn decode(bytes: &[u8]) -> Result<Subject> {
 }
 
 pub fn replay(bytes: &[u8]) -> Result<u16> {
+    Ok(replay_program(bytes)?.result)
+}
+
+pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
+    use sha2::{Digest, Sha256};
     let (entry, modules, functions, contracts) = decode(bytes)?;
     check_modules(&modules)?;
     let table: Table = functions.iter().map(|f| (f.id, f)).collect();
@@ -199,7 +239,18 @@ pub fn replay(bytes: &[u8]) -> Result<u16> {
         &mut steps,
         0,
     )?;
-    value.word()
+    let result = value.word()?;
+    let mut hash = Sha256::new();
+    hash.update(b"mairon-semantic-program-v1");
+    hash.update(bytes);
+    let semantic_digest: [u8; 32] = hash.finalize().into();
+    Ok(VerifiedPublicProgram {
+        entry,
+        functions,
+        bounds,
+        result,
+        semantic_digest,
+    })
 }
 
 fn check_modules(modules: &[Module]) -> Result<()> {

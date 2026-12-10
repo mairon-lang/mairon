@@ -17,7 +17,7 @@ pub struct Function<'a> {
     pub body: Block<'a>,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct SignatureType<'a> {
     pub name: Token<'a>,
     pub borrow: Option<BorrowKind>,

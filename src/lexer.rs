@@ -1,6 +1,6 @@
 use crate::Diagnostic;
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Token<'a> {
     pub offset: usize,
     pub kind: &'static str,

@@ -64,6 +64,30 @@ pub(super) struct ArithmeticOrigins {
 }
 
 impl ArithmeticOrigins {
+    pub(super) fn exact_division(
+        &self,
+        op: Arithmetic,
+        left: Offset,
+        right: Offset,
+    ) -> Option<Offset> {
+        if !matches!(op, Arithmetic::Divide | Arithmetic::Remainder) || right.origin.is_some() {
+            return None;
+        }
+        let quotient = self.operand_polynomial(left)?.exact_quotient(right.delta)?;
+        if matches!(op, Arithmetic::Remainder) {
+            return Some(Offset {
+                origin: None,
+                delta: 0,
+            });
+        }
+        quotient.as_offset().or_else(|| {
+            self.polynomial_ids.get(&quotient).map(|&id| Offset {
+                origin: Some(Origin::Arithmetic(id)),
+                delta: 0,
+            })
+        })
+    }
+
     pub(super) fn origin(&mut self, op: Arithmetic, left: Offset, right: Offset) -> Origin {
         let identity = if matches!(op, Arithmetic::Add | Arithmetic::Multiply) {
             self.group(op, left, right)

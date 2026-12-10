@@ -128,6 +128,28 @@ impl Checker<'_> {
                 if let Expr::Compare(op, a, b) = condition {
                     if let (Expr::Local(local), Expr::Constant(k)) = (&**a, &**b) {
                         self.branches((*local, *op, (*k).into()), [yes, no], function, locals)?;
+                    } else if let (Expr::Constant(k), Expr::Local(local)) = (&**a, &**b) {
+                        let flipped = match op {
+                            crate::check::native::Comparison::Equal => {
+                                crate::check::native::Comparison::Equal
+                            }
+                            crate::check::native::Comparison::Unequal => {
+                                crate::check::native::Comparison::Unequal
+                            }
+                            crate::check::native::Comparison::Less => {
+                                crate::check::native::Comparison::Greater
+                            }
+                            crate::check::native::Comparison::LessEqual => {
+                                crate::check::native::Comparison::GreaterEqual
+                            }
+                            crate::check::native::Comparison::Greater => {
+                                crate::check::native::Comparison::Less
+                            }
+                            crate::check::native::Comparison::GreaterEqual => {
+                                crate::check::native::Comparison::LessEqual
+                            }
+                        };
+                        self.branches((*local, flipped, (*k).into()), [yes, no], function, locals)?;
                     } else {
                         self.block(yes, function, locals)?;
                         self.block(no, function, locals)?;

@@ -150,12 +150,12 @@ pub enum Expr {
     Call(usize, CallKind, Vec<Expr>),
     Binary(Arithmetic, Box<Expr>, Box<Expr>),
 }
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CallKind {
     Local,
     Imported,
 }
-#[derive(Clone, Copy, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Arithmetic {
     Add,
@@ -164,7 +164,7 @@ pub enum Arithmetic {
     Divide,
     Remainder,
 }
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Comparison {
     Equal,

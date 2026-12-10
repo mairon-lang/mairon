@@ -25,7 +25,7 @@ pub(crate) const FILE_HANDLE: Resource<'static> = Resource {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Resource<'a> {
-    name: &'a str,
+    pub(crate) name: &'a str,
     pub(crate) declaration: Option<usize>,
 }
 
@@ -110,7 +110,7 @@ pub(crate) enum Effect {
 }
 
 impl Effect {
-    fn resolve(site: Token<'_>) -> Result<Self, Diagnostic> {
+    pub(crate) fn resolve(site: Token<'_>) -> Result<Self, Diagnostic> {
         Ok(match site.text {
             "Console" => Self::Console,
             "Disk" => Self::Disk,
@@ -743,7 +743,7 @@ impl<'a> State<'a> {
 }
 
 impl<'a> Expression<'a> {
-    fn site(&self) -> Token<'a> {
+    pub(crate) fn site(&self) -> Token<'a> {
         match self {
             Self::Atom(t)
             | Self::Borrow(t, _)

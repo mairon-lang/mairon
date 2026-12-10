@@ -3,6 +3,7 @@
 //! own rules and are outside this replay.
 mod flows;
 pub(crate) mod numeric;
+mod source;
 pub(crate) use flows::verify as verify_flows;
 
 use crate::{
@@ -55,7 +56,7 @@ pub(crate) fn replay(
             "Council semantic replay: missing trusted return".into(),
         ));
     }
-    Ok(())
+    source::check(ir, admitted.programs())
 }
 
 #[derive(Clone, Copy)]
@@ -115,7 +116,9 @@ fn slot<'a, 'r>(frame: &'r mut Frame<'a>, reference: Local<'_>) -> Result<&'r mu
             .error("Council semantic replay: local is outside its scope")
     })?;
     require(
-        same(claim.ty, slot.declaration.ty) && claim.writable == slot.declaration.writable,
+        claim.name == slot.declaration.name
+            && same(claim.ty, slot.declaration.ty)
+            && claim.writable == slot.declaration.writable,
         reference.site,
         "local reference disagrees with its declaration",
     )?;
@@ -686,6 +689,55 @@ mod tests {
             source,
             |ir| ir.source_digest[0] = 1,
             "project snapshot mismatch",
+        );
+    }
+
+    #[test]
+    fn replay_binds_operation_and_guard_even_when_their_types_still_match() {
+        exercise(
+            "function f() -> u16 { return 2 + 2 }",
+            |ir| {
+                let End::Return { value, .. } = &mut ir.functions[0].body.exit else {
+                    panic!()
+                };
+                let TermKind::Arithmetic(op, ..) = &mut value.kind else {
+                    panic!()
+                };
+                *op = crate::check::native::Arithmetic::Multiply;
+            },
+            "expression differs from admitted source",
+        );
+        exercise(
+            "function f(n:u16) -> u16 { if n <= 6 { return 0 } else { return 0 } }",
+            |ir| {
+                let End::If { bound, .. } = &mut ir.functions[0].body.exit else {
+                    panic!()
+                };
+                *bound = 7;
+            },
+            "branch or return differs from admitted source",
+        );
+    }
+
+    #[test]
+    fn replay_rejects_weakened_contracts_and_missing_call_evidence() {
+        exercise(
+            "type Small = u16 where itself <= 6 function f() -> Small { return 1 }",
+            |ir| ir.functions[0].contract.result = Type::Integer(None),
+            "function contract differs from admitted source",
+        );
+        exercise(
+            "function f() -> u16 { return 1 } function g() -> u16 { return f() }",
+            |ir| ir.sites.clear(),
+            "call evidence differs from admitted source",
+        );
+        exercise(
+            "function spare() -> u16 { return 1 } function main() -> u16 { return 1 }",
+            |ir| {
+                let removed = ir.functions.remove(0);
+                ir.bounds.remove(&removed.contract.name.offset);
+            },
+            "declarations differ from admitted source",
         );
     }
 }

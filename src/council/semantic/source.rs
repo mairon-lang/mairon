@@ -1,0 +1,329 @@
+//! Match the checked tree against its admitted source. Validation of the
+//! tree's types and resource transitions is handled by semantic replay.
+use super::{require, Result, Type, UNSEEN_WORD_SOURCE};
+use crate::{
+    check::{
+        native::{Arithmetic, CallKind, Comparison},
+        typed::{Body, End, Instruction, Local, Term, TermKind, TypedProject},
+        Effect,
+    },
+    lexer::Token,
+    parser::{Block, Exit, Expression, Program, SignatureType, Statement},
+    Diagnostic,
+};
+use std::collections::HashSet;
+
+pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<()> {
+    for source in programs {
+        let mut names = HashSet::from([
+            "u16",
+            "bool",
+            "Unseen",
+            "UnseenSource",
+            "FileRead",
+            "FileHandle",
+        ]);
+        for name in source
+            .resources
+            .iter()
+            .copied()
+            .chain(source.types.iter().map(|r| r.name))
+        {
+            require(
+                names.insert(name.text),
+                name,
+                "duplicate or reserved type name",
+            )?;
+        }
+    }
+    let exact_declarations = programs
+        .iter()
+        .enumerate()
+        .flat_map(|(module, p)| p.types.iter().map(move |ty| (module, ty)))
+        .map(|(module, ty)| (module, std::ptr::from_ref(ty)))
+        .eq(ir
+            .refinements
+            .iter()
+            .map(|&(module, ty)| (module, std::ptr::from_ref(ty))))
+        && programs
+            .iter()
+            .enumerate()
+            .flat_map(|(module, p)| {
+                p.resources
+                    .iter()
+                    .map(move |t| (module, t.text, Some(t.offset)))
+            })
+            .eq(ir
+                .resources
+                .iter()
+                .map(|&(module, r)| (module, r.name, r.declaration)));
+    if !exact_declarations
+        || ir.functions.len() != programs.iter().map(|p| p.functions.len()).sum::<usize>()
+    {
+        return Err(project_error("declarations differ from admitted source"));
+    }
+    let mut matched = SourceMatch {
+        ir,
+        sites: Vec::new(),
+    };
+    for (resolved, (module, source)) in ir.functions.iter().zip(
+        programs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| p.functions.iter().map(move |f| (i, f))),
+    ) {
+        let c = &resolved.contract;
+        let parameters_match = c.parameters.len() == source.parameters.len()
+            && c.parameters.iter().zip(&source.parameters).all(
+                |((binding, spelling), (name, declared))| {
+                    binding.name == *name
+                        && spelling == declared
+                        && type_matches(binding.ty, *declared)
+                },
+            );
+        let effects_match = c.effects.len() == source.effects.len()
+            && c.effects
+                .iter()
+                .zip(&source.effects)
+                .all(|(&(token, effect), &declared)| {
+                    token == declared
+                        && Effect::resolve(declared).is_ok_and(|found| found == effect)
+                });
+        require(
+            c.module == module
+                && c.name == source.name
+                && c.exported == source.public
+                && c.result_spelling == source.result
+                && type_matches(c.result, source.result)
+                && parameters_match
+                && effects_match,
+            source.name,
+            "function contract differs from admitted source",
+        )?;
+        matched.block(&resolved.body, &source.body, module, source.name)?;
+    }
+    matched.sites.sort_unstable();
+    if matched.sites != ir.sites {
+        return Err(project_error("call evidence differs from admitted source"));
+    }
+    Ok(())
+}
+
+fn project_error(message: &str) -> Diagnostic {
+    Diagnostic(0, 1, format!("Council semantic replay: {message}").into())
+}
+
+fn type_matches(ty: Type<'_>, source: SignatureType<'_>) -> bool {
+    let name = source.name.text;
+    match (ty, source.borrow, source.inner.map(|inner| inner.text)) {
+        (Type::Integer(None), None, None) => name == "u16",
+        (Type::Integer(Some(r)), None, None) => r.name.text == name,
+        (Type::Bool, None, None) => name == "bool",
+        (Type::Secret, None, Some("u16")) | (Type::SecretBool, None, Some("bool")) => {
+            name == "Unseen"
+        }
+        (Type::Resource(r), None, Some("u16")) => name == "UnseenSource" && r == UNSEEN_WORD_SOURCE,
+        (Type::Resource(r), None, None) => r != UNSEEN_WORD_SOURCE && r.name == name,
+        (Type::Reference(r, actual), Some(expected), None) => actual == expected && r.name == name,
+        _ => false,
+    }
+}
+
+fn local_matches(resolved: Local<'_>, source: Token<'_>) -> bool {
+    resolved.site == source && resolved.declaration.name.text == source.text
+}
+
+struct SourceMatch<'ir, 'a> {
+    ir: &'ir TypedProject<'a>,
+    sites: Vec<(usize, usize, usize)>,
+}
+
+impl SourceMatch<'_, '_> {
+    fn block(
+        &mut self,
+        ir: &Body<'_>,
+        source: &Block<'_>,
+        module: usize,
+        function: Token<'_>,
+    ) -> Result<()> {
+        require(
+            ir.statements.len() == source.statements.len(),
+            function,
+            "statement list differs from admitted source",
+        )?;
+        for (instruction, statement) in ir.statements.iter().zip(&source.statements) {
+            match (instruction, statement) {
+                (
+                    Instruction::Bind(binding, term),
+                    Statement::Bind {
+                        name,
+                        value,
+                        mutable,
+                    },
+                ) if binding.name == *name && binding.writable == *mutable => {
+                    self.term(term, value, module, function)?
+                }
+                (Instruction::Close { site, handle }, Statement::Close(disk, name))
+                    if site == disk && local_matches(*handle, *name) => {}
+                _ => return require(false, function, "statement differs from admitted source"),
+            }
+        }
+        let (yes, no) = match (&ir.exit, &source.exit) {
+            (
+                End::Return {
+                    value,
+                    trusted: None,
+                },
+                Exit::Return(expr),
+            ) => return self.term(value, expr, module, function),
+            (
+                End::Return {
+                    value,
+                    trusted: Some(site),
+                },
+                Exit::Shadow(expected, expr),
+            ) if site == expected => return self.term(value, expr, module, function),
+            (
+                End::When { condition, yes, no },
+                Exit::When {
+                    condition: expr,
+                    yes: first,
+                    no: second,
+                },
+            ) => {
+                self.term(condition, expr, module, function)?;
+                ((yes, first), (no, second))
+            }
+            (
+                End::If {
+                    local,
+                    comparison,
+                    bound,
+                    yes,
+                    no,
+                },
+                Exit::If {
+                    name,
+                    op,
+                    bound: expected,
+                    yes: first,
+                    no: second,
+                },
+            ) if local_matches(*local, *name)
+                && bound == expected
+                && Comparison::resolve(*op)? == *comparison =>
+            {
+                ((yes, first), (no, second))
+            }
+            (
+                End::Open {
+                    site,
+                    permit,
+                    result,
+                    success,
+                    failure,
+                },
+                Exit::Open {
+                    name,
+                    disk,
+                    permit: key,
+                    success: first,
+                    failure: second,
+                },
+            ) if site == disk && local_matches(*permit, *key) && result.name == *name => {
+                ((success, first), (failure, second))
+            }
+            _ => {
+                return require(
+                    false,
+                    function,
+                    "branch or return differs from admitted source",
+                )
+            }
+        };
+        self.block(yes.0, yes.1, module, function)?;
+        self.block(no.0, no.1, module, function)
+    }
+
+    fn term(
+        &mut self,
+        ir: &Term<'_>,
+        source: &Expression<'_>,
+        module: usize,
+        function: Token<'_>,
+    ) -> Result<()> {
+        let site = source.site();
+        require(
+            ir.site == site,
+            site,
+            "expression location differs from admitted source",
+        )?;
+        match (&ir.kind, source) {
+            (TermKind::Word(value), Expression::Atom(word))
+                if word.kind == "number" && word.integer()? == u64::from(*value) => {}
+            (TermKind::Bool(value), Expression::Atom(flag))
+                if flag.boolean() && (flag.text == "true") == *value => {}
+            (TermKind::Read(local), Expression::Atom(name))
+                if name.kind == "identifier" && local_matches(*local, *name) => {}
+            (TermKind::Borrow(local, kind), Expression::Borrow(name, expected))
+                if kind == expected && local_matches(*local, *name) => {}
+            (TermKind::Acquire(inner), Expression::Acquire(_, operand)) => {
+                self.term(inner, operand, module, function)?
+            }
+            (TermKind::Wrap(inner), Expression::Call(None, name, args))
+                if name.text == "Unseen" =>
+            {
+                let [operand] = args.as_slice() else {
+                    return require(
+                        false,
+                        site,
+                        "constructor arity differs from admitted source",
+                    );
+                };
+                self.term(inner, operand, module, function)?;
+            }
+            (TermKind::Arithmetic(op, left, right), Expression::Binary(token, a, b))
+                if !token.comparison() && Arithmetic::resolve(*token)? == *op =>
+            {
+                self.term(left, a, module, function)?;
+                self.term(right, b, module, function)?;
+            }
+            (TermKind::Compare(op, left, right), Expression::Binary(token, a, b))
+                if token.comparison() && Comparison::resolve(*token)? == *op =>
+            {
+                self.term(left, a, module, function)?;
+                self.term(right, b, module, function)?;
+            }
+            (
+                TermKind::Call {
+                    target,
+                    kind,
+                    arguments,
+                },
+                Expression::Call(alias, name, args),
+            ) => {
+                let callee = &self.ir.functions[*target].contract;
+                let expected = match alias {
+                    Some(alias) => (*kind == CallKind::Imported)
+                        .then(|| self.ir.imports[module].get(alias.text).copied())
+                        .flatten(),
+                    None => (*kind == CallKind::Local).then_some(module),
+                };
+                require(
+                    expected == Some(callee.module)
+                        && name.text == callee.name.text
+                        && arguments.len() == args.len(),
+                    site,
+                    "call operands differ from admitted source",
+                )?;
+                self.sites
+                    .push((site.offset, function.offset, callee.name.offset));
+                for (term, source) in arguments.iter().zip(args) {
+                    self.term(term, source, module, function)?;
+                }
+            }
+            _ => return require(false, site, "expression differs from admitted source"),
+        }
+        Ok(())
+    }
+}

@@ -235,4 +235,20 @@ Proof.
   induction left as [|term rest IH]; intros right; cbn [polynomial_product polynomial_value]; [ring |].
   rewrite polynomial_value_append, distributed_monomial_value, IH. ring.
 Qed.
+
+Lemma scaled_polynomial_value : forall terms scale,
+  polynomial_value (map (fun term => (scale * fst term, snd term)) terms) =
+  scale * polynomial_value terms.
+Proof.
+  induction terms as [|term rest IH]; intros scale; cbn [map polynomial_value]; [ring |].
+  rewrite IH. unfold monomial_value. cbn [fst snd]. ring.
+Qed.
 End PolynomialIdentities.
+
+Lemma exact_checked_word_quotient : forall quotient divisor result,
+  computes divide (quotient * divisor) divisor result -> result = quotient.
+Proof. intros quotient divisor result [nonzero ->]. now apply Nat.div_mul. Qed.
+
+Lemma exact_checked_word_remainder : forall quotient divisor result,
+  computes remainder (quotient * divisor) divisor result -> result = 0.
+Proof. intros quotient divisor result [nonzero ->]. now apply Nat.mod_mul. Qed.

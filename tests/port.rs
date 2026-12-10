@@ -1223,6 +1223,20 @@ fn independently_rechecks_call_evidence_against_captured_modules() {
             .success()
     };
     assert!(replay(&record));
+    let mut claimed = record.clone();
+    claimed["outcome"] = serde_json::json!("complete-semantic-verification");
+    claimed["numeric_replay"] = serde_json::json!({"proved": ["entire project"]});
+    fs::write(&cert, serde_json::to_vec(&claimed).unwrap()).unwrap();
+    let replayed = Command::new(forge)
+        .args(["--json", "verify-calls"])
+        .arg(&entry)
+        .arg(&cert)
+        .output()
+        .unwrap();
+    assert!(replayed.status.success());
+    let scoped: serde_json::Value = serde_json::from_slice(&replayed.stdout).unwrap();
+    assert_eq!(scoped["outcome"], "call-bounds-verified");
+    assert!(scoped.get("numeric_replay").is_none());
     let mut changed = record.clone();
     changed["call_evidence"]["sites"] = serde_json::json!([]);
     assert!(!replay(&changed));
@@ -2167,6 +2181,12 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         }
         function quotient_identity(n:Small) -> Zero {
             return ((n * 2) / 2) - n
+        }
+        function exact_remainder(n:Small) -> Zero {
+            return (n * 3) % 3
+        }
+        function rounded_remainder(n:u16) -> Small {
+            return n - 3 * (n / 3)
         }";
     let dir = std::env::temp_dir().join(format!("forge-numeric-replay-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -2248,11 +2268,226 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
     assert!(covers("proved", "distributed(a", "- ((a", "arithmetic"));
     assert!(covers("proved", "distributed(a", "- ((a", "return"));
     assert!(covers("proved", "distributed_shift(a", "- (((a", "return"));
+    assert!(covers("proved", "quotient_identity(n", "- n", "return"));
+    assert!(covers("proved", "exact_remainder(n", "% 3", "return"));
     assert!(covers(
         "forge_checked",
-        "quotient_identity(n",
-        "- n",
+        "rounded_remainder(n",
+        "- 3",
         "arithmetic"
     ));
     assert_eq!(numeric["trusted_returns"], serde_json::json!([]));
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn native_build_rejects_a_source_proof_outside_the_independent_native_rules() {
+    let dir = std::env::temp_dir().join(format!("forge-native-solver-only-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let image = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&entry, "function remainder(n:u16) -> u16 { return n - 3 * (n / 3) } function main() -> u16 { return 1 }").unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+    let checked = Command::new(binary)
+        .arg("check")
+        .arg(&entry)
+        .output()
+        .unwrap();
+    let built = Command::new(binary)
+        .arg("build")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    let published = image.exists();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let diagnostic = String::from_utf8_lossy(&built.stderr);
+    assert!(!built.status.success() && !published, "{diagnostic}");
+    assert!(
+        diagnostic.contains("cannot prove public arithmetic"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn native_functions_verify_universally_and_reject_single_result_preserving_mutations() {
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("forge-universal-native-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let mutated = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
+    let source = "\
+type Small = u16 where itself <= 1000
+type SafeInput = u16 where itself <= 65534
+
+function increment(n: SafeInput) -> u16 {
+    return n + 1
+}
+
+function classify(n: u16, flag: bool) -> SafeInput {
+    if flag {
+        if n >= 100 {
+            return n - 100
+        } else {
+            return n + 1
+        }
+    } else {
+        return n / 2
+    }
+}
+
+function sum7(a: Small, b: Small, c: Small, d: Small, e: Small, f: Small, g: Small) -> u16 {
+    return a + b + c + d + e + f + g
+}
+
+function main() -> u16 {
+    bind s to sum7(1, 2, 3, 4, 5, 6, 7)
+    bind c to classify(s, true)
+    return increment(c)
+}
+";
+    fs::write(&entry, source).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+
+    let built = Command::new(binary)
+        .args(["--json", "build"])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let build_record: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    assert_eq!(build_record["verification"], "closed-public-machine");
+
+    // Execute the built native binary and verify stdout.
+    let ran = Command::new(&image).output().unwrap();
+    assert!(ran.status.success());
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "30");
+
+    // Standalone `forge --json verify` (no source, no Z3, no execution).
+    let verified = Command::new(binary)
+        .args(["--json", "verify"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(receipt["outcome"], "closed-public-machine-verified");
+    assert_eq!(receipt["result"], 30);
+    assert_eq!(receipt["native_functions"], 4);
+    assert_eq!(receipt["function_correspondence"], "universal-symbolic-v1");
+    assert_eq!(
+        receipt["abi"],
+        if cfg!(windows) {
+            "microsoft-x64"
+        } else {
+            "system-v-amd64"
+        }
+    );
+    assert_eq!(
+        receipt["verification_coverage"]["source_correspondence"],
+        false
+    );
+    assert!(receipt["semantic_sha256"].as_str().unwrap().len() == 64);
+
+    // Source-assisted `forge --json verify <exe> --source <file.mai>`.
+    let with_source = Command::new(binary)
+        .args(["--json", "verify"])
+        .arg(&image)
+        .arg("--source")
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert!(
+        with_source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_source.stderr)
+    );
+    let source_receipt: serde_json::Value = serde_json::from_slice(&with_source.stdout).unwrap();
+    assert_eq!(
+        source_receipt["source_correspondence"],
+        "resolved-public-project-v2"
+    );
+    assert_eq!(
+        source_receipt["verification_coverage"]["source_correspondence"],
+        true
+    );
+
+    // Adversarial mutation: flip `>=` (0x93) to `>` (0x97) inside `classify`'s
+    // native x86-64 code and recompute the Inscription SHA-256 footer.
+    // `main()` still returns 30 because 28 >= 100 and 28 > 100 are both false,
+    // yet standalone `forge verify` MUST reject the mutated executable!
+    let original = fs::read(&image).unwrap();
+    let rehash = |mut bytes: Vec<u8>| -> Vec<u8> {
+        let end = bytes.len() - 32;
+        let digest = Sha256::digest(&bytes[..end]);
+        bytes[end..].copy_from_slice(&digest);
+        bytes
+    };
+
+    let code_start = if cfg!(windows) { 0x400 } else { 0x2000 };
+    let mut cmp_mut = original.clone();
+    let pos = cmp_mut[code_start..]
+        .windows(4)
+        .position(|w| w == [0x39, 0xc8, 0x0f, 0x93])
+        .expect("CMP+SETGE in classify");
+    cmp_mut[code_start + pos + 3] = 0x97;
+    fs::write(&mutated, rehash(cmp_mut)).unwrap();
+    let rejected = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    assert!(
+        !rejected.status.success(),
+        "forge verify must reject single-result-preserving helper mutation"
+    );
+
+    // Adversarial evidence mutation: corrupt semantic_digest and rehash footer.
+    let footer_start = original.len() - 56;
+    let img_len = u64::from_le_bytes(
+        original[footer_start + 16..footer_start + 24]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let proof_start = img_len.next_multiple_of(4096);
+    let mut digest_mut = original.clone();
+    digest_mut[proof_start + 32] ^= 0xff;
+    fs::write(&mutated, rehash(digest_mut)).unwrap();
+    let rejected_digest = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    assert!(!rejected_digest.status.success());
+
+    // Stripped Inscription must fail verification.
+    fs::write(&mutated, &original[..img_len]).unwrap();
+    let stripped = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    assert!(!stripped.status.success());
+
+    fs::remove_dir_all(dir).unwrap();
 }
