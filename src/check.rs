@@ -95,13 +95,32 @@ pub(crate) use evidence::verify_call_record;
 mod flow;
 pub mod native;
 mod typed;
+use typed::{BindingDecl, Body, Contract, End, Instruction, Local, Term, TermKind, TypedFunction};
 
-struct TypedFunction<'a> {
-    module: usize,
-    syntax: &'a Function<'a>,
-    result: Type<'a>,
-    parameters: Vec<Type<'a>>,
-    entry: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    Console,
+    Disk,
+    Network,
+    Clock,
+    Random,
+    Env,
+    Shadow,
+}
+
+impl Effect {
+    fn resolve(site: Token<'_>) -> Result<Self, Diagnostic> {
+        Ok(match site.text {
+            "Console" => Self::Console,
+            "Disk" => Self::Disk,
+            "Network" => Self::Network,
+            "Clock" => Self::Clock,
+            "Random" => Self::Random,
+            "Env" => Self::Env,
+            "Shadow" => Self::Shadow,
+            _ => return Err(site.error("unknown capability")),
+        })
+    }
 }
 
 pub struct VerifiedProject<'a> {
@@ -113,9 +132,9 @@ pub struct VerifiedProject<'a> {
 impl<'a> VerifiedProject<'a> {
     pub fn return_flows(&self) -> serde_json::Value {
         self.typed.functions.iter().map(|f| {
-            let id = f.syntax.name.offset;
+            let id = f.contract.name.offset;
             let origins = self.flows[&id];
-            (id.to_string(), serde_json::json!({"secret":matches!(f.result, Type::Secret | Type::SecretBool),
+            (id.to_string(), serde_json::json!({"secret":f.contract.result.protected(),
                 "may_depend_on_arguments":origins.arguments,"may_depend_on_external_state":origins.external,
                 "may_depend_on_trusted_refinement":origins.assumption}))
         }).collect()
@@ -163,20 +182,19 @@ pub fn check<'a>(
             }
         }
     }
-    let typed = typed::TypedProject::resolve(programs, imports)?;
+    let typed = typed::TypedProject::resolve(programs, imports, project.source_digest())?;
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
     let checker = Checker { typed: &typed };
     for function in &typed.functions {
-        let f = function.syntax;
         let mut state = State {
             budget: budget.clone(),
             ..State::default()
         };
-        for ((name, ty), parameter) in f.parameters.iter().zip(&function.parameters) {
-            let value = state.fresh(*name, *parameter);
-            state.bind(*name, value, ty.borrow == Some(BorrowKind::Exclusive))?;
+        for &(declaration, _) in &function.contract.parameters {
+            let value = state.fresh(declaration.name, declaration.ty);
+            state.bind(declaration, value)?;
         }
-        checker.block(function, &f.body, state)?;
+        checker.block(&function.contract, &function.body, state)?;
     }
     let flows = flow::summaries(&typed);
     Ok(VerifiedProject {
@@ -399,16 +417,6 @@ fn collect<'a>(
         if functions.insert(f.name.text, f).is_some() {
             return Err(f.name.error("duplicate function"));
         }
-        let mut effects = HashSet::new();
-        for effect in &f.effects {
-            match effect.text {
-                "Disk" | "Network" | "Console" | "Clock" | "Random" | "Env" | "Shadow" => (),
-                _ => return Err(effect.error("unknown capability")),
-            }
-            if !effects.insert(effect.text) {
-                return Err(effect.error("duplicate capability"));
-            }
-        }
     }
     Ok(Module {
         types,
@@ -427,7 +435,29 @@ enum Value<'a> {
     Reference(Resource<'a>, BorrowKind),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ownership {
+    Copy,
+    Affine,
+    Linear,
+}
+
 impl Type<'_> {
+    fn protected(self) -> bool {
+        matches!(self, Self::Secret | Self::SecretBool)
+    }
+
+    fn ownership(self) -> Ownership {
+        match self {
+            Self::Integer(_) | Self::Bool | Self::Reference(_, BorrowKind::Shared) => {
+                Ownership::Copy
+            }
+            Self::Reference(_, BorrowKind::Exclusive) | Self::Secret | Self::SecretBool => {
+                Ownership::Affine
+            }
+            Self::Resource(_) => Ownership::Linear,
+        }
+    }
     fn contract_error(
         &self,
         site: Token<'_>,
@@ -525,10 +555,9 @@ impl<'a> Value<'a> {
 
 #[derive(Clone)]
 struct Binding<'a> {
-    name: Token<'a>,
+    declaration: BindingDecl<'a>,
     value: Value<'a>,
     moved: bool,
-    mutable: bool,
 }
 
 #[derive(Clone, Default)]
@@ -565,16 +594,19 @@ impl<'a> State<'a> {
         }
     }
 
-    fn bind(&mut self, name: Token<'a>, value: Value<'a>, mutable: bool) -> Result<(), Diagnostic> {
+    fn bind(&mut self, declaration: BindingDecl<'a>, value: Value<'a>) -> Result<(), Diagnostic> {
+        let name = declaration.name;
+        if value.base_type().base_mismatch(declaration.ty).is_some() {
+            return Err(name.error("evaluated value disagrees with resolved binding type"));
+        }
         if self
             .locals
             .insert(
                 name.offset,
                 Binding {
-                    name,
+                    declaration,
                     value,
                     moved: false,
-                    mutable,
                 },
             )
             .is_some()
@@ -584,92 +616,82 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    fn take(&mut self, t: Token<'_>, id: usize) -> Result<Value<'a>, Diagnostic> {
+    fn take(&mut self, local: Local<'_>) -> Result<Value<'a>, Diagnostic> {
+        let site = local.site;
+        let id = local.declaration.name.offset;
         let binding = self
             .locals
             .get_mut(&id)
-            .ok_or_else(|| t.error("unknown parameter or local"))?;
+            .ok_or_else(|| site.error("unknown parameter or local"))?;
         if binding.moved {
-            if matches!(binding.value, Value::Secret | Value::SecretBool) {
-                return Err(t.property(
-                    "F1201",
-                    "ownership",
-                    format!("secret '{}' already moved", t.text),
-                ));
-            }
-            return Err(t.property(
+            let kind = if binding.declaration.ty.protected() {
+                "secret"
+            } else {
+                "resource"
+            };
+            return Err(site.property(
                 "F1201",
                 "ownership",
-                format!("resource '{}' already moved", t.text),
+                format!("{kind} '{}' already moved", site.text),
             ));
         }
-        let moves = matches!(
-            binding.value,
-            Value::Resource(_)
-                | Value::Reference(_, BorrowKind::Exclusive)
-                | Value::Secret
-                | Value::SecretBool
-        );
-        if moves && self.loans.iter().any(|(id, _)| *id == binding.name.offset) {
-            return Err(t.property(
+        let moves = binding.declaration.ty.ownership() != Ownership::Copy;
+        if moves && self.loans.iter().any(|(owner, _)| *owner == id) {
+            return Err(site.property(
                 "F1202",
                 "borrow",
-                format!("cannot move '{}' while it is borrowed", t.text),
+                format!("cannot move '{}' while it is borrowed", site.text),
             ));
         }
         binding.moved = moves;
         Ok(binding.value.clone())
     }
 
-    fn borrow(
-        &mut self,
-        t: Token<'_>,
-        kind: BorrowKind,
-        id: usize,
-    ) -> Result<Value<'a>, Diagnostic> {
+    fn borrow(&mut self, local: Local<'_>, kind: BorrowKind) -> Result<Value<'a>, Diagnostic> {
+        let site = local.site;
+        let id = local.declaration.name.offset;
         let binding = self
             .locals
             .get(&id)
-            .ok_or_else(|| t.error("unknown parameter or local"))?;
-        if matches!(binding.value, Value::Secret | Value::SecretBool) {
-            return Err(t.error("secret values cannot be borrowed in this prototype"));
-        }
+            .ok_or_else(|| site.error("unknown parameter or local"))?;
         if binding.moved {
-            return Err(t.property(
+            return Err(site.property(
                 "F1201",
                 "ownership",
-                format!("resource '{}' already moved", t.text),
+                format!("resource '{}' already moved", site.text),
             ));
         }
-        let name = match binding.value {
-            Value::Resource(name) | Value::Reference(name, BorrowKind::Exclusive) => name,
-            Value::Reference(name, BorrowKind::Shared) if kind == BorrowKind::Shared => name,
-            Value::Reference(_, BorrowKind::Shared) => {
-                return Err(t.error("a shared reference cannot grant exclusive access"))
+        let resource = match binding.declaration.ty {
+            Type::Resource(name) | Type::Reference(name, BorrowKind::Exclusive) => name,
+            Type::Reference(name, BorrowKind::Shared) if kind == BorrowKind::Shared => name,
+            Type::Reference(_, BorrowKind::Shared) => {
+                return Err(site.error("a shared reference cannot grant exclusive access"))
             }
-            Value::Integer(_) | Value::Bool(_) => {
-                return Err(t.error("borrowing currently requires a linear resource"))
+            Type::Integer(_) | Type::Bool => {
+                return Err(site.error("borrowing currently requires a linear resource"))
             }
-            Value::Secret | Value::SecretBool => unreachable!("secret borrow rejected above"),
+            Type::Secret | Type::SecretBool => {
+                return Err(site.error("secret values cannot be borrowed in this prototype"))
+            }
         };
-        if kind == BorrowKind::Exclusive && !binding.mutable {
+        if kind == BorrowKind::Exclusive && !binding.declaration.writable {
             return Err(
-                t.error("lend requires a mutable local declared with start or a lend parameter")
+                site.error("lend requires a mutable local declared with start or a lend parameter")
             );
         }
-        if self.loans.iter().any(|(id, active)| {
-            *id == binding.name.offset
-                && (*active == BorrowKind::Exclusive || kind == BorrowKind::Exclusive)
+        if self.loans.iter().any(|(owner, active)| {
+            *owner == id && (*active == BorrowKind::Exclusive || kind == BorrowKind::Exclusive)
         }) {
-            return Err(t.property(
+            return Err(site.property(
                 "F1202",
                 "borrow",
-                format!("conflicting borrow of '{}'", t.text),
+                format!("conflicting borrow of '{}'", site.text),
             ));
         }
-        self.loans.push((binding.name.offset, kind));
-        Ok(Value::Reference(name, kind))
+        self.loans.push((id, kind));
+        Ok(Value::Reference(resource, kind))
     }
+
     fn violation(
         &self,
         value: &Value<'_>,
@@ -775,257 +797,252 @@ struct Checker<'a, 'r> {
 impl<'a> Checker<'a, '_> {
     fn block(
         &self,
-        function: &TypedFunction<'a>,
-        block: &Block<'a>,
+        function: &Contract<'a>,
+        block: &Body<'a>,
         mut state: State<'a>,
     ) -> Result<(), Diagnostic> {
-        let f = function.syntax;
         for statement in &block.statements {
             match statement {
-                Statement::Bind {
-                    name,
-                    value,
-                    mutable,
-                } => {
-                    let evaluated = self.eval(f, value, &mut state)?;
-                    check_literal(value)?;
-                    state.bind(*name, evaluated, *mutable)?;
+                Instruction::Bind(declaration, value) => {
+                    let evaluated = self.eval(function, value, &mut state)?;
+                    state.bind(*declaration, evaluated)?;
                 }
-                Statement::Close(disk, handle) => {
-                    require_disk(f, *disk, "Disk.close")?;
-                    if !matches!(state.take(*handle, self.typed.symbols[&handle.offset])?, Value::Resource(resource) if resource == FILE_HANDLE)
+                Instruction::Close { site, handle } => {
+                    require_disk(function, *site, "Disk.close")?;
+                    if !matches!(state.take(*handle)?, Value::Resource(resource) if resource == FILE_HANDLE)
                     {
-                        return Err(handle.error("Disk.close requires an owned FileHandle"));
+                        return Err(handle.site.error("Disk.close requires an owned FileHandle"));
                     }
                 }
             }
         }
-        match &block.exit {
-            Exit::Open {
-                name,
-                disk,
+        let (guard, yes, no) = match &block.exit {
+            End::Open {
+                site,
                 permit,
+                result,
                 success,
                 failure,
             } => {
-                require_disk(f, *disk, "Disk.open")?;
-                if !matches!(state.take(*permit, self.typed.symbols[&permit.offset])?, Value::Reference(resource, BorrowKind::Shared) if resource == FILE_READ)
+                require_disk(function, *site, "Disk.open")?;
+                if !matches!(state.take(*permit)?, Value::Reference(resource, BorrowKind::Shared) if resource == FILE_READ)
                 {
-                    return Err(permit.property(
+                    return Err(permit.site.property(
                         "F1402",
                         "authority",
                         "Disk.open requires a shared FileRead authority for the target file",
                     ));
                 }
                 let mut opened = state.clone();
-                opened.bind(*name, Value::Resource(FILE_HANDLE), false)?;
+                opened.bind(*result, Value::Resource(FILE_HANDLE))?;
                 self.block(function, success, opened)?;
-                self.block(function, failure, state)
+                return self.block(function, failure, state);
             }
-            Exit::When { condition, yes, no } => {
-                let Value::Bool(guard) = self.eval(f, condition, &mut state)? else {
-                    return Err(condition.site().error("guard requires a public bool"));
+            End::When { condition, yes, no } => {
+                let Value::Bool(guard) = self.eval(function, condition, &mut state)? else {
+                    return Err(condition.site.error("guard requires a public bool"));
                 };
-                let mut then_state = state.clone();
-                then_state.facts.push_str(&format!("(assert {guard})\n"));
-                self.block(function, yes, then_state)?;
-                state.facts.push_str(&format!("(assert (not {guard}))\n"));
-                self.block(function, no, state)
+                (guard, yes, no)
             }
-            Exit::If {
-                name,
-                op,
+            End::If {
+                local,
+                comparison,
                 bound,
                 yes,
                 no,
             } => {
-                let b = state
-                    .locals
-                    .get(&self.typed.symbols[&name.offset])
-                    .ok_or_else(|| name.error("unknown guard variable"))?;
-                if matches!(b.value, Value::Secret) {
-                    return Err(name.property(
-                        "F1301",
-                        "confidentiality",
-                        "secret values cannot control a branch",
-                    ));
-                }
-                let Value::Integer(term) = &b.value else {
-                    return Err(name.error("guard requires an integer"));
+                let Some(Binding {
+                    value: Value::Integer(term),
+                    ..
+                }) = state.locals.get(&local.declaration.name.offset)
+                else {
+                    return Err(local.site.error("guard requires an integer"));
                 };
-
-                let cmp = self.typed.comparisons[&op.offset].smt();
-                let guard = format!("({cmp} {term} {bound})");
-                let mut then_state = state.clone();
-                then_state.facts.push_str(&format!("(assert {guard})\n"));
-                self.block(function, yes, then_state)?;
-                state.facts.push_str(&format!("(assert (not {guard}))\n"));
-                self.block(function, no, state)
+                (format!("({} {term} {bound})", comparison.smt()), yes, no)
             }
-            Exit::Return(expr) | Exit::Shadow(_, expr) => {
-                let t = expr.site();
-                let value = self.eval(f, expr, &mut state)?;
-                if let Some(b) = state
+            End::Return { value, trusted } => {
+                let site = value.site;
+                let value = self.eval(function, value, &mut state)?;
+                if let Some(binding) = state
                     .locals
                     .values()
-                    .filter(|b| matches!(b.value, Value::Resource(_)) && !b.moved)
-                    .min_by_key(|b| b.name.offset)
+                    .filter(|b| b.declaration.ty.ownership() == Ownership::Linear && !b.moved)
+                    .min_by_key(|b| b.declaration.name.offset)
                 {
-                    return Err(b.name.error(format!(
+                    let name = binding.declaration.name;
+                    return Err(name.error(format!(
                         "resource '{}' leaves scope without a move",
-                        b.name.text
+                        name.text
                     )));
                 }
                 let mut target = function.result;
-                if matches!(block.exit, Exit::Shadow(..)) && matches!(target, Type::Integer(_)) {
+                if trusted.is_some() && matches!(target, Type::Integer(_)) {
                     target = Type::Integer(None);
                 }
-                if let Some(reason) = state.violation(&value, target, t)? {
-                    return Err(value.base_type().contract_error(t, target, format!("cannot return '{}': {reason}\nhelp: return a value satisfying the declared result type '{}'",f.result,f.result), f.result));
+                if let Some(reason) = state.violation(&value, target, site)? {
+                    let result = function.result_spelling;
+                    return Err(value.base_type().contract_error(
+                        site,
+                        target,
+                        format!(
+                            "cannot return '{result}': {reason}
+help: return a value satisfying the declared result type '{result}'"
+                        ),
+                        result,
+                    ));
                 }
-                Ok(())
+                return Ok(());
             }
-        }
+        };
+        let mut then_state = state.clone();
+        then_state.facts.push_str(&format!(
+            "(assert {guard})
+"
+        ));
+        self.block(function, yes, then_state)?;
+        state.facts.push_str(&format!(
+            "(assert (not {guard}))
+"
+        ));
+        self.block(function, no, state)
     }
+
     fn eval(
         &self,
-        f: &Function<'a>,
-        expr: &Expression<'a>,
+        function: &Contract<'a>,
+        expr: &Term<'a>,
         state: &mut State<'a>,
     ) -> Result<Value<'a>, Diagnostic> {
-        match expr {
-            Expression::Atom(t) if t.boolean() => Ok(Value::Bool(t.text.to_owned())),
-            Expression::Atom(t) if t.kind == "number" => {
-                Ok(Value::Integer(t.integer()?.to_string()))
-            }
-            Expression::Atom(t) => state.take(*t, self.typed.symbols[&t.offset]),
-            Expression::Acquire(t, arg) => {
-                let source = self.eval(f, arg, state)?;
-                if !matches!(source, Value::Resource(r) if r==UNSEEN_WORD_SOURCE) {
-                    return Err(t.error("UnseenSource.read requires an owned UnseenSource<u16>"));
+        let site = expr.site;
+        match &expr.kind {
+            TermKind::Bool(value) => Ok(Value::Bool(value.to_string())),
+            TermKind::Word(value) => Ok(Value::Integer(value.to_string())),
+            TermKind::Read(local) => state.take(*local),
+            TermKind::Acquire(arg) => {
+                let source = self.eval(function, arg, state)?;
+                if !matches!(source, Value::Resource(r) if r == UNSEEN_WORD_SOURCE) {
+                    return Err(site.error("UnseenSource.read requires an owned UnseenSource<u16>"));
                 }
                 Ok(Value::Secret)
             }
-            Expression::Borrow(t, _) => {
-                Err(t.error("pass an explicit borrow directly as a function argument"))
+            TermKind::Borrow(..) => {
+                Err(site.error("pass an explicit borrow directly as a function argument"))
             }
-            Expression::Call(None, t, args) if t.text == "Unseen" => {
-                let [arg] = args.as_slice() else {
-                    return Err(t.error("Unseen expects one u16 argument"));
-                };
-                let value = self.eval(f, arg, state)?;
+            TermKind::Wrap(arg) => {
+                let value = self.eval(function, arg, state)?;
                 if matches!(value, Value::Bool(_)) {
                     return Ok(Value::SecretBool);
                 }
-                if let Some(reason) = state.violation(&value, Type::Integer(None), arg.site())? {
+                if let Some(reason) = state.violation(&value, Type::Integer(None), arg.site)? {
                     return Err(arg
-                        .site()
+                        .site
                         .error(format!("cannot wrap as Unseen<u16>: {reason}")));
                 }
                 Ok(Value::Secret)
             }
-            Expression::Call(_, t, args) => {
-                let signature = &self.typed.functions[self.typed.calls[&t.offset]];
-                let callee = signature.syntax;
-                if args.len() != callee.parameters.len() {
-                    return Err(t.error(format!(
-                        "expected {} arguments, got {}",
-                        callee.parameters.len(),
-                        args.len()
-                    )));
-                }
-                for effect in &callee.effects {
-                    if !f.effects.iter().any(|e| e.text == effect.text) {
-                        return Err(t.property("F1401","effect",format!(
-                            "calling '{}' requires capability '{}' in '{}'\nhelp: use a callee whose effects fit the caller's contract",
-                            callee.name.text, effect.text, f.name.text
-                        )));
+            TermKind::Call {
+                target, arguments, ..
+            } => {
+                let callee = &self.typed.functions[*target].contract;
+                for &(declaration, effect) in &callee.effects {
+                    if !function.allows(effect) {
+                        return Err(site.property(
+                            "F1401",
+                            "effect",
+                            format!(
+                                "calling '{}' requires capability '{}' in '{}'
+help: use a callee whose effects fit the caller's contract",
+                                callee.name.text, declaration.text, function.name.text
+                            ),
+                        ));
                     }
                 }
                 let outer_loans = state.loans.len();
-                for ((arg, (name, ty)), parameter) in args
-                    .iter()
-                    .zip(&callee.parameters)
-                    .zip(&signature.parameters)
-                {
-                    let v = match arg {
-                        Expression::Borrow(owner, kind) => {
-                            state.borrow(*owner, *kind, self.typed.symbols[&owner.offset])?
-                        }
-                        _ => self.eval(f, arg, state)?,
+                for (arg, &(parameter, spelling)) in arguments.iter().zip(&callee.parameters) {
+                    let value = match arg.kind {
+                        TermKind::Borrow(owner, kind) => state.borrow(owner, kind)?,
+                        _ => self.eval(function, arg, state)?,
                     };
-                    if let Some(reason) = state.violation(&v, *parameter, arg.site())? {
-                        return Err(v.base_type().contract_error(
-                            arg.site(),
-                            *parameter,
-                            format!("argument '{}' requires '{}': {reason}", name.text, ty),
-                            *ty,
+                    if let Some(reason) = state.violation(&value, parameter.ty, arg.site)? {
+                        return Err(value.base_type().contract_error(
+                            arg.site,
+                            parameter.ty,
+                            format!(
+                                "argument '{}' requires '{spelling}': {reason}",
+                                parameter.name.text
+                            ),
+                            spelling,
                         ));
                     }
                 }
                 state.loans.truncate(outer_loans);
-                Ok(state.fresh(*t, self.typed.types[&t.offset]))
+                Ok(state.fresh(site, callee.result))
             }
-            Expression::Binary(op, left, right) if op.comparison() => {
-                let lhs = self.eval(f, left, state)?;
-                let rhs = self.eval(f, right, state)?;
-                if matches!(self.typed.types[&op.offset], Type::SecretBool) {
+            TermKind::Compare(comparison, left, right) => {
+                let lhs = self.eval(function, left, state)?;
+                let rhs = self.eval(function, right, state)?;
+                if expr.ty.protected() {
                     return Ok(Value::SecretBool);
                 }
                 let (a, b) = match (&lhs, &rhs) {
                     (Value::Bool(a), Value::Bool(b)) | (Value::Integer(a), Value::Integer(b)) => {
                         (a, b)
                     }
-                    _ => return Err(op.error("incompatible comparison operands")),
+                    _ => return Err(site.error("incompatible comparison operands")),
                 };
-                let cmp = self.typed.comparisons[&op.offset].smt();
-                // Bind each result once to keep nested/reused Boolean expressions bounded.
-                let var = format!("v{}", op.offset);
+                let cmp = comparison.smt();
+                let var = format!("v{}", site.offset);
                 state.facts.push_str(&format!(
-                    "(declare-const {var} Bool)\n(assert (= {var} ({cmp} {a} {b})))\n"
+                    "(declare-const {var} Bool)
+(assert (= {var} ({cmp} {a} {b})))
+"
                 ));
                 Ok(Value::Bool(var))
             }
-            Expression::Binary(op, left, right) => {
-                check_literal(left)?;
-                check_literal(right)?;
-                let lhs = self.eval(f, left, state)?;
-                let rhs = self.eval(f, right, state)?;
-                let a = lhs.integer(left.site())?;
-                let b = rhs.integer(right.site())?;
-                let operator = self.typed.arithmetic[&op.offset].smt();
+            TermKind::Arithmetic(operation, left, right) => {
+                use native::Arithmetic::*;
+                let lhs = self.eval(function, left, state)?;
+                let rhs = self.eval(function, right, state)?;
+                let a = lhs.integer(left.site)?;
+                let b = rhs.integer(right.site)?;
+                let operator = operation.smt();
                 let term = format!("({operator} {a} {b})");
                 let mut required = solver::domain(None, &term);
-                if matches!(op.text, "/" | "%") {
+                if matches!(operation, Divide | Remainder) {
                     required = format!("(and (distinct {b} 0) {required})");
                 }
-                let query=crate::budget::smt(format_args!("{}(define-fun a () Int {a})\n(define-fun b () Int {b})\n(assert (not {required}))",state.facts)).map_err(|e|op.property("F1502","resource-limit",e))?;
+                let query = crate::budget::smt(format_args!(
+                    "{}(define-fun a () Int {a})
+(define-fun b () Int {b})
+(assert (not {required}))",
+                    state.facts
+                ))
+                .map_err(|e| site.property("F1502", "resource-limit", e))?;
                 if let Some(values) = solver::model(&state.budget, &query, &["a", "b"])
-                    .map_err(|e| op.property("F1103", "solver", e))?
+                    .map_err(|e| site.property("F1103", "solver", e))?
                 {
                     let (a, b) = (values[0], values[1]);
                     if a > 65535 || b > 65535 {
-                        return Err(op.error("inconsistent operand in Z3 model"));
+                        return Err(site.error("inconsistent operand in Z3 model"));
                     }
-                    let reason = match op.text {
-                        "/" | "%" if b == 0 => Some("divisor is zero".into()),
-                        "-" if a < b => Some(format!("{a} - {b} is below zero")),
-                        "+" => failure(None, a + b),
-                        "*" => failure(None, a * b),
+                    let reason = match operation {
+                        Divide | Remainder if b == 0 => Some("divisor is zero".into()),
+                        Subtract if a < b => Some(format!("{a} - {b} is below zero")),
+                        Add => failure(None, a + b),
+                        Multiply => failure(None, a * b),
                         _ => None,
                     }
                     .ok_or_else(|| {
-                        op.error("Z3 returned an inconsistent arithmetic counterexample")
+                        site.error("Z3 returned an inconsistent arithmetic counterexample")
                     })?;
-                    return Err(op.property(
-                        "F1102",
-                        "arithmetic",
-                        format!("{a} {} {b}; {reason}", op.text),
-                    ).evidence(serde_json::json!({"counterexample":{"left":a,"operator":op.text,"right":b}})));
+                    return Err(site.property("F1102", "arithmetic", format!("{a} {} {b}; {reason}", site.text))
+                        .evidence(serde_json::json!({"counterexample":{"left":a,"operator":site.text,"right":b}})));
                 }
-                let var = format!("v{}", op.offset);
+                let var = format!("v{}", site.offset);
                 state.facts.push_str(&format!(
-                    "(declare-const {var} Int)\n(assert (= {var} {term}))\n"
+                    "(declare-const {var} Int)
+(assert (= {var} {term}))
+"
                 ));
                 Ok(Value::Integer(var))
             }
@@ -1033,8 +1050,8 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-fn require_disk(f: &Function<'_>, site: Token<'_>, operation: &str) -> Result<(), Diagnostic> {
-    if f.effects.iter().any(|effect| effect.text == "Disk") {
+fn require_disk(f: &Contract<'_>, site: Token<'_>, operation: &str) -> Result<(), Diagnostic> {
+    if f.allows(Effect::Disk) {
         Ok(())
     } else {
         Err(site.property(

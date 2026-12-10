@@ -205,7 +205,6 @@ fn pe() -> Vec<u8> {
 /// no imports, relocations, spills or application-selected addresses.
 pub(crate) fn credential(
     plan: &crate::check::native::CredentialEntry,
-    source_digest: [u8; 32],
     windows: bool,
 ) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
@@ -236,7 +235,7 @@ pub(crate) fn credential(
     let length = image.len() as u64;
     image.resize(image.len().next_multiple_of(4096), 0);
     image.extend(b"MAIHOST\x03\x01\x02\x03\x04");
-    image.extend(source_digest);
+    image.extend(plan.source_digest());
     image.extend(storage);
     image.extend(plan.steps().iter().map(|step| step.evidence()));
     image.extend(b"MAIINSCR");
@@ -263,7 +262,7 @@ mod tests {
         let project = AdmittedProject::untrusted_fixture(&programs, &imports).unwrap();
         let plan = check::check(&project).unwrap().credential_entry().unwrap();
         for windows in [false, true] {
-            let image = credential(&plan, [0; 32], windows).unwrap();
+            let image = credential(&plan, windows).unwrap();
             let (claim, _) = council::credential::replay_read_discard(&image).unwrap();
             let start = claim.entry().as_ptr() as usize - image.as_ptr() as usize;
             let end = image.len() - 32;

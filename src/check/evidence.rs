@@ -1,23 +1,22 @@
 use super::*;
 
-// Resolve calls again from module declarations, independently of the resolver's
-// symbol tables. Offsets refer to the admitted snapshot across all modules.
+// Compare actual IR call operands against independently resolved syntax.
 pub(super) fn check_sites(
     programs: &[Program<'_>],
     imports: &[HashMap<String, usize>],
-    functions: &[TypedFunction<'_>],
-    calls: &HashMap<usize, usize>,
-    symbols: &HashMap<usize, usize>,
+    functions: &[typed::TypedFunction<'_>],
 ) -> Result<Vec<(usize, usize, usize)>, Diagnostic> {
     let sites = source_sites(programs, imports)?;
-    for &(site, _, target) in &sites {
-        if calls
-            .get(&site)
-            .and_then(|i| functions.get(*i))
-            .map(|f| f.syntax.name.offset)
-            != Some(target)
-            || symbols.get(&site) != Some(&target)
-        {
+    verify_sites(&sites, &typed::call_sites(functions))?;
+    Ok(sites)
+}
+
+fn verify_sites(
+    sites: &[(usize, usize, usize)],
+    resolved: &HashMap<usize, (usize, usize)>,
+) -> Result<(), Diagnostic> {
+    for &(site, caller, target) in sites {
+        if resolved.get(&site) != Some(&(caller, target)) {
             return Err(Diagnostic(
                 site,
                 1,
@@ -25,14 +24,14 @@ pub(super) fn check_sites(
             ));
         }
     }
-    if sites.len() != calls.len() {
+    if sites.len() != resolved.len() {
         return Err(Diagnostic(
             0,
             1,
             "call evidence contains extraneous sites".into(),
         ));
     }
-    Ok(sites)
+    Ok(())
 }
 
 fn source_sites(
@@ -158,14 +157,17 @@ mod tests {
         let programs =
             [crate::parser::parse(crate::lexer::lex(source).unwrap(), source.len()).unwrap()];
         let imports = [HashMap::new()];
-        let typed = typed::TypedProject::resolve(&programs, &imports).unwrap();
+        let typed = typed::TypedProject::resolve(&programs, &imports, [0; 32]).unwrap();
         let site = source.rfind("f()").unwrap();
-        let check = |calls: &HashMap<usize, usize>, symbols: &HashMap<usize, usize>| {
-            check_sites(&programs, &imports, &typed.functions, calls, symbols)
-        };
-        assert!(check(&HashMap::new(), &typed.symbols).is_err());
-        assert!(check(&HashMap::from([(site, 0), (0, 0)]), &typed.symbols).is_err());
-        assert!(check(&HashMap::from([(site, 1)]), &typed.symbols).is_err());
-        assert!(check(&typed.calls, &HashMap::from([(site, site)])).is_err());
+        let resolved = typed::call_sites(&typed.functions);
+        let sites = source_sites(&programs, &imports).unwrap();
+        assert!(verify_sites(&sites, &resolved).is_ok());
+        assert!(verify_sites(&sites, &HashMap::new()).is_err());
+        let mut extra = resolved.clone();
+        extra.insert(0, (0, 0));
+        assert!(verify_sites(&sites, &extra).is_err());
+        let mut redirected = resolved;
+        redirected.get_mut(&site).unwrap().1 = site;
+        assert!(verify_sites(&sites, &redirected).is_err());
     }
 }

@@ -1,15 +1,19 @@
-use super::{Type, VerifiedProject};
+use super::{Body, End, Instruction, Term, TermKind, Type, VerifiedProject};
 use crate::{lexer::Token, parser, Diagnostic};
 
 // Only this child of the verifier constructs a native program. Its expressions
 // have public scalar types, and all name operands refer to resolved IDs.
 pub struct Program {
+    source_digest: [u8; 32],
     entry: usize,
     modules: Vec<Module>,
     functions: Vec<Function>,
     refinements: Vec<WordRefinement>,
 }
 impl Program {
+    pub fn source_digest(&self) -> &[u8; 32] {
+        &self.source_digest
+    }
     pub fn entry(&self) -> usize {
         self.entry
     }
@@ -172,6 +176,7 @@ pub enum Comparison {
 }
 
 pub struct CredentialEntry {
+    source_digest: [u8; 32],
     result: u16,
     steps: Vec<ProtectedStep>,
 }
@@ -206,6 +211,9 @@ impl ProtectedStep {
     }
 }
 impl CredentialEntry {
+    pub fn source_digest(&self) -> &[u8; 32] {
+        &self.source_digest
+    }
     pub fn result(&self) -> u16 {
         self.result
     }
@@ -222,79 +230,83 @@ impl VerifiedProject<'_> {
         let [function] = self.typed.functions.as_slice() else {
             return None;
         };
-        let [Type::Resource(source)] = function.parameters.as_slice() else {
+        let contract = &function.contract;
+        let [(parameter, _)] = contract.parameters.as_slice() else {
             return None;
         };
-        if *source != super::UNSEEN_WORD_SOURCE
-            || !function.entry
-            || !function.syntax.effects.is_empty()
-            || !matches!(function.result, Type::Integer(None))
+        if !matches!(parameter.ty, Type::Resource(source) if source == super::UNSEEN_WORD_SOURCE)
+            || !contract.is_entry()
+            || !contract.effects.is_empty()
+            || !matches!(contract.result, Type::Integer(None))
         {
             return None;
         }
-        let [parser::Statement::Bind {
-            name: first,
-            value: parser::Expression::Acquire(_, arg),
-            ..
-        }, rest @ ..] = function.syntax.body.statements.as_slice()
+        let [Instruction::Bind(
+            first,
+            Term {
+                kind: TermKind::Acquire(input),
+                ..
+            },
+        ), rest @ ..] = function.body.statements.as_slice()
         else {
             return None;
         };
-        let parser::Expression::Atom(token) = arg.as_ref() else {
+        let TermKind::Read(local) = input.kind else {
             return None;
         };
-        if self.resolved(*token).ok()? != function.syntax.parameters[0].0.offset {
+        if local.declaration.name.offset != parameter.name.offset {
             return None;
         }
-        let parser::Exit::Return(parser::Expression::Atom(value)) = &function.syntax.body.exit
+        let End::Return {
+            value:
+                Term {
+                    kind: TermKind::Word(result),
+                    ..
+                },
+            trusted: None,
+        } = function.body.exit
         else {
             return None;
         };
-        if value.kind != "number" {
-            return None;
-        }
-        let mut current = first.offset;
+
+        let mut current = first.name.offset;
         let mut ty = Scalar::Word;
         let mut steps = Vec::new();
         for stmt in rest {
             if steps.len() == MAX_PROTECTED_STEPS {
                 return None;
             }
-            let parser::Statement::Bind { name, value, .. } = stmt else {
+            let Instruction::Bind(declaration, value) = stmt else {
                 return None;
             };
             let before = steps.len();
-            ty = self.protected_expression(value, current, ty, &mut steps)?;
+            ty = Self::protected_expression(value, current, ty, &mut steps)?;
             if before == steps.len() {
                 steps.push(ProtectedStep::Move(ty));
             }
-            current = name.offset;
+            current = declaration.name.offset;
         }
         Some(CredentialEntry {
-            result: u16::try_from(value.integer().ok()?).ok()?,
+            result,
             steps,
+            source_digest: self.typed.source_digest,
         })
     }
 
-    // Follow the single protected operand down to the resolved live slot,
-    // then record each comparison in evaluation order. Only literal siblings
-    // may disappear: other expressions can fail or have observable effects.
+    // Follow the single protected operand down to the resolved live slot.
+    // Only literal siblings may disappear during hosted erasure.
     fn protected_expression(
-        &self,
-        expr: &parser::Expression,
+        expr: &Term,
         current: usize,
         ty: Scalar,
         steps: &mut Vec<ProtectedStep>,
     ) -> Option<Scalar> {
-        match expr {
-            parser::Expression::Atom(t) if self.typed.symbols.get(&t.offset) == Some(&current) => {
-                Some(ty)
-            }
-            parser::Expression::Binary(op, left, right) => {
-                let comparison = *self.typed.comparisons.get(&op.offset)?;
-                let literal_kind = |expr: &parser::Expression| match expr {
-                    parser::Expression::Atom(t) if t.kind == "number" => Some(Scalar::Word),
-                    parser::Expression::Atom(t) if t.boolean() => Some(Scalar::Bool),
+        match &expr.kind {
+            TermKind::Read(local) if local.declaration.name.offset == current => Some(ty),
+            TermKind::Compare(comparison, left, right) => {
+                let literal_kind = |expr: &Term| match expr.kind {
+                    TermKind::Word(_) => Some(Scalar::Word),
+                    TermKind::Bool(_) => Some(Scalar::Bool),
                     _ => None,
                 };
                 let (operand, literal) = match (literal_kind(left), literal_kind(right)) {
@@ -302,11 +314,11 @@ impl VerifiedProject<'_> {
                     (None, Some(kind)) => (left, kind),
                     _ => return None,
                 };
-                let input = self.protected_expression(operand, current, ty, steps)?;
+                let input = Self::protected_expression(operand, current, ty, steps)?;
                 if input != literal || steps.len() >= MAX_PROTECTED_STEPS {
                     return None;
                 }
-                steps.push(ProtectedStep::Compare(input, comparison));
+                steps.push(ProtectedStep::Compare(input, *comparison));
                 Some(Scalar::Bool)
             }
             _ => None,
@@ -318,58 +330,56 @@ impl VerifiedProject<'_> {
             .typed
             .functions
             .iter()
-            .find(|f| f.entry)
+            .map(|f| &f.contract)
+            .find(|f| f.is_entry())
             .ok_or_else(|| {
                 Diagnostic(0, 1, "native builds require function main() -> u16".into())
             })?;
         if entry
             .parameters
             .iter()
-            .any(|ty| matches!(ty,Type::Resource(r) if *r==super::UNSEEN_WORD_SOURCE))
+            .any(|(b, _)| matches!(b.ty, Type::Resource(r) if r == super::UNSEEN_WORD_SOURCE))
         {
-            return Err(entry.syntax.name.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return"));
+            return Err(entry.name.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return"));
         }
         if !entry.parameters.is_empty() || !matches!(entry.result, Type::Integer(None)) {
             return Err(entry
-                .syntax
                 .name
                 .error("native entry must have signature function main() -> u16"));
         }
         let mut functions = Vec::new();
         for f in &self.typed.functions {
-            if let Some(effect) = f.syntax.effects.first() {
+            let contract = &f.contract;
+            if let Some((effect, _)) = contract.effects.first() {
                 return Err(effect.error("native builds currently support only pure functions"));
             }
-            let scalar = |ty: &Type| match ty {
+            let scalar = |ty: Type| match ty {
                 Type::Integer(None) => Ok(Signature::Word),
                 Type::Integer(Some(ty)) => Ok(Signature::RefinedWord(ty.name.offset)),
                 Type::Bool => Ok(Signature::Bool),
-                Type::Secret | Type::SecretBool => Err(f
-                    .syntax
+                Type::Secret | Type::SecretBool => Err(contract
                     .name
                     .error("native secret handling requires backend support for zeroization")),
-                _ => Err(f
-                    .syntax
+                _ => Err(contract
                     .name
                     .error("native builds currently support only pure public scalars")),
             };
             functions.push(Function {
-                id: f.syntax.name.offset,
-                module: f.module,
-                exported: f.syntax.public,
-                parameters: f
-                    .syntax
+                id: contract.name.offset,
+                module: contract.module,
+                exported: contract.exported,
+                parameters: contract
                     .parameters
                     .iter()
-                    .zip(&f.parameters)
-                    .map(|((name, _), ty)| Ok((name.offset, scalar(ty)?)))
+                    .map(|(binding, _)| Ok((binding.name.offset, scalar(binding.ty)?)))
                     .collect::<Result<_, Diagnostic>>()?,
-                result: scalar(&f.result)?,
-                body: self.native_block(&f.syntax.body)?,
+                result: scalar(contract.result)?,
+                body: self.native_block(&f.body)?,
             });
         }
         Ok(Program {
-            entry: entry.syntax.name.offset,
+            source_digest: self.typed.source_digest,
+            entry: entry.name.offset,
             modules: self.typed.imports.iter().map(Module::resolved).collect(),
             functions,
             refinements: self
@@ -381,94 +391,85 @@ impl VerifiedProject<'_> {
         })
     }
 
-    fn resolved(&self, site: Token<'_>) -> Result<usize, Diagnostic> {
-        self.typed
-            .symbols
-            .get(&site.offset)
-            .copied()
-            .ok_or_else(|| site.error("missing verified symbol identity"))
-    }
-
-    fn native_block(&self, block: &parser::Block<'_>) -> Result<Block, Diagnostic> {
+    fn native_block(&self, block: &Body<'_>) -> Result<Block, Diagnostic> {
         let mut bindings = Vec::new();
         for statement in &block.statements {
             match statement {
-                parser::Statement::Bind { name, value, .. } => {
-                    bindings.push((name.offset, self.native_expr(value)?))
+                Instruction::Bind(declaration, value) => {
+                    bindings.push((declaration.name.offset, self.native_expr(value)?));
                 }
-                parser::Statement::Close(site, _) => {
+                Instruction::Close { site, .. } => {
                     return Err(site.error("native file operations are unsupported"))
                 }
             }
         }
         let exit = match &block.exit {
-            parser::Exit::Return(value) => Exit::Return(self.native_expr(value)?),
-            parser::Exit::When { condition, yes, no } => Exit::When {
+            End::Return {
+                value,
+                trusted: None,
+            } => Exit::Return(self.native_expr(value)?),
+            End::Return {
+                trusted: Some(site),
+                ..
+            } => return Err(site.error("native shadow blocks are unsupported")),
+            End::When { condition, yes, no } => Exit::When {
                 condition: self.native_expr(condition)?,
                 yes: Box::new(self.native_block(yes)?),
                 no: Box::new(self.native_block(no)?),
             },
-            parser::Exit::If {
-                name,
-                op,
+            End::If {
+                local,
+                comparison,
                 bound,
                 yes,
                 no,
             } => Exit::If {
-                local: self.resolved(*name)?,
-                comparison: self.typed.comparisons[&op.offset],
+                local: local.declaration.name.offset,
+                comparison: *comparison,
                 bound: *bound,
                 yes: Box::new(self.native_block(yes)?),
                 no: Box::new(self.native_block(no)?),
             },
-            parser::Exit::Open { disk, .. } => {
-                return Err(disk.error("native file operations are unsupported"))
-            }
-            parser::Exit::Shadow(site, _) => {
-                return Err(site.error("native shadow blocks are unsupported"))
+            End::Open { site, .. } => {
+                return Err(site.error("native file operations are unsupported"))
             }
         };
         Ok(Block { bindings, exit })
     }
 
-    fn native_expr(&self, expr: &parser::Expression<'_>) -> Result<Expr, Diagnostic> {
-        use parser::Expression::*;
-        if matches!(
-            self.typed.types.get(&expr.site().offset),
-            Some(Type::Secret | Type::SecretBool)
-        ) {
+    fn native_expr(&self, expr: &Term<'_>) -> Result<Expr, Diagnostic> {
+        if expr.ty.protected() {
             return Err(expr
-                .site()
+                .site
                 .error("native secret handling requires backend support for zeroization"));
         }
-        Ok(match expr {
-            Atom(t) if t.kind == "number" => Expr::Constant(
-                u16::try_from(t.integer()?)
-                    .map_err(|_| t.error("native integer literal must fit u16"))?,
-            ),
-            Atom(t) if t.boolean() => Expr::Bool(t.text == "true"),
-            Atom(t) => Expr::Local(self.resolved(*t)?),
-            Call(None, t, _) if t.text == "Unseen" => {
-                return Err(
-                    t.error("native secret handling requires backend support for zeroization")
-                )
-            }
-            Call(qualifier, t, args) => Expr::Call(
-                self.resolved(*t)?,
-                if qualifier.is_some() { CallKind::Imported } else { CallKind::Local },
-                args.iter()
+        Ok(match &expr.kind {
+            TermKind::Word(value) => Expr::Constant(*value),
+            TermKind::Bool(value) => Expr::Bool(*value),
+            TermKind::Read(local) => Expr::Local(local.declaration.name.offset),
+            TermKind::Call {
+                target,
+                kind,
+                arguments,
+            } => Expr::Call(
+                self.typed.functions[*target].contract.name.offset,
+                *kind,
+                arguments
+                    .iter()
                     .map(|arg| self.native_expr(arg))
                     .collect::<Result<_, _>>()?,
             ),
-            Acquire(t,_)=>return Err(t.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return")),
-            Borrow(t, _) => return Err(t.error("native borrows are unsupported")),
-            Binary(op, a, b) if op.comparison() => Expr::Compare(
-                self.typed.comparisons[&op.offset],
+            TermKind::Acquire(_) | TermKind::Wrap(_) => {
+                return Err(expr.site.error("unsupported native secret operation"))
+            }
+            TermKind::Borrow(..) => return Err(expr.site.error("native borrows are unsupported")),
+            TermKind::Compare(op, a, b) => Expr::Compare(
+                *op,
                 Box::new(self.native_expr(a)?),
                 Box::new(self.native_expr(b)?),
             ),
-            Binary(op, a, b) => Expr::Binary(
-                self.typed.arithmetic[&op.offset],
+            TermKind::Arithmetic(op, a, b) => Expr::Binary(
+                *op,
                 Box::new(self.native_expr(a)?),
                 Box::new(self.native_expr(b)?),
             ),

@@ -1,87 +1,197 @@
 use super::*;
+use native::{Arithmetic, CallKind, Comparison};
 
+/// Resolved program. Only the source checker can promote it to a VerifiedProject.
 pub(super) struct TypedProject<'a> {
+    pub source_digest: [u8; 32],
     pub bounds: HashMap<usize, (usize, usize)>,
     pub sites: Vec<(usize, usize, usize)>,
     pub imports: &'a [HashMap<String, usize>],
     pub refinements: Vec<(usize, &'a Refinement<'a>)>,
     pub functions: Vec<TypedFunction<'a>>,
-    pub symbols: HashMap<usize, usize>,
-    pub calls: HashMap<usize, usize>,
-    pub arithmetic: HashMap<usize, native::Arithmetic>,
-    pub comparisons: HashMap<usize, native::Comparison>,
-    pub types: HashMap<usize, Type<'a>>,
 }
 
-type Scope<'a> = HashMap<&'a str, (usize, Type<'a>)>;
+pub(super) struct TypedFunction<'a> {
+    pub contract: Contract<'a>,
+    pub body: Body<'a>,
+}
+
+pub(super) struct Contract<'a> {
+    pub module: usize,
+    pub name: Token<'a>,
+    pub exported: bool,
+    pub result: Type<'a>,
+    pub result_spelling: SignatureType<'a>,
+    pub parameters: Vec<(BindingDecl<'a>, SignatureType<'a>)>,
+    pub effects: Vec<(Token<'a>, Effect)>,
+}
+
+impl Contract<'_> {
+    pub fn allows(&self, effect: Effect) -> bool {
+        self.effects.iter().any(|&(_, declared)| declared == effect)
+    }
+
+    pub fn is_entry(&self) -> bool {
+        self.module == 0 && self.name.text == "main"
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BindingDecl<'a> {
+    pub name: Token<'a>,
+    pub ty: Type<'a>,
+    pub writable: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Local<'a> {
+    pub site: Token<'a>,
+    pub declaration: BindingDecl<'a>,
+}
+
+pub(super) struct Body<'a> {
+    pub statements: Vec<Instruction<'a>>,
+    pub exit: End<'a>,
+}
+
+pub(super) enum Instruction<'a> {
+    Bind(BindingDecl<'a>, Term<'a>),
+    Close { site: Token<'a>, handle: Local<'a> },
+}
+
+pub(super) enum End<'a> {
+    Return {
+        value: Term<'a>,
+        trusted: Option<Token<'a>>,
+    },
+    When {
+        condition: Term<'a>,
+        yes: Box<Body<'a>>,
+        no: Box<Body<'a>>,
+    },
+    If {
+        local: Local<'a>,
+        comparison: Comparison,
+        bound: u64,
+        yes: Box<Body<'a>>,
+        no: Box<Body<'a>>,
+    },
+    Open {
+        site: Token<'a>,
+        permit: Local<'a>,
+        result: BindingDecl<'a>,
+        success: Box<Body<'a>>,
+        failure: Box<Body<'a>>,
+    },
+}
+
+pub(super) struct Term<'a> {
+    pub site: Token<'a>,
+    pub ty: Type<'a>,
+    pub kind: TermKind<'a>,
+}
+
+pub(super) enum TermKind<'a> {
+    Word(u16),
+    Bool(bool),
+    Read(Local<'a>),
+    Borrow(Local<'a>, BorrowKind),
+    Acquire(Box<Term<'a>>),
+    Wrap(Box<Term<'a>>),
+    Compare(Comparison, Box<Term<'a>>, Box<Term<'a>>),
+    Arithmetic(Arithmetic, Box<Term<'a>>, Box<Term<'a>>),
+    Call {
+        target: usize,
+        kind: CallKind,
+        arguments: Vec<Term<'a>>,
+    },
+}
+
+fn effects<'a>(f: &Function<'a>) -> Result<Vec<(Token<'a>, Effect)>, Diagnostic> {
+    let mut effects = Vec::new();
+    for &site in &f.effects {
+        let effect = Effect::resolve(site)?;
+        if effects.iter().any(|&(_, earlier)| earlier == effect) {
+            return Err(site.error("duplicate capability"));
+        }
+        effects.push((site, effect));
+    }
+    Ok(effects)
+}
+
+type Scope<'a> = HashMap<&'a str, BindingDecl<'a>>;
 
 impl<'a> TypedProject<'a> {
     pub fn resolve(
         programs: &'a [Program<'a>],
         imports: &'a [HashMap<String, usize>],
+        source_digest: [u8; 32],
     ) -> Result<Self, Diagnostic> {
         let modules = programs
             .iter()
             .zip(imports)
             .map(|(p, i)| collect(p, i))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut functions = Vec::new();
+        let mut contracts = Vec::new();
         let mut indices = HashMap::new();
         for (i, p) in programs.iter().enumerate() {
             for f in &p.functions {
-                indices.insert(f.name.offset, functions.len());
-                functions.push(TypedFunction {
+                if indices.insert(f.name.offset, contracts.len()).is_some() {
+                    return Err(f.name.error("duplicate function identity"));
+                }
+                let parameters = f
+                    .parameters
+                    .iter()
+                    .map(|&(name, spelling)| {
+                        Ok((
+                            BindingDecl {
+                                name,
+                                ty: modules[i].signature_type(spelling)?,
+                                writable: spelling.borrow == Some(BorrowKind::Exclusive),
+                            },
+                            spelling,
+                        ))
+                    })
+                    .collect::<Result<_, Diagnostic>>()?;
+                contracts.push(Contract {
                     module: i,
-                    syntax: f,
+                    name: f.name,
+                    exported: f.public,
+                    effects: effects(f)?,
                     result: modules[i].signature_type(f.result)?,
-                    parameters: f
-                        .parameters
-                        .iter()
-                        .map(|(_, ty)| modules[i].signature_type(*ty))
-                        .collect::<Result<_, _>>()?,
-                    entry: i == 0 && f.name.text == "main",
+                    result_spelling: f.result,
+                    parameters,
                 });
             }
         }
-        let mut resolver = Resolver {
+        let resolver = Resolver {
             modules: &modules,
             indices: &indices,
-            functions: &functions,
-            symbols: HashMap::new(),
-            calls: HashMap::new(),
-            arithmetic: HashMap::new(),
-            comparisons: HashMap::new(),
-            types: HashMap::new(),
-            edges: Vec::new(),
+            contracts: &contracts,
         };
-        for (i, p) in programs.iter().enumerate() {
-            for f in &p.functions {
-                let mut scope = Scope::new();
-                for ((name, _), ty) in f
-                    .parameters
-                    .iter()
-                    .zip(&functions[indices[&f.name.offset]].parameters)
-                {
-                    if scope.insert(name.text, (name.offset, *ty)).is_some() {
-                        return Err(name.error("duplicate parameter"));
-                    }
+        let mut bodies = Vec::new();
+        for (f, contract) in programs.iter().flat_map(|p| &p.functions).zip(&contracts) {
+            let mut scope = Scope::new();
+            for &(parameter, _) in &contract.parameters {
+                if scope.insert(parameter.name.text, parameter).is_some() {
+                    return Err(parameter.name.error("duplicate parameter"));
                 }
-                resolver.block(i, f.name.offset, &f.body, scope)?;
             }
+            bodies.push(resolver.block(contract, &f.body, scope)?);
         }
-        let sites = evidence::check_sites(
-            programs,
-            imports,
-            &functions,
-            &resolver.calls,
-            &resolver.symbols,
-        )?;
-        let bounds = check_call_limits(programs, resolver.edges)?;
-        let source_edges = sites
+        let functions: Vec<_> = contracts
+            .into_iter()
+            .zip(bodies)
+            .map(|(contract, body)| TypedFunction { contract, body })
+            .collect();
+
+        let sites = evidence::check_sites(programs, imports, &functions)?;
+        let edges = sites
             .iter()
             .map(|&(_, caller, callee)| (caller, callee))
             .collect::<Vec<_>>();
-        if !valid_call_bounds(&bounds, &source_edges) {
+        let bounds = check_call_limits(programs, edges.clone())?;
+        if !valid_call_bounds(&bounds, &edges) {
             return Err(Diagnostic(
                 0,
                 1,
@@ -89,104 +199,190 @@ impl<'a> TypedProject<'a> {
             ));
         }
         Ok(Self {
+            source_digest,
             bounds,
             sites,
-            symbols: resolver.symbols,
-            calls: resolver.calls,
-            arithmetic: resolver.arithmetic,
-            comparisons: resolver.comparisons,
-            types: resolver.types,
             imports,
+            functions,
             refinements: programs
                 .iter()
                 .enumerate()
                 .flat_map(|(i, p)| p.types.iter().map(move |ty| (i, ty)))
                 .collect(),
-            functions,
         })
     }
 }
 
+/// Read the actual call operands carried by the resolved tree.
+pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usize, usize)> {
+    fn term(
+        t: &Term,
+        caller: usize,
+        functions: &[TypedFunction],
+        sites: &mut HashMap<usize, (usize, usize)>,
+    ) {
+        match &t.kind {
+            TermKind::Compare(_, left, right) | TermKind::Arithmetic(_, left, right) => {
+                term(left, caller, functions, sites);
+                term(right, caller, functions, sites);
+            }
+            TermKind::Wrap(arg) | TermKind::Acquire(arg) => term(arg, caller, functions, sites),
+            TermKind::Call {
+                target, arguments, ..
+            } => {
+                sites.insert(
+                    t.site.offset,
+                    (caller, functions[*target].contract.name.offset),
+                );
+                for arg in arguments {
+                    term(arg, caller, functions, sites);
+                }
+            }
+            TermKind::Word(_) | TermKind::Bool(_) | TermKind::Read(_) | TermKind::Borrow(..) => (),
+        }
+    }
+    fn block(
+        body: &Body,
+        caller: usize,
+        functions: &[TypedFunction],
+        sites: &mut HashMap<usize, (usize, usize)>,
+    ) {
+        for statement in &body.statements {
+            if let Instruction::Bind(_, value) = statement {
+                term(value, caller, functions, sites);
+            }
+        }
+        match &body.exit {
+            End::Return { value, .. } => term(value, caller, functions, sites),
+            End::When { condition, yes, no } => {
+                term(condition, caller, functions, sites);
+                block(yes, caller, functions, sites);
+                block(no, caller, functions, sites);
+            }
+            End::If { yes, no, .. }
+            | End::Open {
+                success: yes,
+                failure: no,
+                ..
+            } => {
+                block(yes, caller, functions, sites);
+                block(no, caller, functions, sites);
+            }
+        }
+    }
+    let mut sites = HashMap::new();
+    for f in functions {
+        block(&f.body, f.contract.name.offset, functions, &mut sites);
+    }
+    sites
+}
+
 struct Resolver<'a, 'r> {
     modules: &'r [Module<'a>],
-    functions: &'r [TypedFunction<'a>],
     indices: &'r HashMap<usize, usize>,
-    symbols: HashMap<usize, usize>,
-    calls: HashMap<usize, usize>,
-    arithmetic: HashMap<usize, native::Arithmetic>,
-    comparisons: HashMap<usize, native::Comparison>,
-    types: HashMap<usize, Type<'a>>,
-    edges: Vec<(usize, usize)>,
+    contracts: &'r [Contract<'a>],
 }
 
 impl<'a> Resolver<'a, '_> {
-    fn local(&mut self, site: Token<'a>, scope: &Scope<'a>) -> Result<Type<'a>, Diagnostic> {
-        let &(id, ty) = scope
+    fn local(site: Token<'a>, scope: &Scope<'a>) -> Result<Local<'a>, Diagnostic> {
+        let declaration = *scope
             .get(site.text)
             .ok_or_else(|| site.error("unknown parameter or local"))?;
-        self.symbols.insert(site.offset, id);
-        Ok(ty)
+        Ok(Local { site, declaration })
     }
+
+    fn bind(declaration: BindingDecl<'a>, scope: &mut Scope<'a>) -> Result<(), Diagnostic> {
+        if scope.insert(declaration.name.text, declaration).is_some() {
+            return Err(declaration.name.error("duplicate local or parameter"));
+        }
+        Ok(())
+    }
+
     fn block(
-        &mut self,
-        module: usize,
-        caller: usize,
+        &self,
+        function: &Contract<'a>,
         body: &Block<'a>,
         mut scope: Scope<'a>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<Body<'a>, Diagnostic> {
+        let mut statements = Vec::new();
         for statement in &body.statements {
-            match statement {
-                Statement::Bind { name, value, .. } => {
-                    let ty = self.expr(module, caller, value, &scope)?;
-                    if scope.insert(name.text, (name.offset, ty)).is_some() {
-                        return Err(name.error("duplicate local or parameter"));
-                    }
+            statements.push(match statement {
+                Statement::Bind {
+                    name,
+                    value,
+                    mutable,
+                } => {
+                    let value = self.expr(function.module, value, &scope)?;
+                    let declaration = BindingDecl {
+                        name: *name,
+                        ty: value.ty,
+                        writable: *mutable,
+                    };
+                    Self::bind(declaration, &mut scope)?;
+                    Instruction::Bind(declaration, value)
                 }
-                Statement::Close(_, name) => {
-                    if !matches!(self.local(*name,&scope)?,Type::Resource(r) if r==FILE_HANDLE) {
+                Statement::Close(site, name) => {
+                    let handle = Self::local(*name, &scope)?;
+                    if !matches!(handle.declaration.ty, Type::Resource(r) if r == FILE_HANDLE) {
                         return Err(name.property(
                             "F1203",
                             "ownership",
                             "Disk.close requires an owned FileHandle",
                         ));
                     }
+                    Instruction::Close {
+                        site: *site,
+                        handle,
+                    }
                 }
-            }
+            });
         }
-        match &body.exit {
+        let exit = match &body.exit {
             Exit::Return(value) | Exit::Shadow(_, value) => {
-                let actual = self.expr(module, caller, value, &scope)?;
-                let f = &self.functions[self.indices[&caller]];
-                if let Some(reason) = actual.base_mismatch(f.result) {
-                    return Err(actual.contract_error(
-                        value.site(),
-                        f.result,
-                        format!("cannot return '{}': {reason}", f.syntax.result),
-                        f.syntax.result,
+                let value = self.expr(function.module, value, &scope)?;
+                if let Some(reason) = value.ty.base_mismatch(function.result) {
+                    return Err(value.ty.contract_error(
+                        value.site,
+                        function.result,
+                        format!("cannot return '{}': {reason}", function.result_spelling),
+                        function.result_spelling,
                     ));
                 }
+                let trusted = match body.exit {
+                    Exit::Shadow(site, _) => Some(site),
+                    _ => None,
+                };
+                End::Return { value, trusted }
             }
             Exit::When { condition, yes, no } => {
-                match self.expr(module, caller, condition, &scope)? {
+                let condition = self.expr(function.module, condition, &scope)?;
+                match condition.ty {
                     Type::Bool => (),
                     Type::SecretBool | Type::Secret => {
-                        return Err(condition.site().property(
+                        return Err(condition.site.property(
                             "F1301",
                             "confidentiality",
                             "secret values cannot control a branch",
                         ))
                     }
-                    _ => return Err(condition.site().error("guard requires a public bool")),
-                };
-                self.block(module, caller, yes, scope.clone())?;
-                self.block(module, caller, no, scope)?;
+                    _ => return Err(condition.site.error("guard requires a public bool")),
+                }
+                End::When {
+                    condition,
+                    yes: Box::new(self.block(function, yes, scope.clone())?),
+                    no: Box::new(self.block(function, no, scope)?),
+                }
             }
             Exit::If {
-                name, op, yes, no, ..
+                name,
+                op,
+                bound,
+                yes,
+                no,
             } => {
-                self.comparisons
-                    .insert(op.offset, native::Comparison::resolve(*op)?);
-                match self.local(*name, &scope)? {
+                let comparison = Comparison::resolve(*op)?;
+                let local = Self::local(*name, &scope)?;
+                match local.declaration.ty {
                     Type::Integer(_) => (),
                     Type::Secret | Type::SecretBool => {
                         return Err(name.property(
@@ -197,162 +393,280 @@ impl<'a> Resolver<'a, '_> {
                     }
                     _ => return Err(name.error("guard requires an integer")),
                 }
-                self.block(module, caller, yes, scope.clone())?;
-                self.block(module, caller, no, scope)?;
+                End::If {
+                    local,
+                    comparison,
+                    bound: *bound,
+                    yes: Box::new(self.block(function, yes, scope.clone())?),
+                    no: Box::new(self.block(function, no, scope)?),
+                }
             }
             Exit::Open {
                 name,
                 permit,
+                disk,
                 success,
                 failure,
                 ..
             } => {
-                if !matches!(self.local(*permit,&scope)?,Type::Reference(r,BorrowKind::Shared) if r==FILE_READ)
+                let permit = Self::local(*permit, &scope)?;
+                if !matches!(permit.declaration.ty, Type::Reference(r, BorrowKind::Shared) if r == FILE_READ)
                 {
-                    return Err(permit.property(
+                    return Err(permit.site.property(
                         "F1402",
                         "authority",
                         "Disk.open requires a shared FileRead authority for the target file",
                     ));
                 }
                 let mut opened = scope.clone();
-                if opened
-                    .insert(name.text, (name.offset, Type::Resource(FILE_HANDLE)))
-                    .is_some()
-                {
-                    return Err(name.error("duplicate local or parameter"));
+                let result = BindingDecl {
+                    name: *name,
+                    ty: Type::Resource(FILE_HANDLE),
+                    writable: false,
+                };
+                Self::bind(result, &mut opened)?;
+                End::Open {
+                    site: *disk,
+                    permit,
+                    result,
+                    success: Box::new(self.block(function, success, opened)?),
+                    failure: Box::new(self.block(function, failure, scope)?),
                 }
-                self.block(module, caller, success, opened)?;
-                self.block(module, caller, failure, scope)?;
             }
-        }
-        Ok(())
+        };
+        Ok(Body { statements, exit })
     }
+
     fn expr(
-        &mut self,
+        &self,
         module: usize,
-        caller: usize,
         expr: &Expression<'a>,
         scope: &Scope<'a>,
-    ) -> Result<Type<'a>, Diagnostic> {
-        let ty = match expr {
-            Expression::Atom(t) if t.boolean() => Type::Bool,
+    ) -> Result<Term<'a>, Diagnostic> {
+        let (ty, kind) = match expr {
+            Expression::Atom(t) if t.boolean() => (Type::Bool, TermKind::Bool(t.text == "true")),
             Expression::Atom(t) if t.kind == "number" => {
                 check_literal(expr)?;
-                Type::Integer(None)
+                (Type::Integer(None), TermKind::Word(t.integer()? as u16))
             }
-            Expression::Atom(t) => self.local(*t, scope)?,
+            Expression::Atom(t) => {
+                let local = Self::local(*t, scope)?;
+                (local.declaration.ty, TermKind::Read(local))
+            }
             Expression::Acquire(t, arg) => {
-                let ty = self.expr(module, caller, arg, scope)?;
-                if !matches!(ty,Type::Resource(r) if r==UNSEEN_WORD_SOURCE) {
+                let arg = self.expr(module, arg, scope)?;
+                if !matches!(arg.ty, Type::Resource(r) if r == UNSEEN_WORD_SOURCE) {
                     return Err(t.error("UnseenSource.read requires an owned UnseenSource<u16>"));
                 }
-                Type::Secret
+                (Type::Secret, TermKind::Acquire(Box::new(arg)))
             }
-            Expression::Borrow(t, k) => match self.local(*t, scope)? {
-                Type::Resource(r) if r == UNSEEN_WORD_SOURCE => {
-                    return Err(t.error("UnseenSource must be owned"))
-                }
-                Type::Resource(r) | Type::Reference(r, _) => Type::Reference(r, *k),
-                Type::Secret | Type::SecretBool => {
-                    return Err(t.error("secret values cannot be borrowed in this prototype"))
-                }
-                _ => return Err(t.error("borrowing currently requires a linear resource")),
-            },
+            Expression::Borrow(t, kind) => {
+                let local = Self::local(*t, scope)?;
+                let resource = match local.declaration.ty {
+                    Type::Resource(r) if r == UNSEEN_WORD_SOURCE => {
+                        return Err(t.error("UnseenSource must be owned"))
+                    }
+                    Type::Resource(r) | Type::Reference(r, _) => r,
+                    Type::Secret | Type::SecretBool => {
+                        return Err(t.error("secret values cannot be borrowed in this prototype"))
+                    }
+                    _ => return Err(t.error("borrowing currently requires a linear resource")),
+                };
+                (
+                    Type::Reference(resource, *kind),
+                    TermKind::Borrow(local, *kind),
+                )
+            }
             Expression::Binary(op, a, b) if op.comparison() => {
-                let lhs = self.expr(module, caller, a, scope)?;
-                let rhs = self.expr(module, caller, b, scope)?;
-                match (lhs,rhs) {
-                    (Type::Integer(_) | Type::Secret,Type::Integer(_) | Type::Secret) => (),
-                    (Type::Bool | Type::SecretBool, Type::Bool | Type::SecretBool) if matches!(op.text,"==" | "!=") => (),
-                    _=>return Err(op.error("comparison requires compatible scalar types; Booleans support equality and inequality")),
+                let lhs = self.expr(module, a, scope)?;
+                let rhs = self.expr(module, b, scope)?;
+                let comparison = Comparison::resolve(*op)?;
+                match (lhs.ty, rhs.ty) {
+                    (Type::Integer(_) | Type::Secret, Type::Integer(_) | Type::Secret) => (),
+                    (Type::Bool | Type::SecretBool, Type::Bool | Type::SecretBool)
+                        if matches!(comparison, Comparison::Equal | Comparison::Unequal) => (),
+                    _ => return Err(op.error("comparison requires compatible scalar types; Booleans support equality and inequality")),
                 }
-                self.comparisons
-                    .insert(op.offset, native::Comparison::resolve(*op)?);
-                if matches!(lhs, Type::Secret | Type::SecretBool)
-                    || matches!(rhs, Type::Secret | Type::SecretBool)
-                {
+                let ty = if lhs.ty.protected() || rhs.ty.protected() {
                     Type::SecretBool
                 } else {
                     Type::Bool
-                }
+                };
+                (
+                    ty,
+                    TermKind::Compare(comparison, Box::new(lhs), Box::new(rhs)),
+                )
             }
             Expression::Binary(op, a, b) => {
-                self.arithmetic
-                    .insert(op.offset, native::Arithmetic::resolve(*op)?);
-                for operand in [a, b] {
-                    match self.expr(module, caller, operand, scope)? {
-                        Type::Integer(_) => (),
-                        Type::Secret | Type::SecretBool => {
-                            return Err(operand.site().property(
-                                "F1301",
-                                "confidentiality",
-                                "secret values cannot be used in arithmetic",
-                            ))
-                        }
-                        _ => return Err(operand.site().error("arithmetic requires an integer")),
-                    }
-                }
-                Type::Integer(None)
+                let operation = Arithmetic::resolve(*op)?;
+                let left = self.integer_operand(module, a, scope)?;
+                let right = self.integer_operand(module, b, scope)?;
+                (
+                    Type::Integer(None),
+                    TermKind::Arithmetic(operation, Box::new(left), Box::new(right)),
+                )
             }
             Expression::Call(None, t, args) if t.text == "Unseen" => {
                 let [operand] = args.as_slice() else {
                     return Err(t.error("Unseen expects one u16 argument"));
                 };
-                let actual = self.expr(module, caller, operand, scope)?;
-                if matches!(actual, Type::Bool) {
-                    Type::SecretBool
-                } else {
-                    if let Some(reason) = actual.base_mismatch(Type::Integer(None)) {
-                        return Err(operand
-                            .site()
-                            .error(format!("cannot wrap as Unseen<u16>: {reason}")));
+                let operand = self.expr(module, operand, scope)?;
+                let ty = match operand.ty {
+                    Type::Bool => Type::SecretBool,
+                    other => {
+                        if let Some(reason) = other.base_mismatch(Type::Integer(None)) {
+                            return Err(operand
+                                .site
+                                .error(format!("cannot wrap as Unseen<u16>: {reason}")));
+                        }
+                        Type::Secret
                     }
-                    Type::Secret
-                }
+                };
+                (ty, TermKind::Wrap(Box::new(operand)))
             }
             Expression::Call(q, t, args) => {
-                let m = match q {
-                    Some(alias) => *self.modules[module]
-                        .imports
-                        .get(alias.text)
-                        .ok_or_else(|| alias.error("module is not imported"))?,
-                    None => module,
+                let (owner, kind) = match q {
+                    Some(alias) => (
+                        *self.modules[module]
+                            .imports
+                            .get(alias.text)
+                            .ok_or_else(|| alias.error("module is not imported"))?,
+                        CallKind::Imported,
+                    ),
+                    None => (module, CallKind::Local),
                 };
-                let f = self.modules[m]
+                let f = self.modules[owner]
                     .functions
                     .get(t.text)
                     .ok_or_else(|| t.error("unknown function"))?;
                 if q.is_some() && !f.public {
                     return Err(t.error("imported function is private"));
                 }
-                let idx = self.indices[&f.name.offset];
-                self.calls.insert(t.offset, idx);
-                self.symbols.insert(t.offset, f.name.offset);
-                self.edges.push((caller, f.name.offset));
-                if args.len() != f.parameters.len() {
+                let target = self.indices[&f.name.offset];
+                let contract = &self.contracts[target];
+                if args.len() != contract.parameters.len() {
                     return Err(t.error(format!(
                         "expected {} arguments, got {}",
-                        f.parameters.len(),
+                        contract.parameters.len(),
                         args.len()
                     )));
                 }
-                for (i, arg) in args.iter().enumerate() {
-                    let actual = self.expr(module, caller, arg, scope)?;
-                    if let Some(reason) = actual.base_mismatch(self.functions[idx].parameters[i]) {
-                        let (name, ty) = f.parameters[i];
-                        return Err(actual.contract_error(
-                            arg.site(),
-                            self.functions[idx].parameters[i],
-                            format!("argument '{}' requires '{}': {reason}", name.text, ty),
-                            ty,
+                let mut arguments = Vec::new();
+                for (arg, &(parameter, spelling)) in args.iter().zip(&contract.parameters) {
+                    let argument = self.expr(module, arg, scope)?;
+                    if let Some(reason) = argument.ty.base_mismatch(parameter.ty) {
+                        return Err(argument.ty.contract_error(
+                            argument.site,
+                            parameter.ty,
+                            format!(
+                                "argument '{}' requires '{}': {reason}",
+                                parameter.name.text, spelling
+                            ),
+                            spelling,
                         ));
                     }
+                    arguments.push(argument);
                 }
-                self.functions[idx].result
+                (
+                    contract.result,
+                    TermKind::Call {
+                        target,
+                        kind,
+                        arguments,
+                    },
+                )
             }
         };
-        self.types.insert(expr.site().offset, ty);
-        Ok(ty)
+        Ok(Term {
+            site: expr.site(),
+            ty,
+            kind,
+        })
+    }
+
+    fn integer_operand(
+        &self,
+        module: usize,
+        operand: &Expression<'a>,
+        scope: &Scope<'a>,
+    ) -> Result<Term<'a>, Diagnostic> {
+        let operand = self.expr(module, operand, scope)?;
+        match operand.ty {
+            Type::Integer(_) => Ok(operand),
+            ty if ty.protected() => Err(operand.site.property(
+                "F1301",
+                "confidentiality",
+                "secret values cannot be used in arithmetic",
+            )),
+            _ => Err(operand.site.error("arithmetic requires an integer")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_effects_and_authority_against_typed_bindings() {
+        let source = "
+            linear resource R
+            function probe(permit: show FileRead, owner: lend R) -> u16 ! {Disk} {
+                if bind file to Disk.open(permit) {
+                    Disk.close(file)
+                    return 1
+                } else { return 0 }
+            }
+            function protected(input: UnseenSource<u16>) -> u16 {
+                bind credential to UnseenSource.read(input)
+                return 0
+            }";
+        let program =
+            crate::parser::parse(crate::lexer::lex(source).unwrap(), source.len()).unwrap();
+        let programs = [program];
+        let imports = [HashMap::new()];
+        let typed = TypedProject::resolve(&programs, &imports, [0; 32]).unwrap();
+        let probe = &typed.functions[0];
+        let permit_decl = probe.contract.parameters[0].0;
+        assert!(probe.contract.allows(Effect::Disk));
+        assert!(!permit_decl.writable);
+        assert!(probe.contract.parameters[1].0.writable);
+        let End::Open {
+            permit,
+            result,
+            success,
+            failure,
+            ..
+        } = &probe.body.exit
+        else {
+            panic!("missing open");
+        };
+        assert_eq!(permit.declaration.name.offset, permit_decl.name.offset);
+        assert!(matches!(result.ty, Type::Resource(r) if r == FILE_HANDLE));
+        let [Instruction::Close { handle, .. }] = success.statements.as_slice() else {
+            panic!("missing close");
+        };
+        assert_eq!(handle.declaration.name.offset, result.name.offset);
+        assert!(failure.statements.is_empty());
+
+        let protected = &typed.functions[1];
+        let [Instruction::Bind(
+            credential,
+            Term {
+                kind: TermKind::Acquire(input),
+                ..
+            },
+        )] = protected.body.statements.as_slice()
+        else {
+            panic!("missing acquisition");
+        };
+        let TermKind::Read(local) = input.kind else {
+            panic!("missing input binding");
+        };
+        assert_eq!(
+            local.declaration.name.offset,
+            protected.contract.parameters[0].0.name.offset
+        );
+        assert!(credential.ty.protected());
     }
 }

@@ -21,55 +21,59 @@ impl Origins {
 
 pub(super) fn summaries(typed: &typed::TypedProject<'_>) -> HashMap<usize, Origins> {
     let mut order: Vec<_> = typed.functions.iter().collect();
-    order.sort_unstable_by_key(|f| std::cmp::Reverse(typed.bounds[&f.syntax.name.offset].0));
+    order.sort_unstable_by_key(|f| std::cmp::Reverse(typed.bounds[&f.contract.name.offset].0));
     let mut state = Analysis {
-        symbols: &typed.symbols,
+        functions: &typed.functions,
         locals: HashMap::new(),
         results: HashMap::new(),
     };
     for f in order {
         state.locals.clear();
-        for (name, _) in &f.syntax.parameters {
+        for (binding, _) in &f.contract.parameters {
             state.locals.insert(
-                name.offset,
+                binding.name.offset,
                 Origins {
                     arguments: true,
                     ..Origins::default()
                 },
             );
         }
-        let result = state.block(&f.syntax.body);
-        state.results.insert(f.syntax.name.offset, result);
+        let result = state.block(&f.body);
+        state.results.insert(f.contract.name.offset, result);
     }
     state.results
 }
 
-struct Analysis<'a> {
-    symbols: &'a HashMap<usize, usize>,
+struct Analysis<'a, 'r> {
+    functions: &'r [TypedFunction<'a>],
     locals: HashMap<usize, Origins>,
     results: HashMap<usize, Origins>,
 }
 
-impl Analysis<'_> {
-    fn local(&self, t: Token<'_>) -> Origins {
-        self.locals[&self.symbols[&t.offset]]
+impl Analysis<'_, '_> {
+    fn local(&self, local: Local<'_>) -> Origins {
+        self.locals[&local.declaration.name.offset]
     }
 
-    fn expr(&self, expr: &Expression<'_>) -> Origins {
-        match expr {
-            Expression::Atom(t) if t.kind == "number" || t.boolean() => Origins::default(),
-            Expression::Atom(t) | Expression::Borrow(t, _) => self.local(*t),
-            Expression::Acquire(_, arg) => Origins {
+    fn expr(&self, expr: &Term<'_>) -> Origins {
+        match &expr.kind {
+            TermKind::Word(_) | TermKind::Bool(_) => Origins::default(),
+            TermKind::Read(local) | TermKind::Borrow(local, _) => self.local(*local),
+            TermKind::Acquire(arg) => Origins {
                 external: true,
                 ..self.expr(arg)
             },
-            Expression::Binary(_, a, b) => self.expr(a).join(self.expr(b)),
-            Expression::Call(None, t, args) if t.text == "Unseen" => self.expr(&args[0]),
-            Expression::Call(_, t, args) => {
-                let mut flow = self.results[&self.symbols[&t.offset]];
+            TermKind::Wrap(arg) => self.expr(arg),
+            TermKind::Compare(_, left, right) | TermKind::Arithmetic(_, left, right) => {
+                self.expr(left).join(self.expr(right))
+            }
+            TermKind::Call {
+                target, arguments, ..
+            } => {
+                let mut flow = self.results[&self.functions[*target].contract.name.offset];
                 if flow.arguments {
                     flow.arguments = false;
-                    for arg in args {
+                    for arg in arguments {
                         flow = flow.join(self.expr(arg));
                     }
                 }
@@ -78,31 +82,29 @@ impl Analysis<'_> {
         }
     }
 
-    fn block(&mut self, block: &Block<'_>) -> Origins {
+    fn block(&mut self, block: &Body<'_>) -> Origins {
         for stmt in &block.statements {
-            match stmt {
-                Statement::Bind { name, value, .. } => {
-                    let flow = self.expr(value);
-                    self.locals.insert(name.offset, flow);
-                }
-                Statement::Close(..) => (),
+            if let Instruction::Bind(declaration, value) = stmt {
+                let flow = self.expr(value);
+                self.locals.insert(declaration.name.offset, flow);
             }
         }
         match &block.exit {
-            Exit::Return(value) => self.expr(value),
-            Exit::Shadow(_, value) => Origins {
-                assumption: true,
-                ..self.expr(value)
-            },
-            Exit::When { condition, yes, no } => self
+            End::Return { value, trusted } => {
+                let mut flow = self.expr(value);
+                flow.assumption |= trusted.is_some();
+                flow
+            }
+            End::When { condition, yes, no } => self
                 .expr(condition)
                 .join(self.block(yes))
                 .join(self.block(no)),
-            Exit::If { name, yes, no, .. } => {
-                self.local(*name).join(self.block(yes)).join(self.block(no))
-            }
-            Exit::Open {
-                name,
+            End::If { local, yes, no, .. } => self
+                .local(*local)
+                .join(self.block(yes))
+                .join(self.block(no)),
+            End::Open {
+                result,
                 permit,
                 success,
                 failure,
@@ -112,7 +114,7 @@ impl Analysis<'_> {
                     external: true,
                     ..self.local(*permit)
                 };
-                self.locals.insert(name.offset, flow);
+                self.locals.insert(result.name.offset, flow);
                 flow.join(self.block(success)).join(self.block(failure))
             }
         }

@@ -9,12 +9,14 @@ pub struct AdmittedProject<'a> {
     programs: &'a [parser::Program<'a>],
     imports: &'a [HashMap<String, usize>],
     approved: &'a [bool],
+    source_digest: [u8; 32],
 }
 impl<'a> AdmittedProject<'a> {
     fn new(
         programs: &'a [parser::Program<'a>],
         imports: &'a [HashMap<String, usize>],
         approved: &'a [bool],
+        source_digest: [u8; 32],
     ) -> Result<Self, Diagnostic> {
         if programs.is_empty()
             || programs.len() != imports.len()
@@ -34,8 +36,13 @@ impl<'a> AdmittedProject<'a> {
             programs,
             imports,
             approved,
+            source_digest,
         })
     }
+    pub(crate) fn source_digest(&self) -> [u8; 32] {
+        self.source_digest
+    }
+
     pub fn programs(&self) -> &'a [parser::Program<'a>] {
         self.programs
     }
@@ -50,7 +57,7 @@ impl<'a> AdmittedProject<'a> {
         programs: &'a [parser::Program<'a>],
         imports: &'a [HashMap<String, usize>],
     ) -> Result<Self, Diagnostic> {
-        Self::new(programs, imports, &[false])
+        Self::new(programs, imports, &[false], [0; 32])
     }
 }
 struct Source {
@@ -315,9 +322,14 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         let index = sources.partition_point(|source| source.start <= error.0) - 1;
         sources[index].render(error)
     };
-    let verified =
-        check::check(&AdmittedProject::new(&programs, &imports, &approved).map_err(report)?)
-            .map_err(report)?;
+    let admitted = AdmittedProject::new(
+        &programs,
+        &imports,
+        &approved,
+        project_digest(&sources, &imports),
+    )
+    .map_err(report)?;
+    let verified = check::check(&admitted).map_err(report)?;
     if let Some(output) = output {
         use sha2::{Digest, Sha256};
         let modules: Vec<_> = sources
@@ -332,18 +344,9 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
             })
             .collect();
         let mut record = if let Some(entry) = verified.credential_entry() {
-            build_credential(
-                &entry,
-                &programs,
-                project_digest(&sources, &imports),
-                output,
-            )?
+            build_credential(&entry, &programs, output)?
         } else {
-            build_native(
-                &verified.native().map_err(report)?,
-                project_digest(&sources, &imports),
-                output,
-            )?
+            build_native(&verified.native().map_err(report)?, output)?
         };
         record["modules"] = modules.into();
         if crate::json_errors() {
@@ -378,7 +381,6 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
 fn build_credential(
     entry: &check::native::CredentialEntry,
     modules: &[parser::Program],
-    source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     use sha2::{Digest, Sha256};
@@ -398,7 +400,7 @@ fn build_credential(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o700);
     }
-    let bytes = shaper::image::credential(entry, source_digest, cfg!(windows))?;
+    let bytes = shaper::image::credential(entry, cfg!(windows))?;
     options
         .open(&path)
         .and_then(|mut f| f.write_all(&bytes))
@@ -406,7 +408,7 @@ fn build_credential(
     let file = crate::staging::locked_file(&path, true).map_err(|e| e.to_string())?;
     let measured = crate::council::inscription::read(&file)?;
     let (checked, steps) = crate::council::credential::replay_read_discard(&measured)?;
-    if checked.source_digest() != source_digest
+    if checked.source_digest() != entry.source_digest()
         || checked.result() != entry.result()
         || checked.windows() != cfg!(windows)
         || checked.entry().is_empty()
@@ -426,14 +428,13 @@ fn build_credential(
 
 fn build_native(
     native: &check::native::Program,
-    source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     if cfg!(all(
         target_arch = "x86_64",
         any(windows, target_os = "linux")
     )) {
-        return build_machine(native, source_digest, output);
+        return build_machine(native, output);
     }
     let generated = crate::council::check_rust(native, shaper::lower(native))?;
     crate::bootstrap::compile(&generated, output)
@@ -441,7 +442,6 @@ fn build_native(
 
 fn build_machine(
     native: &check::native::Program,
-    source_digest: [u8; 32],
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     use crate::council::inscription::Rule;
@@ -491,7 +491,7 @@ fn build_machine(
             shaper::image::literal(computed, cfg!(windows)),
         ),
     };
-    let proof = [source_digest.as_slice(), admitted.subject()].concat();
+    let proof = [native.source_digest().as_slice(), admitted.subject()].concat();
     publish_public(&word, &proof, rule, &image, output)
 }
 fn publish_public(
@@ -633,18 +633,14 @@ mod tests {
         let source = Source::read(path.canonicalize().unwrap(), 0).unwrap();
         let programs = [source.parse().unwrap_or_else(|e| panic!("{e}"))];
         let imports = [HashMap::new()];
-        let verified =
-            check::check(&AdmittedProject::untrusted_fixture(&programs, &imports).unwrap())
-                .unwrap();
+        let digest = project_digest(std::slice::from_ref(&source), &imports);
+        let admitted = AdmittedProject::new(&programs, &imports, &[false], digest).unwrap();
+        let verified = check::check(&admitted).unwrap();
         fs::write(&path, "function main() -> u16 { return 19 }").unwrap();
         let output = dir.join(format!("snapshot{}", std::env::consts::EXE_SUFFIX));
         let native = verified.native().unwrap();
-        let record = build_native(
-            &native,
-            project_digest(std::slice::from_ref(&source), &imports),
-            &output,
-        )
-        .unwrap();
+        assert_eq!(native.source_digest(), &digest);
+        let record = build_native(&native, &output).unwrap();
         if cfg!(all(
             target_arch = "x86_64",
             any(windows, target_os = "linux")
@@ -681,6 +677,27 @@ mod tests {
         let run = std::process::Command::new(&output).output().unwrap();
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "7");
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        {
+            // Rule 6 carries the digest. Replacing the source path after checking
+            // must change neither the embedded identity nor the lowered value.
+            fs::write(&path, "function main() -> u16 { bind x to 7 return 7 }").unwrap();
+            let source = Source::read(path.canonicalize().unwrap(), 0).unwrap();
+            let programs = [source.parse().unwrap_or_else(|e| panic!("{e}"))];
+            let digest = project_digest(std::slice::from_ref(&source), &imports);
+            let admitted = AdmittedProject::new(&programs, &imports, &[false], digest).unwrap();
+            let verified = check::check(&admitted).unwrap();
+            fs::write(&path, "function main() -> u16 { bind x to 8 return 8 }").unwrap();
+            let distinct = dir.join(format!("bound{}", std::env::consts::EXE_SUFFIX));
+            build_native(&verified.native().unwrap(), &distinct).unwrap();
+            let bytes = fs::read(&distinct).unwrap();
+            let claim = crate::council::inscription::replay(&bytes).unwrap();
+            assert_eq!(claim.value, 7);
+            assert_eq!(&claim.proof[..32], &digest);
+            assert!(verify_with_source(&distinct, &path).is_err());
+            fs::write(&path, &source.text).unwrap();
+            assert!(verify_with_source(&distinct, &path).is_ok());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -696,9 +713,13 @@ mod admission_tests {
             (vec![], vec![false]),
             (vec![HashMap::from([("alias".into(), 1)])], vec![false]),
         ] {
-            assert!(
-                AdmittedProject::new(std::slice::from_ref(&program), &imports, &approvals).is_err()
-            );
+            assert!(AdmittedProject::new(
+                std::slice::from_ref(&program),
+                &imports,
+                &approvals,
+                [0; 32]
+            )
+            .is_err());
         }
     }
 }
