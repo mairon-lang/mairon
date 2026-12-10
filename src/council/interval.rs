@@ -5,7 +5,10 @@ use crate::{
     Diagnostic,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    ops::RangeInclusive,
+};
 
 const MAX: u64 = u16::MAX as u64;
 #[derive(Clone, Copy)]
@@ -70,18 +73,7 @@ impl Range {
     /// stay in the hull, so subsequent checks remain conservative.
     pub(super) fn branch(self, op: Comparison, k: u64, taken: bool) -> Option<Self> {
         use Comparison::*;
-        let op = if taken {
-            op
-        } else {
-            match op {
-                Equal => Unequal,
-                Unequal => Equal,
-                Less => GreaterEqual,
-                LessEqual => Greater,
-                Greater => LessEqual,
-                GreaterEqual => Less,
-            }
-        };
+        let op = if taken { op } else { op.negated() };
         let Self(lo, hi) = self;
         let range = match op {
             Equal => Self(lo.max(k), hi.min(k)),
@@ -100,13 +92,21 @@ impl Range {
         let a = self;
         let r = match op {
             Arithmetic::Add => Range(a.0 + b.0, a.1 + b.1),
-            Arithmetic::Subtract => Range(a.0.checked_sub(b.1)?, a.1 - b.0),
+            Arithmetic::Subtract => return a.subtract(b, i64::MIN..=i64::MAX),
             Arithmetic::Multiply => Range(a.0 * b.0, a.1 * b.1),
             Arithmetic::Divide if b.0 > 0 => Range(a.0 / b.1, a.1 / b.0),
             Arithmetic::Remainder if b.0 > 0 => Range(0, a.1.min(b.1 - 1)),
             _ => return None,
         };
         (r.1 <= MAX).then_some(r)
+    }
+
+    /// Intersect the interval bounds for the mathematical difference with
+    /// facts established about this same difference on the current path.
+    pub(super) fn subtract(self, rhs: Self, bounds: RangeInclusive<i64>) -> Option<Self> {
+        let lo = (self.0 as i64 - rhs.1 as i64).max(*bounds.start());
+        let hi = (self.1 as i64 - rhs.0 as i64).min(*bounds.end());
+        (0 <= lo && lo <= hi && hi <= MAX as i64).then_some(Self(lo as u64, hi as u64))
     }
 }
 fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option<Range> {

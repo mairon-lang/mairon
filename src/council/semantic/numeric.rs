@@ -1,5 +1,5 @@
 //! Sufficient integer proofs over resolved source, including effectful
-//! functions. Inconclusive intervals and offsets keep their Forge obligations.
+//! functions. Inconclusive ranges and comparisons keep their Forge obligations.
 use crate::{
     check::{
         native::{Arithmetic, Comparison},
@@ -11,6 +11,9 @@ use crate::{
     Diagnostic,
 };
 use std::collections::{HashMap, HashSet};
+
+mod relations;
+use relations::Relations;
 
 #[derive(serde::Serialize)]
 struct Obligation {
@@ -27,6 +30,31 @@ pub(crate) struct Coverage {
 }
 
 type Locals = HashMap<usize, Word>;
+
+#[derive(Clone, Copy)]
+enum Guard {
+    Literal(usize, Comparison, u64),
+    Difference(Difference, Comparison),
+}
+
+/// A mathematical difference between two distinct local values, adjusted by
+/// a constant. Each operand has previously been checked as a word.
+#[derive(Clone, Copy)]
+struct Difference {
+    origins: (usize, usize),
+    delta: i64,
+}
+
+impl Difference {
+    fn between(left: Word, right: Word) -> Option<Self> {
+        let (left, right) = (left.offset?, right.offset?);
+        let origins = (left.origin?, right.origin?);
+        (origins.0 != origins.1).then_some(Self {
+            origins,
+            delta: left.delta.checked_sub(right.delta)?,
+        })
+    }
+}
 
 /// A checked word may also equal one immutable local value plus an offset.
 /// A missing origin denotes a constant; a missing offset denotes a range only.
@@ -85,7 +113,7 @@ impl Word {
         self
     }
 
-    fn arithmetic(self, op: Arithmetic, right: Self) -> Option<Self> {
+    fn arithmetic(self, op: Arithmetic, right: Self, relations: &mut Relations) -> Option<Self> {
         let offset = self
             .offset
             .and_then(|left| left.arithmetic(op, right.offset?));
@@ -94,6 +122,13 @@ impl Word {
                 origin: None,
                 delta,
             }) => Range::literal(u16::try_from(delta).ok()?),
+            _ if matches!(op, Arithmetic::Subtract) => {
+                let bounds = Difference::between(self, right)
+                    .map_or(i64::MIN..=i64::MAX, |difference| {
+                        relations.bounds(difference)
+                    });
+                self.range.subtract(right.range, bounds)?
+            }
             _ => self.range.arithmetic(op, right.range)?,
         };
         Some(Self { range, offset })
@@ -121,6 +156,7 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
         ir,
         domains,
         established_returns: HashSet::new(),
+        relations: Relations::default(),
         coverage: Coverage::default(),
     };
     let mut order: Vec<_> = ir.functions.iter().collect();
@@ -153,6 +189,7 @@ struct Replay<'a, 'r> {
     ir: &'r TypedProject<'a>,
     domains: HashMap<usize, Domain>,
     established_returns: HashSet<usize>,
+    relations: Relations,
     coverage: Coverage,
 }
 
@@ -227,7 +264,9 @@ impl Replay<'_, '_> {
             TermKind::Arithmetic(op, left, right) => {
                 let a = self.term(left, c, locals);
                 let b = self.term(right, c, locals);
-                let result = a.zip(b).and_then(|(a, b)| a.arithmetic(*op, b));
+                let result = a
+                    .zip(b)
+                    .and_then(|(a, b)| a.arithmetic(*op, b, &mut self.relations));
                 self.note(c, term.site, "arithmetic", result.is_some());
                 result
             }
@@ -252,6 +291,21 @@ impl Replay<'_, '_> {
                     _ => None,
                 }
             }
+        }
+    }
+
+    fn guard(&mut self, condition: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Guard> {
+        let TermKind::Compare(op, left, right) = &condition.kind else {
+            self.term(condition, c, locals);
+            return None;
+        };
+        let a = self.term(left, c, locals);
+        let b = self.term(right, c, locals);
+        match (&left.kind, &right.kind) {
+            (TermKind::Read(l), TermKind::Word(k)) => {
+                Some(Guard::Literal(l.declaration.name.offset, *op, (*k).into()))
+            }
+            _ => Some(Guard::Difference(Difference::between(a?, b?)?, *op)),
         }
     }
 
@@ -297,20 +351,15 @@ impl Replay<'_, '_> {
                     [yes, no],
                     c,
                     locals,
-                    Some((local.declaration.name.offset, *comparison, *bound)),
+                    Some(Guard::Literal(
+                        local.declaration.name.offset,
+                        *comparison,
+                        *bound,
+                    )),
                 );
             }
             End::When { condition, yes, no } => {
-                self.term(condition, c, locals);
-                let guard = match &condition.kind {
-                    TermKind::Compare(op, left, right) => match (&left.kind, &right.kind) {
-                        (TermKind::Read(l), TermKind::Word(k)) => {
-                            Some((l.declaration.name.offset, *op, (*k).into()))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
+                let guard = self.guard(condition, c, locals);
                 self.branches([yes, no], c, locals, guard);
             }
         }
@@ -326,9 +375,12 @@ impl Replay<'_, '_> {
         arms: [&Body<'_>; 2],
         c: &Contract<'_>,
         locals: &mut Locals,
-        guard: Option<(usize, Comparison, u64)>,
+        guard: Option<Guard>,
     ) {
-        let narrowed = guard.and_then(|(id, op, k)| locals.get(&id).map(|&r| (id, op, k, r)));
+        let narrowed = match guard {
+            Some(Guard::Literal(id, op, k)) => locals.get(&id).map(|&w| (id, op, k, w)),
+            _ => None,
+        };
         for (arm, outcome) in arms.into_iter().zip([true, false]) {
             if let Some((id, op, k, original)) = narrowed {
                 // Infeasible branches keep their original range for coverage.
@@ -339,7 +391,13 @@ impl Replay<'_, '_> {
                     .unwrap_or(original.range);
                 locals.insert(id, Word { range, ..original });
             }
+            let outer = self.relations.len();
+            if let Some(Guard::Difference(difference, op)) = guard {
+                let op = if outcome { op } else { op.negated() };
+                self.relations.assume(difference, op);
+            }
             self.block(arm, c, locals);
+            self.relations.restore(outer);
         }
         if let Some((id, _, _, original)) = narrowed {
             locals.insert(id, original);
@@ -351,6 +409,75 @@ impl Replay<'_, '_> {
 mod tests {
     use super::*;
 
+    fn replay(text: &str) -> Coverage {
+        let parsed = [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        // Coverage on these fixtures does not grant authorization or replace
+        // the other source checks that run before numeric replay.
+        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+        check(&ir).unwrap()
+    }
+
+    #[test]
+    fn comparison_facts_stay_with_their_operands_and_arm() {
+        let text = "
+            function sibling(a:u16, b:u16) -> u16 {
+                if a >= b { return a - b } else { return a - b }
+            }
+            function distinct(a:u16, b:u16, c:u16) -> u16 {
+                if a >= b { return a - c } else { return 0 }
+            }
+            function unchecked(a:u16, b:u16) -> u16 {
+                if a + 1 <= b { return b - a } else { return 0 }
+            }";
+        let coverage = replay(text);
+        let has = |entries: &[Obligation], offset| {
+            entries
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic")
+        };
+        assert!(has(&coverage.proved, text.find("- b").unwrap()));
+        for site in [text.rfind("- b"), text.find("- c"), text.find("- a")] {
+            let site = site.unwrap();
+            assert!(has(&coverage.forge_checked, site));
+            assert!(!has(&coverage.proved, site));
+        }
+    }
+
+    #[test]
+    fn chained_bounds_do_not_escape_or_turn_disequality_into_order() {
+        let text = "
+            function sibling(a:u16, b:u16, c:u16) -> u16 {
+                if a >= b {
+                    if b >= c { return a - c } else { return a - c }
+                } else { return 0 }
+            }
+            function unordered(x:u16, y:u16, z:u16) -> u16 {
+                if x >= y {
+                    if y != z { return x - z } else { return 0 }
+                } else { return 0 }
+            }
+            function contradictory(p:u16, q:u16, r:u16) -> u16 {
+                if p >= q {
+                    if q >= r {
+                        if r > p { return p - r } else { return 0 }
+                    } else { return 0 }
+                } else { return 0 }
+            }";
+        let coverage = replay(text);
+        let has = |entries: &[Obligation], offset| {
+            entries
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic")
+        };
+        assert!(has(&coverage.proved, text.find("- c").unwrap()));
+        for site in [text.rfind("- c"), text.find("- z"), text.find("- r")] {
+            let site = site.unwrap();
+            assert!(has(&coverage.forge_checked, site));
+            assert!(!has(&coverage.proved, site));
+        }
+    }
+
     #[test]
     fn offsets_require_the_same_evaluated_origin_and_checked_operands() {
         let text = "
@@ -361,10 +488,7 @@ mod tests {
             function underflow(n:BelowMax) -> u16 { return n - (n + 1) }
             function calls(a:u16, b:u16) -> u16 { return id(a) - id(b) }
             function reuse(n:u16) -> u16 { bind a to id(n) return a - a }";
-        let parsed = [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
-        let imports = [HashMap::new()];
-        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
-        let coverage = check(&ir).unwrap();
+        let coverage = replay(text);
         for expression in ["- b", "- (n + 1)", "- id(b)"] {
             let sites: Vec<_> = text
                 .match_indices(expression)
@@ -392,12 +516,7 @@ mod tests {
             type Positive = u16 where itself > 0
             function assume(n:u16) -> Positive ! {Shadow} { shadow { return n } }
             function use(n:u16) -> u16 ! {Shadow} { return 7 / assume(n) }";
-        let parsed = [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
-        let imports = [HashMap::new()];
-        // Coverage on this fixture does not grant authorization. Normal
-        // source admission establishes that separately before replay.
-        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
-        let coverage = check(&ir).unwrap();
+        let coverage = replay(text);
         assert_eq!(coverage.trusted_returns.len(), 1);
         assert!(coverage.forge_checked.iter().any(|entry| {
             entry.offset == text.find("/ assume").unwrap() && entry.kind == "arithmetic"

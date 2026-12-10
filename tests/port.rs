@@ -2082,6 +2082,10 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         type Small = u16 where itself <= 3
         type Zero = u16 where itself == 0
         type One = u16 where itself == 1
+        type Two = u16 where itself == 2
+        type Positive = u16 where itself > 0
+        type BelowMax = u16 where itself < 65535
+        type EvenSample = u16 where itself <= 4 && itself != 1 && itself != 3
         function reduce(n:u16) -> Small { return n % 4 }
         function probe(permit:show FileRead, n:u16) -> Small ! {Disk} {
             if bind file to Disk.open(permit) {
@@ -2101,6 +2105,29 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         }
         function ordered(a:u16, b:u16) -> u16 {
             if a >= b { return a - b } else { return 0 }
+        }
+        function strict(a:u16, b:u16) -> Positive {
+            if a <= b { return 1 } else { return a - b }
+        }
+        function adjacent(a:BelowMax, b:u16) -> One {
+            if a + 1 == b {
+                bind copy to b
+                return copy - a
+            } else { return 1 }
+        }
+        function indirect(a:u16, b:u16, c:u16) -> u16 {
+            if a >= b {
+                if b >= c { return a - c } else { return 0 }
+            } else { return 0 }
+        }
+        function exact_chain(a:BelowMax, b:BelowMax, c:u16) -> Two {
+            if b == a + 1 {
+                if b + 1 == c { return c - a } else { return 2 }
+            } else { return 2 }
+        }
+        function remainder_sample(n:u16) -> EvenSample {
+            bind residue to n % 3
+            return residue + residue
         }";
     let dir = std::env::temp_dir().join(format!("forge-numeric-replay-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -2121,7 +2148,8 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
     let numeric = &receipt["numeric_replay"];
     let covers = |section: &str, function: &str, site: &str, kind: &str| {
         let id = source.find(function).unwrap();
-        let offset = source.find(site).unwrap();
+        let body = source[id..].split("\n        function ").next().unwrap();
+        let offset = id + body.find(site).unwrap();
         numeric[section].as_array().unwrap().iter().any(|entry| {
             entry["function"] == id && entry["offset"] == offset && entry["kind"] == kind
         })
@@ -2139,7 +2167,22 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
     assert!(covers("proved", "offset(n", "+ 1", "arithmetic"));
     assert!(covers("proved", "offset(n", "- n\n", "arithmetic"));
     assert!(covers("proved", "offset(n", "- n\n", "return"));
-    assert!(covers("forge_checked", "ordered(a", "- b", "arithmetic"));
-    assert!(!covers("proved", "ordered(a", "- b", "arithmetic"));
+    assert!(covers("proved", "ordered(a", "- b", "arithmetic"));
+    assert!(covers("proved", "strict(a", "- b", "return"));
+    assert!(covers("proved", "adjacent(a", "- a", "return"));
+    assert!(covers("proved", "indirect(a", "- c", "arithmetic"));
+    assert!(covers("proved", "exact_chain(a", "- a", "return"));
+    assert!(covers(
+        "proved",
+        "remainder_sample(n",
+        "+ residue",
+        "arithmetic"
+    ));
+    assert!(covers(
+        "forge_checked",
+        "remainder_sample(n",
+        "+ residue",
+        "return"
+    ));
     assert_eq!(numeric["trusted_returns"], serde_json::json!([]));
 }

@@ -499,6 +499,17 @@ impl Comparison {
             Self::GreaterEqual => ">=",
         }
     }
+
+    pub(crate) fn negated(self) -> Self {
+        match self {
+            Self::Equal => Self::Unequal,
+            Self::Unequal => Self::Equal,
+            Self::Less => Self::GreaterEqual,
+            Self::LessEqual => Self::Greater,
+            Self::Greater => Self::LessEqual,
+            Self::GreaterEqual => Self::Less,
+        }
+    }
 }
 impl Arithmetic {
     pub(crate) fn resolve(op: Token<'_>) -> Result<Self, Diagnostic> {

@@ -1,5 +1,6 @@
 From Coq Require Import Arith Lia List ZArith.
 Require Import PublicIntegers.
+Import ListNotations.
 
 Definition inside (l h x : nat) := l <= x /\ x <= h.
 
@@ -50,6 +51,26 @@ Lemma evaluated_offset_subtract : forall x y r origin delta,
   at_offset r origin (delta - Z.of_nat (number y))%Z.
 Proof. unfold at_offset, computes. intros x y r origin delta hx [ordered result]. lia. Qed.
 
+Theorem subtraction_in_difference_bounds : forall functions rho x y vx vy lo hi,
+  evaluates functions rho x vx -> evaluates functions rho y vy ->
+  (lo <= Z.of_nat (number vx) - Z.of_nat (number vy) <= hi)%Z ->
+  (0 <= lo)%Z -> (hi < 65536)%Z ->
+  exists v, evaluates functions rho (binary sub x y) v /\
+    (lo <= Z.of_nat (number v) <= hi)%Z.
+Proof.
+  intros functions rho x y vx vy lo hi ex ey fit lower upper.
+  assert (ordered : number vy <= number vx) by lia.
+  assert (valid : number vx - number vy < 65536).
+  { apply Nat.le_lt_trans with (number vx).
+    - apply Nat.le_sub_l.
+    - exact (proj2_sig vx). }
+  exists (exist _ (number vx - number vy) valid).
+  split.
+  - eapply binary_value; [exact ex | exact ey |]. split; [exact ordered | reflexivity].
+  - change (lo <= Z.of_nat (number vx - number vy) <= hi)%Z.
+    rewrite Nat2Z.inj_sub by exact ordered. lia.
+Qed.
+
 Theorem common_origin_subtraction : forall functions rho x y vx vy origin dx dy,
   evaluates functions rho x vx -> evaluates functions rho y vy ->
   at_offset vx origin dx -> at_offset vy origin dy ->
@@ -59,17 +80,74 @@ Theorem common_origin_subtraction : forall functions rho x y vx vy origin dx dy,
 Proof.
   intros functions rho x y vx vy origin dx dy ex ey hx hy fits.
   unfold at_offset in hx, hy.
-  assert (ordered : number vy <= number vx) by lia.
-  assert (valid : number vx - number vy < 65536).
-  { apply Nat.le_lt_trans with (number vx).
-    - apply Nat.le_sub_l.
-    - exact (proj2_sig vx). }
-  exists (exist _ (number vx - number vy) valid).
-  split.
-  - eapply binary_value; [exact ex | exact ey |]. split; [exact ordered | reflexivity].
-  - change (Z.of_nat (number vx - number vy) = dx - dy)%Z.
-    rewrite Nat2Z.inj_sub by exact ordered. lia.
+  destruct (subtraction_in_difference_bounds functions rho x y vx vy
+    (dx-dy)%Z (dx-dy)%Z ex ey) as [v [ev bounds]]; try lia.
+  exists v. split; [exact ev | lia].
 Qed.
+
+Definition negate_comparison (op : comparison) : comparison :=
+  match op with eq => ne | ne => eq | lt => ge | le => gt | gt => le | ge => lt end.
+
+Definition difference_holds (op : comparison) (difference limit : Z) : Prop :=
+  match op with
+  | eq => difference = limit | ne => difference <> limit
+  | lt => (difference < limit)%Z | le => (difference <= limit)%Z
+  | gt => (limit < difference)%Z | ge => (limit <= difference)%Z
+  end.
+
+Lemma observed_comparison_bounds : forall op a b taken,
+  compare op a b = taken ->
+  difference_holds (if taken then op else negate_comparison op) (Z.of_nat a - Z.of_nat b)%Z 0.
+Proof.
+  intros op a b taken observed. destruct op, taken; simpl in *;
+    first [apply Nat.eqb_eq in observed | apply Nat.eqb_neq in observed
+         | apply Bool.negb_true_iff, Nat.eqb_neq in observed
+         | apply Bool.negb_false_iff, Nat.eqb_eq in observed
+         | apply Nat.ltb_lt in observed | apply Nat.ltb_ge in observed
+         | apply Nat.leb_le in observed | apply Nat.leb_gt in observed]; lia.
+Qed.
+
+Definition difference_edge := (nat * nat * Z)%type.
+
+Definition comparison_edges (op : comparison) (left right : nat) (delta : Z)
+    : list difference_edge :=
+  match op with
+  | eq => [(right, left, (-delta)%Z); (left, right, delta)]
+  | ne => []
+  | lt => [(right, left, (-delta - 1)%Z)]
+  | le => [(right, left, (-delta)%Z)]
+  | gt => [(left, right, (delta - 1)%Z)]
+  | ge => [(left, right, delta)]
+  end.
+
+Definition edge_holds (values : nat -> Z) (edge : difference_edge) : Prop :=
+  let '(source, target, upper) := edge in (values target - values source <= upper)%Z.
+
+Lemma comparison_edges_hold : forall values op left right delta,
+  difference_holds op (values left - values right + delta)%Z 0 ->
+  Forall (edge_holds values) (comparison_edges op left right delta).
+Proof. intros values op. destruct op; cbn; intros; repeat constructor; cbn; lia. Qed.
+
+Inductive difference_path (edges : list difference_edge) : nat -> nat -> Z -> Prop :=
+| empty_difference_path origin : difference_path edges origin origin 0
+| extend_difference_path source via target prefix upper :
+    difference_path edges source via prefix -> In (via, target, upper) edges ->
+    difference_path edges source target (prefix + upper)%Z.
+
+Theorem difference_path_holds : forall edges values source target upper,
+  Forall (edge_holds values) edges -> difference_path edges source target upper ->
+  (values target - values source <= upper)%Z.
+Proof.
+  intros edges values source target upper valid path.
+  rewrite Forall_forall in valid.
+  induction path as [origin | source via target prefix upper path IH member]; [lia |].
+  specialize (valid _ member). cbn in valid. lia.
+Qed.
+
+Lemma difference_path_bounds : forall values left right delta forward backward,
+  edge_holds values (right, left, forward) -> edge_holds values (left, right, backward) ->
+  (delta - backward <= values left - values right + delta <= delta + forward)%Z.
+Proof. unfold edge_holds. intros. lia. Qed.
 
 Section Rules.
 Variable functions : nat -> option (list nat * block).
