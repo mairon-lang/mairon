@@ -1,0 +1,94 @@
+use super::Origin;
+use std::collections::BTreeMap;
+
+// Bound both Cartesian expansion work and each retained factor list.
+const MAX_MONOMIALS: usize = 16;
+const MAX_FACTORS: usize = 16;
+
+/// A sum of integer coefficients times sorted products of word origins.
+/// Empty factors denote a constant and zero coefficients are omitted.
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+pub(super) struct Polynomial(BTreeMap<Box<[Origin]>, i64>);
+
+impl Polynomial {
+    pub(super) fn atom(origin: Option<Origin>) -> Self {
+        let mut polynomial = Self::default();
+        if let Some(origin) = origin {
+            polynomial.0.insert(Box::new([origin]), 1);
+        }
+        polynomial
+    }
+
+    pub(super) fn shift(mut self, delta: i64) -> Option<Self> {
+        self.accumulate(Box::new([]), delta)?;
+        Some(self)
+    }
+
+    pub(super) fn add(mut self, right: Self) -> Option<Self> {
+        for (factors, coefficient) in right.0 {
+            self.accumulate(factors, coefficient)?;
+        }
+        Some(self)
+    }
+
+    pub(super) fn multiply(&self, right: &Self) -> Option<Self> {
+        if self.0.len() * right.0.len() > MAX_MONOMIALS {
+            return None;
+        }
+        let mut product = Self::default();
+        for (left, a) in &self.0 {
+            for (right, b) in &right.0 {
+                if left.len() + right.len() > MAX_FACTORS {
+                    return None;
+                }
+                let mut factors = Vec::with_capacity(left.len() + right.len());
+                factors.extend_from_slice(left);
+                factors.extend_from_slice(right);
+                factors.sort_unstable();
+                product.accumulate(factors.into_boxed_slice(), a.checked_mul(*b)?)?;
+            }
+        }
+        Some(product)
+    }
+
+    fn accumulate(&mut self, factors: Box<[Origin]>, coefficient: i64) -> Option<()> {
+        let previous = self.0.get(&factors).copied().unwrap_or(0);
+        let coefficient = previous.checked_add(coefficient)?;
+        if coefficient == 0 {
+            self.0.remove(&factors);
+        } else {
+            self.0.insert(factors, coefficient);
+        }
+        (self.0.len() <= MAX_MONOMIALS).then_some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polynomial_expansion_drops_unrepresentable_coefficients_and_terms() {
+        let max = Polynomial::default().shift(i64::MAX).unwrap();
+        assert!(max.clone().shift(1).is_none());
+        assert!(max
+            .multiply(&Polynomial::default().shift(2).unwrap())
+            .is_none());
+
+        let mut sum = Polynomial::default();
+        for id in 0..MAX_MONOMIALS {
+            sum = sum.add(Polynomial::atom(Some(Origin::Local(id)))).unwrap();
+        }
+        assert!(sum.multiply(&sum).is_none());
+        assert!(sum
+            .add(Polynomial::atom(Some(Origin::Local(MAX_MONOMIALS))))
+            .is_none());
+
+        let atom = Polynomial::atom(Some(Origin::Local(0)));
+        let mut power = atom.clone();
+        for _ in 1..MAX_FACTORS {
+            power = power.multiply(&atom).unwrap();
+        }
+        assert!(power.multiply(&atom).is_none());
+    }
+}

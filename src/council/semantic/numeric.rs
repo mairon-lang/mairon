@@ -12,8 +12,10 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
+mod identities;
 mod relations;
 mod residues;
+use identities::ArithmeticOrigins;
 use relations::Relations;
 use residues::Residue;
 
@@ -58,7 +60,7 @@ impl Difference {
     }
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Origin {
     Local(usize),
     Arithmetic(usize),
@@ -67,7 +69,7 @@ enum Origin {
 /// A checked word may also equal an immutable word origin plus an offset.
 /// A missing origin denotes a constant. Without an offset, the word carries
 /// only its range and residue.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Offset {
     origin: Option<Origin>,
     delta: i64,
@@ -186,7 +188,7 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
         domains,
         established_returns: HashSet::new(),
         relations: Relations::default(),
-        arithmetic_origins: HashMap::new(),
+        arithmetic_origins: ArithmeticOrigins::default(),
         coverage: Coverage::default(),
     };
     let mut order: Vec<_> = ir.functions.iter().collect();
@@ -220,22 +222,17 @@ struct Replay<'a, 'r> {
     domains: HashMap<usize, Domain>,
     established_returns: HashSet<usize>,
     relations: Relations,
-    arithmetic_origins: HashMap<(Arithmetic, Offset, Offset), usize>,
+    arithmetic_origins: ArithmeticOrigins,
     coverage: Coverage,
 }
 
 impl Replay<'_, '_> {
     fn arithmetic(&mut self, op: Arithmetic, left: Word, right: Word) -> Option<Word> {
         let result = left.arithmetic(op, right, &mut self.relations)?;
-        // Only a checked operation on known word values gets a reusable
-        // identity. Two calls do not share an identity through this rule.
+        // Normalize the evidence only after checking the written operation.
+        // Separate calls do not supply a reusable operand identity.
         if let (None, Some(left), Some(right)) = (result.offset, left.offset, right.offset) {
-            let next = self.arithmetic_origins.len();
-            let id = *self
-                .arithmetic_origins
-                .entry((op, left, right))
-                .or_insert(next);
-            Some(result.with_origin(Origin::Arithmetic(id)))
+            Some(result.with_origin(self.arithmetic_origins.origin(op, left, right)))
         } else {
             Some(result)
         }
@@ -585,6 +582,92 @@ mod tests {
                     .any(|entry| { entry.offset == offset && entry.kind == "arithmetic" }));
             }
         }
+    }
+
+    #[test]
+    fn operand_order_only_disappears_for_checked_commutative_operations() {
+        let text = "
+            type Positive = u16 where itself > 0
+            function quotients(a:Positive, b:Positive) -> u16 {
+                return (a / b) - (b / a)
+            }
+            function remainders(a:Positive, b:Positive) -> u16 {
+                return (a % b) - (b % a)
+            }
+            function overflow(n:u16) -> u16 { return (n * 2) - (2 * n) }";
+        let coverage = replay(text);
+        for site in ["/ b", "/ a", "% b", "% a"] {
+            let offset = text.find(site).unwrap();
+            assert!(coverage
+                .proved
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic"));
+        }
+        for site in ["- (b /", "- (b %", "* 2", "* n", "- (2"] {
+            let offset = text.find(site).unwrap();
+            assert!(coverage
+                .forge_checked
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic"));
+            assert!(!coverage
+                .proved
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic"));
+        }
+    }
+
+    #[test]
+    fn grouping_preserves_multiplicity_and_intermediate_checks() {
+        let text = "
+            type Small = u16 where itself <= 3
+            function different_terms(a:Small, b:Small, c:Small) -> u16 {
+                return ((a + b) + b) - (a + (b + c))
+            }
+            function unsafe_group() -> u16 { return ((65535 * 2) * 0) - (65535 * (2 * 0)) }";
+        let coverage = replay(text);
+        for site in ["- (a", "* 2", "- (65535"] {
+            let offset = text.find(site).unwrap();
+            assert!(coverage
+                .forge_checked
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic"));
+            assert!(!coverage
+                .proved
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic"));
+        }
+        let offset = text.find("* (2 * 0)").unwrap();
+        assert!(coverage
+            .proved
+            .iter()
+            .any(|e| e.offset == offset && e.kind == "arithmetic"));
+    }
+
+    #[test]
+    fn distribution_keeps_coefficients_and_written_overflow_checks() {
+        let text = "
+            type Small = u16 where itself <= 3
+            function different_polynomials(a:Small, b:Small, c:Small) -> u16 {
+                return (a * (b + c)) - ((a * b) + (a * b))
+            }
+            function overflow() -> u16 { return (65535 * (2 - 1)) - ((65535 * 2) - 65535) }";
+        let coverage = replay(text);
+        for site in ["- ((a", "* 2", "- ((65535"] {
+            let offset = text.find(site).unwrap();
+            assert!(coverage
+                .forge_checked
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic"));
+            assert!(!coverage
+                .proved
+                .iter()
+                .any(|e| e.offset == offset && e.kind == "arithmetic"));
+        }
+        let offset = text.find("* (2 - 1)").unwrap();
+        assert!(coverage
+            .proved
+            .iter()
+            .any(|e| e.offset == offset && e.kind == "arithmetic"));
     }
 
     #[test]

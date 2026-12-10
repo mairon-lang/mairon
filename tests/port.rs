@@ -2145,6 +2145,28 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         }
         function reordered_products(n:u16) -> Zero {
             return ((n % 3) * 2) - (2 * (n % 3))
+        }
+        function reordered_sum(a:Small, b:Small, c:Small) -> Zero {
+            return ((a * b) + c) - (c + (b * a))
+        }
+        function regrouped_sum(a:Small, b:Small, c:Small) -> Zero {
+            bind prefix to a + b
+            return (prefix + c) - (a + (b + c))
+        }
+        function regrouped_shift(a:Small, b:Small, c:Small) -> Zero {
+            return ((a + 1) + (b + c)) - (a + ((b + 1) + c))
+        }
+        function regrouped_product(a:Small, b:Small, c:Small) -> Zero {
+            return ((a * b) * c) - (c * (b * a))
+        }
+        function distributed(a:Small, b:Small, c:Small) -> Zero {
+            return (a * (b + c)) - ((a * b) + (a * c))
+        }
+        function distributed_shift(a:Small, b:Small, c:Small) -> Zero {
+            return (a * ((b + 1) + c)) - (((a * b) + (a * c)) + a)
+        }
+        function quotient_identity(n:Small) -> Zero {
+            return ((n * 2) / 2) - n
         }";
     let dir = std::env::temp_dir().join(format!("forge-numeric-replay-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -2213,9 +2235,23 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
     assert!(covers("proved", "alias_remainder(n", "- (n", "return"));
     assert!(covers("proved", "twice_remainder(n", "+ (n", "return"));
     assert!(covers(
-        "forge_checked",
+        "proved",
         "reordered_products(n",
         "- (2",
+        "arithmetic"
+    ));
+    assert!(covers("proved", "reordered_products(n", "- (2", "return"));
+    assert!(covers("proved", "reordered_sum(a", "- (c", "return"));
+    assert!(covers("proved", "regrouped_sum(a", "- (a", "return"));
+    assert!(covers("proved", "regrouped_shift(a", "- (a", "return"));
+    assert!(covers("proved", "regrouped_product(a", "- (c", "return"));
+    assert!(covers("proved", "distributed(a", "- ((a", "arithmetic"));
+    assert!(covers("proved", "distributed(a", "- ((a", "return"));
+    assert!(covers("proved", "distributed_shift(a", "- (((a", "return"));
+    assert!(covers(
+        "forge_checked",
+        "quotient_identity(n",
+        "- n",
         "arithmetic"
     ));
     assert_eq!(numeric["trusted_returns"], serde_json::json!([]));
