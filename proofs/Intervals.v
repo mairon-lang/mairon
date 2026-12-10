@@ -192,6 +192,68 @@ Proof.
   - apply Nat.leb_le. lia.
 Qed.
 
+Definition in_residue (step residue value : Z) := (step | value - residue)%Z.
+
+Lemma residue_add : forall a b step rx ry x y,
+  (step | a)%Z -> (step | b)%Z -> in_residue a rx x -> in_residue b ry y ->
+  in_residue step (rx + ry)%Z (x + y)%Z.
+Proof.
+  unfold in_residue. intros a b step rx ry x y [m hm] [n hn] [i hx] [j hy].
+  replace x with (rx + i*a)%Z by lia.
+  replace y with (ry + j*b)%Z by lia.
+  rewrite hm, hn. exists (i*m + j*n)%Z. ring.
+Qed.
+
+Lemma residue_subtract : forall a b step rx ry x y,
+  (step | a)%Z -> (step | b)%Z -> in_residue a rx x -> in_residue b ry y ->
+  in_residue step (rx - ry)%Z (x - y)%Z.
+Proof.
+  unfold in_residue. intros a b step rx ry x y [m hm] [n hn] [i hx] [j hy].
+  replace x with (rx + i*a)%Z by lia.
+  replace y with (ry + j*b)%Z by lia.
+  rewrite hm, hn. exists (i*m - j*n)%Z. ring.
+Qed.
+
+Lemma residue_multiply : forall a b step rx ry x y,
+  (step | a * ry)%Z -> (step | b * rx)%Z -> (step | a * b)%Z ->
+  in_residue a rx x -> in_residue b ry y -> in_residue step (rx * ry)%Z (x * y)%Z.
+Proof.
+  unfold in_residue. intros a b step rx ry x y [m hm] [n hn] [p hp] [i hx] [j hy].
+  replace x with (rx + i*a)%Z by lia.
+  replace y with (ry + j*b)%Z by lia.
+  replace ((rx + i*a)*(ry + j*b) - rx*ry)%Z
+    with (i*(a*ry) + j*(b*rx) + i*j*(a*b))%Z by ring.
+  rewrite hm, hn, hp. exists (i*m + j*n + i*j*p)%Z. ring.
+Qed.
+
+Lemma residue_add_alias : forall step residue x y delta,
+  in_residue step residue x -> (y = x + delta)%Z ->
+  in_residue (2 * step)%Z (2 * residue + delta)%Z (x + y)%Z.
+Proof. unfold in_residue. intros step residue x y delta [i hx] hy. exists i. nia. Qed.
+
+Lemma residue_normalize : forall step residue value,
+  (0 < step)%Z -> in_residue step residue value ->
+  in_residue step (residue mod step)%Z value.
+Proof.
+  unfold in_residue. intros step residue value positive [q hq].
+  pose proof (Z.div_mod residue step ltac:(lia)) as hmod.
+  exists (q + residue / step)%Z. nia.
+Qed.
+
+Lemma normalized_residue_test : forall step residue value,
+  (0 < step)%Z -> (0 <= residue < step)%Z -> in_residue step residue value ->
+  (value mod step = residue)%Z.
+Proof.
+  unfold in_residue. intros step residue value positive normalized [q hq].
+  replace value with (residue + q*step)%Z by lia.
+  rewrite Z.mod_add by lia. now apply Z.mod_small.
+Qed.
+
+Lemma residue_excludes_word : forall step residue value excluded,
+  in_residue step residue (Z.of_nat value) -> ~ in_residue step residue (Z.of_nat excluded) ->
+  compare ne value excluded = true.
+Proof. simpl. intros. apply Bool.negb_true_iff, Nat.eqb_neq. congruence. Qed.
+
 Section Blocks.
 Variable functions : nat -> option (list nat * block).
 Variable predicates : list (comparison * nat).

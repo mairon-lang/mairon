@@ -63,3 +63,39 @@ with returns : env -> block -> word -> Prop :=
 Theorem division_requires_nonzero : forall a b r, computes divide a b r -> b <> 0.
 Proof. intros a b r [nz _]. exact nz. Qed.
 End Program.
+
+Lemma computes_deterministic : forall op a b x y,
+  computes op a b x -> computes op a b y -> x = y.
+Proof. destruct op; unfold computes; intros; intuition congruence. Qed.
+
+Inductive word_tree : expr -> Prop :=
+| word_literal v : word_tree (literal v)
+| word_local id : word_tree (local id)
+| word_binary op x y : word_tree x -> word_tree y -> word_tree (binary op x y).
+
+Theorem word_tree_evaluates_uniquely : forall functions rho e,
+  word_tree e -> forall x y,
+  evaluates functions rho e x -> evaluates functions rho e y -> number x = number y.
+Proof.
+  intros functions rho e tree.
+  induction tree as [v | id | op left right left_tree IHl right_tree IHr];
+    intros x y evx evy.
+  - inversion evx; inversion evy; subst; reflexivity.
+  - inversion evx; inversion evy; subst; congruence.
+  - inversion evx as [| | rho1 op1 l1 r1 a1 b1 out1 ea1 eb1 calc1 |]; subst.
+    inversion evy as [| | rho2 op2 l2 r2 a2 b2 out2 ea2 eb2 calc2 |]; subst.
+    eapply (computes_deterministic op (number a1) (number b1)); [exact calc1 |].
+    rewrite (IHl _ _ ea1 ea2), (IHr _ _ eb1 eb2). exact calc2.
+Qed.
+
+Theorem repeated_word_tree_cancels : forall functions rho e x y,
+  word_tree e -> evaluates functions rho e x -> evaluates functions rho e y ->
+  exists v, evaluates functions rho (binary sub e e) v /\ number v = 0.
+Proof.
+  intros functions rho e x y tree ex ey.
+  pose proof (word_tree_evaluates_uniquely functions rho e tree x y ex ey) as same.
+  assert (fits : 0 < 65536) by (apply Nat.lt_0_succ).
+  exists (exist _ 0 fits). split; [| reflexivity].
+  eapply binary_value; [exact ex | exact ey |].
+  simpl. rewrite same, Nat.sub_diag. split; [apply Nat.le_refl | reflexivity].
+Qed.

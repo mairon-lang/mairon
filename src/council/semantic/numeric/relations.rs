@@ -1,17 +1,17 @@
-use super::{Comparison, Difference};
+use super::{Comparison, Difference, Origin};
 use std::{collections::HashMap, ops::RangeInclusive};
 
 /// A bound on `target - source` for two resolved word origins.
 struct Edge {
-    source: usize,
-    target: usize,
+    source: Origin,
+    target: Origin,
     upper: i64,
 }
 
 #[derive(Default)]
 pub(super) struct Relations {
     edges: Vec<Edge>,
-    rows: HashMap<usize, HashMap<usize, i64>>,
+    rows: HashMap<Origin, HashMap<Origin, i64>>,
 }
 
 impl Relations {
@@ -76,7 +76,7 @@ impl Relations {
         lo.unwrap_or(i64::MIN)..=hi.unwrap_or(i64::MAX)
     }
 
-    fn upper(&mut self, source: usize, target: usize) -> Option<i64> {
+    fn upper(&mut self, source: Origin, target: Origin) -> Option<i64> {
         // Only origins in the bounded branch stack can start useful paths.
         if !self.edges.iter().any(|edge| edge.source == source) {
             return None;
@@ -89,7 +89,7 @@ impl Relations {
     }
 }
 
-fn reachable_bounds(edges: &[Edge], source: usize) -> HashMap<usize, i64> {
+fn reachable_bounds(edges: &[Edge], source: Origin) -> HashMap<Origin, i64> {
     let mut bounds = HashMap::from([(source, 0i64)]);
     // Each improvement comes from extending a path of actual guard facts.
     // After one pass per edge, further improvement indicates a negative

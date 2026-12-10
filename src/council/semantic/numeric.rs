@@ -13,7 +13,9 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 
 mod relations;
+mod residues;
 use relations::Relations;
+use residues::Residue;
 
 #[derive(serde::Serialize)]
 struct Obligation {
@@ -37,11 +39,11 @@ enum Guard {
     Difference(Difference, Comparison),
 }
 
-/// A mathematical difference between two distinct local values, adjusted by
+/// A mathematical difference between two distinct word origins, adjusted by
 /// a constant. Each operand has previously been checked as a word.
 #[derive(Clone, Copy)]
 struct Difference {
-    origins: (usize, usize),
+    origins: (Origin, Origin),
     delta: i64,
 }
 
@@ -56,11 +58,18 @@ impl Difference {
     }
 }
 
-/// A checked word may also equal one immutable local value plus an offset.
-/// A missing origin denotes a constant; a missing offset denotes a range only.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Origin {
+    Local(usize),
+    Arithmetic(usize),
+}
+
+/// A checked word may also equal an immutable word origin plus an offset.
+/// A missing origin denotes a constant. Without an offset, the word carries
+/// only its range and residue.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Offset {
-    origin: Option<usize>,
+    origin: Option<Origin>,
     delta: i64,
 }
 
@@ -85,6 +94,7 @@ impl Offset {
 struct Word {
     range: Range,
     offset: Option<Offset>,
+    residue: Residue,
 }
 
 impl Word {
@@ -92,6 +102,7 @@ impl Word {
         Self {
             range,
             offset: None,
+            residue: range.singleton().map_or(Residue::ANY, Residue::literal),
         }
     }
 
@@ -102,12 +113,13 @@ impl Word {
                 origin: None,
                 delta: value.into(),
             }),
+            residue: Residue::literal(value),
         }
     }
 
-    fn bound_to(mut self, id: usize) -> Self {
+    fn with_origin(mut self, origin: Origin) -> Self {
         self.offset.get_or_insert(Offset {
-            origin: Some(id),
+            origin: Some(origin),
             delta: 0,
         });
         self
@@ -131,7 +143,24 @@ impl Word {
             }
             _ => self.range.arithmetic(op, right.range)?,
         };
-        Some(Self { range, offset })
+        let residue = range.singleton().map_or_else(
+            || {
+                let alias_delta = self.offset.zip(right.offset).and_then(|(left, right)| {
+                    if left.origin.is_some() && left.origin == right.origin {
+                        right.delta.checked_sub(left.delta)
+                    } else {
+                        None
+                    }
+                });
+                self.residue.arithmetic(op, right.residue, alias_delta)
+            },
+            Residue::literal,
+        );
+        Some(Self {
+            range,
+            offset,
+            residue,
+        })
     }
 }
 
@@ -157,6 +186,7 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
         domains,
         established_returns: HashSet::new(),
         relations: Relations::default(),
+        arithmetic_origins: HashMap::new(),
         coverage: Coverage::default(),
     };
     let mut order: Vec<_> = ir.functions.iter().collect();
@@ -170,7 +200,7 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
                 let id = p.name.offset;
                 replay
                     .start_range(p.ty)
-                    .map(|range| (id, Word::ranged(range).bound_to(id)))
+                    .map(|range| (id, Word::ranged(range).with_origin(Origin::Local(id))))
             })
             .collect();
         let fallback_before = replay.coverage.forge_checked.len();
@@ -190,10 +220,27 @@ struct Replay<'a, 'r> {
     domains: HashMap<usize, Domain>,
     established_returns: HashSet<usize>,
     relations: Relations,
+    arithmetic_origins: HashMap<(Arithmetic, Offset, Offset), usize>,
     coverage: Coverage,
 }
 
 impl Replay<'_, '_> {
+    fn arithmetic(&mut self, op: Arithmetic, left: Word, right: Word) -> Option<Word> {
+        let result = left.arithmetic(op, right, &mut self.relations)?;
+        // Only a checked operation on known word values gets a reusable
+        // identity. Two calls do not share an identity through this rule.
+        if let (None, Some(left), Some(right)) = (result.offset, left.offset, right.offset) {
+            let next = self.arithmetic_origins.len();
+            let id = *self
+                .arithmetic_origins
+                .entry((op, left, right))
+                .or_insert(next);
+            Some(result.with_origin(Origin::Arithmetic(id)))
+        } else {
+            Some(result)
+        }
+    }
+
     fn start_range(&self, ty: Type<'_>) -> Option<Range> {
         match ty {
             Type::Integer(None) => Some(WORD),
@@ -225,9 +272,9 @@ impl Replay<'_, '_> {
     ) -> bool {
         let proved = match expect {
             Type::Integer(None) => word.is_some(),
-            Type::Integer(Some(ty)) => {
-                word.is_some_and(|w| self.domains[&ty.name.offset].contains(w.range))
-            }
+            Type::Integer(Some(ty)) => word.is_some_and(|w| {
+                self.domains[&ty.name.offset].contains_where(w.range, |k| w.residue.allows(k))
+            }),
             _ => return true,
         };
         self.note(c, site, kind, proved);
@@ -264,9 +311,7 @@ impl Replay<'_, '_> {
             TermKind::Arithmetic(op, left, right) => {
                 let a = self.term(left, c, locals);
                 let b = self.term(right, c, locals);
-                let result = a
-                    .zip(b)
-                    .and_then(|(a, b)| a.arithmetic(*op, b, &mut self.relations));
+                let result = a.zip(b).and_then(|(a, b)| self.arithmetic(*op, a, b));
                 self.note(c, term.site, "arithmetic", result.is_some());
                 result
             }
@@ -314,7 +359,7 @@ impl Replay<'_, '_> {
             if let Instruction::Bind(binding, value) = statement {
                 if let Some(word) = self.term(value, c, locals) {
                     let id = binding.name.offset;
-                    locals.insert(id, word.bound_to(id));
+                    locals.insert(id, word.with_origin(Origin::Local(id)));
                 }
             }
         }
@@ -389,7 +434,15 @@ impl Replay<'_, '_> {
                     .range
                     .branch(op, k, outcome)
                     .unwrap_or(original.range);
-                locals.insert(id, Word { range, ..original });
+                let residue = range.singleton().map_or(original.residue, Residue::literal);
+                locals.insert(
+                    id,
+                    Word {
+                        range,
+                        residue,
+                        ..original
+                    },
+                );
             }
             let outer = self.relations.len();
             if let Some(Guard::Difference(difference, op)) = guard {
@@ -475,6 +528,62 @@ mod tests {
             let site = site.unwrap();
             assert!(has(&coverage.forge_checked, site));
             assert!(!has(&coverage.proved, site));
+        }
+    }
+
+    #[test]
+    fn residue_coverage_requires_the_correct_class_and_safe_intermediates() {
+        let text = "
+            type EvenSample = u16 where itself <= 5 && itself != 1 && itself != 3 && itself != 5
+            function independent(n:u16, m:u16) -> EvenSample {
+                bind a to n % 3
+                bind b to m % 3
+                return a + b
+            }
+            function shifted(n:u16) -> EvenSample {
+                bind a to n % 3
+                bind b to a + 1
+                return a + b
+            }
+            function divide(n:u16) -> EvenSample { return (n % 3) * 2 / 2 }
+            function overflow(n:u16) -> EvenSample { return (n + n) - (n + n) }";
+        let coverage = replay(text);
+        for expression in ["+ b", "/ 2", "- (n + n)"] {
+            for (offset, _) in text.match_indices(expression) {
+                assert!(coverage
+                    .forge_checked
+                    .iter()
+                    .any(|entry| { entry.offset == offset && entry.kind == "return" }));
+                assert!(!coverage
+                    .proved
+                    .iter()
+                    .any(|entry| { entry.offset == offset && entry.kind == "return" }));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_arithmetic_requires_the_same_operator_and_checked_inputs() {
+        let text = "
+            function operands(a:u16, b:u16) -> u16 { return (a % 3) - (b % 3) }
+            function operator(n:u16) -> u16 { return (n % 3) - (n / 3) }
+            function unchecked(n:u16, d:u16) -> u16 { return (n % d) - (n % d) }
+            function source_value(n:u16) -> u16 { return n % 3 }
+            function calls(n:u16) -> u16 { return source_value(n) - source_value(n) }";
+        let coverage = replay(text);
+        let sites = ["- (b", "- (n /", "- (n % d)", "% d", "- source_value"];
+        for site in sites {
+            assert!(text.contains(site));
+            for (offset, _) in text.match_indices(site) {
+                assert!(coverage
+                    .forge_checked
+                    .iter()
+                    .any(|entry| { entry.offset == offset && entry.kind == "arithmetic" }));
+                assert!(!coverage
+                    .proved
+                    .iter()
+                    .any(|entry| { entry.offset == offset && entry.kind == "arithmetic" }));
+            }
         }
     }
 

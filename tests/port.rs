@@ -2086,6 +2086,7 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         type Positive = u16 where itself > 0
         type BelowMax = u16 where itself < 65535
         type EvenSample = u16 where itself <= 4 && itself != 1 && itself != 3
+        type Thirds = u16 where itself <= 6 && itself != 1 && itself != 2 && itself != 4 && itself != 5
         function reduce(n:u16) -> Small { return n % 4 }
         function probe(permit:show FileRead, n:u16) -> Small ! {Disk} {
             if bind file to Disk.open(permit) {
@@ -2128,6 +2129,22 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         function remainder_sample(n:u16) -> EvenSample {
             bind residue to n % 3
             return residue + residue
+        }
+        function multiples(n:u16) -> Thirds { return 3 * (n % 3) }
+        function accept_even(even:EvenSample) -> u16 { return even }
+        function pass_even(n:u16) -> u16 { return accept_even(4 - 2 * (n % 3)) }
+        function repeated_remainders(n:u16) -> Zero {
+            return (n % 3) - (n % 3)
+        }
+        function alias_remainder(n:u16) -> Zero {
+            bind residue to n % 3
+            return residue - (n % 3)
+        }
+        function twice_remainder(n:u16) -> EvenSample {
+            return (n % 3) + (n % 3)
+        }
+        function reordered_products(n:u16) -> Zero {
+            return ((n % 3) * 2) - (2 * (n % 3))
         }";
     let dir = std::env::temp_dir().join(format!("forge-numeric-replay-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -2179,10 +2196,27 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         "arithmetic"
     ));
     assert!(covers(
-        "forge_checked",
+        "proved",
         "remainder_sample(n",
         "+ residue",
         "return"
+    ));
+    assert!(covers("proved", "multiples(n", "* (n", "return"));
+    assert!(covers("proved", "pass_even(n", "- 2", "argument"));
+    assert!(covers(
+        "proved",
+        "repeated_remainders(n",
+        "- (n",
+        "arithmetic"
+    ));
+    assert!(covers("proved", "repeated_remainders(n", "- (n", "return"));
+    assert!(covers("proved", "alias_remainder(n", "- (n", "return"));
+    assert!(covers("proved", "twice_remainder(n", "+ (n", "return"));
+    assert!(covers(
+        "forge_checked",
+        "reordered_products(n",
+        "- (2",
+        "arithmetic"
     ));
     assert_eq!(numeric["trusted_returns"], serde_json::json!([]));
 }

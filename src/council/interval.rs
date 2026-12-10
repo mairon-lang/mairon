@@ -23,9 +23,16 @@ pub(super) struct Domain {
 
 impl Domain {
     pub(super) fn contains(&self, range: Range) -> bool {
+        self.contains_where(range, |_| true)
+    }
+
+    pub(super) fn contains_where(&self, range: Range, possible: impl Fn(u64) -> bool) -> bool {
         self.range.0 <= range.0
             && range.1 <= self.range.1
-            && self.excluded.range(range.0..=range.1).next().is_none()
+            && !self
+                .excluded
+                .range(range.0..=range.1)
+                .any(|&value| possible(value))
     }
 }
 
@@ -67,6 +74,13 @@ pub(super) fn make_domain(
 impl Range {
     pub(super) fn literal(n: u16) -> Self {
         Self(n.into(), n.into())
+    }
+
+    pub(super) fn singleton(self) -> Option<u16> {
+        if self.0 != self.1 {
+            return None;
+        }
+        u16::try_from(self.0).ok()
     }
 
     /// Hull of words satisfying the comparison on this arm. Interior holes

@@ -155,7 +155,7 @@ pub enum CallKind {
     Local,
     Imported,
 }
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Arithmetic {
     Add,
