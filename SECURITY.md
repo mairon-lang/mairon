@@ -16,7 +16,7 @@ Mairon is currently in active, experimental prototype development. Security fixe
 
 Instead, please report them privately using GitHub's built-in **Private Vulnerability Reporting** feature:
 
-1. Navigate to the **[Security](https://github.com)** tab of this repository.
+1. Navigate to the **[Security](https://github.com/mairon-lang/mairon/security)** tab of this repository.
 2. Click **"Report a vulnerability"** to open a private advisory draft.
 
 ### What to Include
