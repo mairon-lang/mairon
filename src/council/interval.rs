@@ -1,5 +1,5 @@
-//! A solver-free sufficient rule for straight-line integer returns.
-use crate::check::native::{Arithmetic, Comparison};
+//! Solver-free mathematical interval and finite-bound domain reasoning over `i128`.
+use crate::check::native::{eval_arithmetic, Arithmetic, Bounds, Comparison, IntRep, NumFamily};
 use crate::{
     parser::{Exit, Expression, Program, Refinement, Statement},
     Diagnostic,
@@ -10,88 +10,53 @@ use std::{
     ops::RangeInclusive,
 };
 
-const MAX: u64 = u16::MAX as u64;
-#[derive(Clone, Copy)]
-pub(super) struct Range(u64, u64);
-
-pub(super) const WORD: Range = Range(0, MAX);
-
-pub(super) struct Domain {
-    pub(super) range: Range,
-    excluded: BTreeSet<u64>,
-}
-
-impl Domain {
-    pub(super) fn contains(&self, range: Range) -> bool {
-        self.contains_where(range, |_| true)
-    }
-
-    pub(super) fn contains_where(&self, range: Range, possible: impl Fn(u64) -> bool) -> bool {
-        self.range.0 <= range.0
-            && range.1 <= self.range.1
-            && !self
-                .excluded
-                .range(range.0..=range.1)
-                .any(|&value| possible(value))
-    }
-}
-
-pub(super) fn domain(ty: &Refinement<'_>) -> Option<Domain> {
-    let conditions = ty
-        .conditions
-        .iter()
-        .map(|(op, k)| Some((Comparison::resolve(*op).ok()?, *k)));
-    make_domain(conditions)
-}
-
-pub(super) fn make_domain(
-    conditions: impl Iterator<Item = Option<(Comparison, u64)>>,
-) -> Option<Domain> {
-    let mut r = WORD;
-    let mut excluded = BTreeSet::new();
-    for condition in conditions {
-        let (op, k) = condition?;
-        match op {
-            Comparison::Equal => {
-                r.0 = r.0.max(k);
-                r.1 = r.1.min(k);
-            }
-            Comparison::GreaterEqual => r.0 = r.0.max(k),
-            Comparison::Greater => r.0 = r.0.max(k.checked_add(1)?),
-            Comparison::LessEqual => r.1 = r.1.min(k),
-            Comparison::Less => r.1 = r.1.min(k.checked_sub(1)?),
-            Comparison::Unequal => {
-                excluded.insert(k);
-            }
-        }
-    }
-    if r.0 > r.1 || excluded.range(r.0..=r.1).count() as u64 > r.1 - r.0 {
-        return None;
-    }
-    Some(Domain { range: r, excluded })
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Range(pub(crate) i128, pub(crate) i128);
 
 impl Range {
-    pub(super) fn literal(n: u16) -> Self {
-        Self(n.into(), n.into())
-    }
-
-    pub(super) fn singleton(self) -> Option<u16> {
-        if self.0 != self.1 {
-            return None;
+    pub(crate) fn bounds(self) -> Bounds {
+        Bounds {
+            lo: self.0,
+            hi: self.1,
         }
-        u16::try_from(self.0).ok()
     }
 
-    /// Hull of words satisfying the comparison on this arm. Interior holes
+    pub(crate) fn from_bounds(b: Bounds) -> Self {
+        Self(b.lo, b.hi)
+    }
+
+    pub(crate) fn join(self, other: Self) -> Self {
+        Self(self.0.min(other.0), self.1.max(other.1))
+    }
+
+    pub(crate) fn literal(n: i128) -> Self {
+        Self(n, n)
+    }
+
+    pub(crate) fn singleton(self) -> Option<i128> {
+        (self.0 == self.1).then_some(self.0)
+    }
+
+    pub(crate) fn fits_native(self) -> bool {
+        IntRep::for_bounds(self.bounds()).is_some()
+    }
+
+    pub(crate) fn negate(self) -> Option<Self> {
+        let lo = self.1.checked_neg()?;
+        let hi = self.0.checked_neg()?;
+        let r = Self(lo, hi);
+        r.fits_native().then_some(r)
+    }
+
+    /// Hull of values satisfying the comparison on this arm. Interior holes
     /// stay in the hull, so subsequent checks remain conservative.
-    pub(super) fn branch(self, op: Comparison, k: u64, taken: bool) -> Option<Self> {
+    pub(crate) fn branch(self, op: Comparison, k: i128, taken: bool) -> Option<Self> {
         use Comparison::*;
         let op = if taken { op } else { op.negated() };
         let Self(lo, hi) = self;
         let range = match op {
             Equal => Self(lo.max(k), hi.min(k)),
-            Unequal if k == lo => Self(lo + 1, hi),
+            Unequal if k == lo => Self(lo.checked_add(1)?, hi),
             Unequal if k == hi => Self(lo, hi.checked_sub(1)?),
             Unequal => self,
             Less => Self(lo, hi.min(k.checked_sub(1)?)),
@@ -102,43 +67,207 @@ impl Range {
         (range.0 <= range.1).then_some(range)
     }
 
-    pub(super) fn arithmetic(self, op: Arithmetic, b: Self) -> Option<Self> {
+    /// Sound interval arithmetic with Euclidean division/remainder.
+    /// Enforces `family` nonnegativity (`Natural => lo >= 0`) and native 64-bit
+    /// representability (including rejecting the `i64::MIN / -1` x86-64 IDIV trap).
+    pub(crate) fn arithmetic(self, op: Arithmetic, b: Self, family: NumFamily) -> Option<Self> {
         let a = self;
         let r = match op {
-            Arithmetic::Add => Range(a.0 + b.0, a.1 + b.1),
-            Arithmetic::Subtract => return a.subtract(b, i64::MIN..=i64::MAX),
-            Arithmetic::Multiply => Range(a.0 * b.0, a.1 * b.1),
-            Arithmetic::Divide if b.0 > 0 => Range(a.0 / b.1, a.1 / b.0),
-            Arithmetic::Remainder if b.0 > 0 => Range(0, a.1.min(b.1 - 1)),
-            _ => return None,
+            Arithmetic::Add => Range(a.0.checked_add(b.0)?, a.1.checked_add(b.1)?),
+            Arithmetic::Subtract => return a.subtract(b, i128::MIN..=i128::MAX, family),
+            Arithmetic::Multiply => {
+                let c1 = a.0.checked_mul(b.0)?;
+                let c2 = a.0.checked_mul(b.1)?;
+                let c3 = a.1.checked_mul(b.0)?;
+                let c4 = a.1.checked_mul(b.1)?;
+                Range(c1.min(c2).min(c3).min(c4), c1.max(c2).max(c3).max(c4))
+            }
+            Arithmetic::Divide => {
+                if b.0 <= 0 && b.1 >= 0 {
+                    return None; // Divisor may be zero.
+                }
+                if a.0 <= i128::from(i64::MIN) && b.0 <= -1 && b.1 >= -1 {
+                    return None; // Avoid x86-64 IDIV i64::MIN / -1 overflow trap.
+                }
+                let c1 = eval_arithmetic(Arithmetic::Divide, a.0, b.0)?;
+                let c2 = eval_arithmetic(Arithmetic::Divide, a.0, b.1)?;
+                let c3 = eval_arithmetic(Arithmetic::Divide, a.1, b.0)?;
+                let c4 = eval_arithmetic(Arithmetic::Divide, a.1, b.1)?;
+                Range(c1.min(c2).min(c3).min(c4), c1.max(c2).max(c3).max(c4))
+            }
+            Arithmetic::Remainder => {
+                if b.0 <= 0 && b.1 >= 0 {
+                    return None; // Divisor may be zero.
+                }
+                if a.0 <= i128::from(i64::MIN) && b.0 <= -1 && b.1 >= -1 {
+                    return None; // Avoid x86-64 IDIV i64::MIN / -1 overflow trap.
+                }
+                if let (Some(av), Some(bv)) = (a.singleton(), b.singleton()) {
+                    let v = eval_arithmetic(Arithmetic::Remainder, av, bv)?;
+                    Range(v, v)
+                } else {
+                    let max_abs_b = b.0.checked_abs()?.max(b.1.checked_abs()?);
+                    let hi = max_abs_b.checked_sub(1)?;
+                    let hi = if a.0 >= 0 { hi.min(a.1) } else { hi };
+                    Range(0, hi)
+                }
+            }
         };
-        (r.1 <= MAX).then_some(r)
+        if family == NumFamily::Natural && r.0 < 0 {
+            return None;
+        }
+        r.fits_native().then_some(r)
     }
 
     /// Intersect the interval bounds for the mathematical difference with
     /// facts established about this same difference on the current path.
-    pub(super) fn subtract(self, rhs: Self, bounds: RangeInclusive<i64>) -> Option<Self> {
-        let lo = (self.0 as i64 - rhs.1 as i64).max(*bounds.start());
-        let hi = (self.1 as i64 - rhs.0 as i64).min(*bounds.end());
-        (0 <= lo && lo <= hi && hi <= MAX as i64).then_some(Self(lo as u64, hi as u64))
+    pub(super) fn subtract(
+        self,
+        rhs: Self,
+        bounds: RangeInclusive<i128>,
+        family: NumFamily,
+    ) -> Option<Self> {
+        let lo = self.0.checked_sub(rhs.1)?.max(*bounds.start());
+        let hi = self.1.checked_sub(rhs.0)?.min(*bounds.end());
+        if lo > hi {
+            return None;
+        }
+        if family == NumFamily::Natural && lo < 0 {
+            return None;
+        }
+        let r = Self(lo, hi);
+        r.fits_native().then_some(r)
     }
 }
-fn evaluate(e: &Expression<'_>, env: &HashMap<&str, Range>) -> Option<Range> {
+
+pub(crate) struct Domain {
+    pub(crate) family: NumFamily,
+    pub(crate) range: Range,
+    excluded: BTreeSet<i128>,
+}
+
+impl Domain {
+    pub(super) fn contains(&self, range: Range) -> bool {
+        self.contains_where(range, |_| true)
+    }
+
+    pub(super) fn contains_where(&self, range: Range, possible: impl Fn(i128) -> bool) -> bool {
+        self.range.0 <= range.0
+            && range.1 <= self.range.1
+            && !self
+                .excluded
+                .range(range.0..=range.1)
+                .any(|&value| possible(value))
+    }
+}
+
+pub(crate) fn domain(ty: &Refinement<'_>) -> Option<Domain> {
+    let family = NumFamily::from_name(ty.base.text)?;
+    let conditions = ty
+        .conditions
+        .iter()
+        .map(|(op, k)| Some((Comparison::resolve(*op).ok()?, *k)));
+    make_domain(family, conditions)
+}
+
+/// Construct a finite, inhabited, natively representable domain from a family
+/// and conjunction of constant comparisons. Returns `None` if unbounded, empty,
+/// or unrepresentable.
+pub(super) fn make_domain(
+    family: NumFamily,
+    conditions: impl Iterator<Item = Option<(Comparison, i128)>>,
+) -> Option<Domain> {
+    let mut lo: Option<i128> = match family {
+        NumFamily::Natural => Some(0),
+        NumFamily::Integer => None,
+    };
+    let mut hi: Option<i128> = None;
+    let mut excluded = BTreeSet::new();
+    for condition in conditions {
+        let (op, k) = condition?;
+        match op {
+            Comparison::Equal => {
+                lo = Some(lo.map_or(k, |l| l.max(k)));
+                hi = Some(hi.map_or(k, |h| h.min(k)));
+            }
+            Comparison::GreaterEqual => lo = Some(lo.map_or(k, |l| l.max(k))),
+            Comparison::Greater => {
+                let k1 = k.checked_add(1)?;
+                lo = Some(lo.map_or(k1, |l| l.max(k1)));
+            }
+            Comparison::LessEqual => hi = Some(hi.map_or(k, |h| h.min(k))),
+            Comparison::Less => {
+                let k1 = k.checked_sub(1)?;
+                hi = Some(hi.map_or(k1, |h| h.min(k1)));
+            }
+            Comparison::Unequal => {
+                excluded.insert(k);
+            }
+        }
+    }
+    let lo = lo?;
+    let hi = hi?;
+    if lo > hi {
+        return None;
+    }
+    let span = hi.checked_sub(lo)?;
+    let excluded_in = excluded.range(lo..=hi).count() as i128;
+    if excluded_in > span {
+        return None;
+    }
+    let range = Range(lo, hi);
+    if !range.fits_native() {
+        return None;
+    }
+    Some(Domain {
+        family,
+        range,
+        excluded,
+    })
+}
+
+fn evaluate(
+    e: &Expression<'_>,
+    env: &HashMap<&str, (NumFamily, Range)>,
+    family: NumFamily,
+) -> Option<Range> {
     let r = match e {
         Expression::Atom(t) if t.kind == "number" => {
             let n = t.integer().ok()?;
+            if family == NumFamily::Natural && n < 0 {
+                return None;
+            }
             Range(n, n)
         }
+        Expression::Negate(_, inner) => {
+            if family != NumFamily::Integer {
+                return None;
+            }
+            if let Expression::Atom(t) = &**inner {
+                if t.kind == "number" {
+                    let n = t.integer().ok()?.checked_neg()?;
+                    let r = Range(n, n);
+                    return r.fits_native().then_some(r);
+                }
+            }
+            return evaluate(inner, env, NumFamily::Integer)?.negate();
+        }
         Expression::Atom(t) if t.boolean() => return None,
-        Expression::Atom(t) => *env.get(t.text)?,
+        Expression::Atom(t) => {
+            let &(f, r) = env.get(t.text)?;
+            if f != family {
+                return None;
+            }
+            r
+        }
         Expression::Binary(op, a, b) => {
-            let a = evaluate(a, env)?;
-            let b = evaluate(b, env)?;
-            return a.arithmetic(Arithmetic::resolve(*op).ok()?, b);
+            let a = evaluate(a, env, family)?;
+            let b = evaluate(b, env, family)?;
+            return a.arithmetic(Arithmetic::resolve(*op).ok()?, b, family);
         }
         _ => return None,
     };
-    (r.1 <= MAX).then_some(r)
+    r.fits_native().then_some(r)
 }
 
 pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
@@ -146,7 +275,8 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
     let mut uncovered = Vec::new();
     for p in programs {
         let mut names = HashSet::from([
-            "u16",
+            "natural",
+            "integer",
             "bool",
             "FileRead",
             "FileHandle",
@@ -167,24 +297,17 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
             }
         }
         for ty in &p.types {
-            if ty.base.text != "u16" {
+            if NumFamily::from_name(ty.base.text).is_none() {
                 return Err(ty
                     .base
-                    .error("interval evidence requires u16 refinement bases"));
+                    .error("interval evidence requires natural or integer refinement bases"));
             }
-            let domain = domain(ty).ok_or_else(|| {
+            let d = domain(ty).ok_or_else(|| {
                 ty.name
-                    .error("interval evidence requires an inhabited refinement")
+                    .error("interval evidence requires inhabited refinement types")
             })?;
-            types.insert(ty.name.text, domain);
+            types.insert(ty.name.text, d);
         }
-        let resolve = |name: &str| {
-            if name == "u16" {
-                Some(None)
-            } else {
-                types.get(name).map(Some)
-            }
-        };
         let mut functions = HashSet::new();
         for f in &p.functions {
             if matches!(f.name.text, "Unseen" | "UnseenSource") || !functions.insert(f.name.text) {
@@ -198,7 +321,7 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
                     return Err(name.error("interval evidence requires distinct parameter names"));
                 }
             }
-            let prove = || {
+            let prove = || -> Option<Range> {
                 if !f.effects.is_empty() || f.result.inner.is_some() || f.result.borrow.is_some() {
                     return None;
                 }
@@ -207,24 +330,30 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
                     if t.inner.is_some() || t.borrow.is_some() {
                         return None;
                     }
-                    env.insert(n.text, resolve(t.name.text)?.map_or(WORD, |d| d.range));
+                    let d = types.get(t.name.text)?;
+                    env.insert(n.text, (d.family, d.range));
                 }
+                let (ret_family, ret_domain) =
+                    if let Some(fam) = NumFamily::from_name(f.result.name.text) {
+                        (fam, None)
+                    } else {
+                        let d = types.get(f.result.name.text)?;
+                        (d.family, Some(d))
+                    };
                 for s in &f.body.statements {
                     let Statement::Bind { name, value, .. } = s else {
                         return None;
                     };
-                    let r = evaluate(value, &env)?;
-                    if env.insert(name.text, r).is_some() {
+                    let r = evaluate(value, &env, ret_family)?;
+                    if env.insert(name.text, (ret_family, r)).is_some() {
                         return None;
                     }
                 }
                 let Exit::Return(value) = &f.body.exit else {
                     return None;
                 };
-                let r = evaluate(value, &env)?;
-                resolve(f.result.name.text)?
-                    .is_none_or(|d| d.contains(r))
-                    .then_some(r)
+                let r = evaluate(value, &env, ret_family)?;
+                ret_domain.is_none_or(|d| d.contains(r)).then_some(r)
             };
             if let Some(Range(lo, hi)) = prove() {
                 proved.insert(f.name.offset.to_string(), json!([lo, hi]));
@@ -233,7 +362,7 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
             }
         }
     }
-    Ok(json!({"rule":"u16-interval-v1","proved":proved,"uncovered":uncovered}))
+    Ok(json!({"rule":"bounded-integer-interval-v1","proved":proved,"uncovered":uncovered}))
 }
 
 #[cfg(test)]
@@ -245,8 +374,10 @@ mod tests {
 
     #[test]
     fn dangerous_intermediates_and_excluded_results_have_no_certificate() {
-        for expression in ["65535+1-1", "0-1", "256*256", "2/0", "3%0", "3"] {
-            let source=format!("type Allowed = u16 where itself != 3 function f()->Allowed {{return {expression}}}");
+        for expression in ["0-1", "2/0", "3%0", "3"] {
+            let source = format!(
+                "type Allowed = natural where itself <= 65535 && itself != 3 function f()->Allowed {{return {expression}}}"
+            );
             assert!(
                 infer(&source)["proved"].as_object().unwrap().is_empty(),
                 "{expression}"
@@ -257,45 +388,64 @@ mod tests {
     #[test]
     fn certified_ranges_cover_every_concrete_input_in_representative_cases() {
         struct Case {
+            family: &'static str,
             expression: &'static str,
-            inputs: std::ops::RangeInclusive<u64>,
-            evaluate: fn(u64) -> u64,
+            inputs: std::ops::RangeInclusive<i128>,
+            evaluate: fn(i128) -> i128,
         }
         for case in [
             Case {
+                family: "natural",
                 expression: "n+1",
                 inputs: 0..=65534,
                 evaluate: |n| n + 1,
             },
             Case {
+                family: "natural",
                 expression: "n-1",
                 inputs: 1..=65535,
                 evaluate: |n| n - 1,
             },
             Case {
+                family: "natural",
                 expression: "2*n",
                 inputs: 0..=32767,
                 evaluate: |n| 2 * n,
             },
             Case {
+                family: "natural",
                 expression: "65535/n",
                 inputs: 1..=65535,
-                evaluate: |n| 65535 / n,
+                evaluate: |n| 65535i128.div_euclid(n),
             },
             Case {
+                family: "natural",
                 expression: "n%7",
                 inputs: 0..=65535,
-                evaluate: |n| n % 7,
+                evaluate: |n| n.rem_euclid(7),
+            },
+            Case {
+                family: "integer",
+                expression: "n / -3",
+                inputs: -100..=100,
+                evaluate: |n| n.div_euclid(-3),
+            },
+            Case {
+                family: "integer",
+                expression: "n % -3",
+                inputs: -100..=100,
+                evaluate: |n| n.rem_euclid(-3),
             },
         ] {
             let source = format!(
-                "type Input = u16 where itself >= {} && itself <= {} function f(n:Input)->u16 {{return {}}}",
-                case.inputs.start(), case.inputs.end(), case.expression
+                "type Input = {} where itself >= {} && itself <= {} function f(n:Input)->{} {{return {}}}",
+                case.family, case.inputs.start(), case.inputs.end(), case.family, case.expression
             );
             let record = infer(&source);
             let key = source.find("f(").unwrap().to_string();
             let range = &record["proved"][key];
-            let certified = range[0].as_u64().unwrap()..=range[1].as_u64().unwrap();
+            let certified =
+                i128::from(range[0].as_i64().unwrap())..=i128::from(range[1].as_i64().unwrap());
             for input in case.inputs {
                 assert!(
                     certified.contains(&(case.evaluate)(input)),
@@ -308,9 +458,9 @@ mod tests {
 
     #[test]
     fn input_exclusions_check_inhabitance_without_narrowing_endpoints() {
-        let source = "type Input = u16 where itself <= 1 && itself != 0 && itself != 0
-                      function keep(n:Input)->u16 {return n}
-                      function divide(n:Input)->u16 {return 100/n}";
+        let source = "type Input = natural where itself <= 1 && itself != 0 && itself != 0
+                      function keep(n:Input)->natural {return n}
+                      function divide(n:Input)->natural {return 100/n}";
         let record = infer(source);
         assert_eq!(
             record["proved"][source.find("keep(").unwrap().to_string()],

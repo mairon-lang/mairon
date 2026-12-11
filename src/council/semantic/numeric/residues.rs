@@ -1,11 +1,11 @@
 use super::Arithmetic;
 
-/// A checked word equals `residue` plus an integer multiple of `step`.
-/// Step zero denotes a single value and step one permits every word.
+/// A checked number equals `residue` plus an integer multiple of `step`.
+/// Step zero denotes a single value and step one permits every number.
 #[derive(Clone, Copy)]
 pub(super) struct Residue {
-    step: u16,
-    residue: u16,
+    step: u64,
+    residue: i128,
 }
 
 impl Residue {
@@ -14,53 +14,77 @@ impl Residue {
         residue: 0,
     };
 
-    pub(super) fn literal(value: u16) -> Self {
+    pub(super) fn literal(value: i128) -> Self {
         Self {
             step: 0,
             residue: value,
         }
     }
 
-    fn normalize(step: u64, value: i64) -> Self {
-        match u16::try_from(step) {
-            Ok(0) => u16::try_from(value).map_or(Self::ANY, Self::literal),
-            Ok(step) => Self {
+    fn normalize(step: u64, value: i128) -> Self {
+        if step == 0 {
+            Self::literal(value)
+        } else {
+            Self {
                 step,
-                residue: value.rem_euclid(i64::from(step)) as u16,
-            },
-            Err(_) => Self::ANY,
+                residue: value.rem_euclid(i128::from(step)),
+            }
         }
     }
 
-    pub(super) fn allows(self, value: u64) -> bool {
-        let residue = u64::from(self.residue);
+    pub(super) fn allows(self, value: i128) -> bool {
         if self.step == 0 {
-            value == residue
+            value == self.residue
         } else {
-            value % u64::from(self.step) == residue
+            value.rem_euclid(i128::from(self.step)) == self.residue
+        }
+    }
+
+    pub(super) fn negate(self) -> Self {
+        match self.residue.checked_neg() {
+            Some(neg) => Self::normalize(self.step, neg),
+            None => Self::ANY,
         }
     }
 
     pub(super) fn arithmetic(self, op: Arithmetic, right: Self, alias_delta: Option<i64>) -> Self {
-        let (a, b) = (u64::from(self.step), u64::from(right.step));
-        let (x, y) = (u64::from(self.residue), u64::from(right.residue));
+        let (a, b) = (self.step, right.step);
+        let (x, y) = (self.residue, right.residue);
         let (step, value) = match op {
             Arithmetic::Add => {
-                // If the right word equals the left plus a fixed offset,
-                // the sum is twice the left word plus that offset.
                 if let Some(base) = alias_delta
-                    .and_then(|delta| (2 * x as i64).checked_add(delta))
-                    .filter(|_| u16::try_from(2 * a).is_ok())
+                    .and_then(|delta| x.checked_mul(2)?.checked_add(i128::from(delta)))
+                    .filter(|_| a.checked_mul(2).is_some())
                 {
-                    return Self::normalize(2 * a, base);
+                    return Self::normalize(a * 2, base);
                 }
-                (gcd(a, b), (x + y) as i64)
+                let Some(sum) = x.checked_add(y) else {
+                    return Self::ANY;
+                };
+                (gcd(a, b), sum)
             }
-            Arithmetic::Subtract => (gcd(a, b), x as i64 - y as i64),
+            Arithmetic::Subtract => {
+                let Some(diff) = x.checked_sub(y) else {
+                    return Self::ANY;
+                };
+                (gcd(a, b), diff)
+            }
             Arithmetic::Multiply => {
-                // (x + a*i)(y + b*j) differs from x*y by a multiple
-                // of the common divisor of a*y, b*x and a*b.
-                (gcd(gcd(a * y, b * x), a * b), (x * y) as i64)
+                let Some(ay) = u64::try_from(i128::from(a).checked_mul(y.abs()).unwrap_or(-1)).ok()
+                else {
+                    return Self::ANY;
+                };
+                let Some(bx) = u64::try_from(i128::from(b).checked_mul(x.abs()).unwrap_or(-1)).ok()
+                else {
+                    return Self::ANY;
+                };
+                let Some(ab) = a.checked_mul(b) else {
+                    return Self::ANY;
+                };
+                let Some(prod) = x.checked_mul(y) else {
+                    return Self::ANY;
+                };
+                (gcd(gcd(ay, bx), ab), prod)
             }
             Arithmetic::Divide | Arithmetic::Remainder => return Self::ANY,
         };

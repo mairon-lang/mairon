@@ -1,9 +1,9 @@
-type Incrementable = u16 where itself < 65535
+type Incrementable = natural where itself < 65535
 
-function increment(n: Incrementable) -> u16 {
+function increment(n: Incrementable) -> natural {
     return n + 1
 }
 
-function main() -> u16 {
+function main() -> natural {
     return increment(41)
 }

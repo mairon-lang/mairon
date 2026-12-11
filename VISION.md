@@ -57,7 +57,23 @@ The following objectives apply to every supported feature for which the property
 - Establish termination where required and enforce resource limits where static bounds are impractical. Support legitimate persistent computation, including servers and event loops, without permitting uncontrolled resource use to violate isolation.
 - Prevent data races and address deadlocks, unsafe cancellation, check/use races and violations of transactional invariants through suitable concurrency and synchronization abstractions.
 
-### 5.2 Information flow and external input
+### 5.2 Mathematical numerical semantics and representation inference
+
+Mairon's ordinary whole-number types are `natural` and `integer`, representing nonnegative and signed mathematical integers respectively. Their mathematical semantics are independent of machine representation widths.
+
+Every executable numerical value, including intermediate results, must have independently verifiable finite mathematical bounds. These bounds may be explicitly established through refinements and contracts or automatically inferred through sound analysis.
+
+Forge must reject compilation when sufficient finite bounds cannot be established. Inability to prove a bound is not permission to assume one. Unrestricted dynamically growing numerical representations are prohibited.
+
+Shaper automatically selects sufficient and efficient machine representations from established bounds. Council independently validates that representation selection, arithmetic operations, intermediate computations and representation transitions preserve the verified mathematical semantics.
+
+Machine representation limits must never silently introduce wrapping, saturation, truncation or changes to application behavior. Forge identifies unsatisfied verification obligations; determining the intended resolution remains the responsibility of the programmer.
+
+Indefinitely running programs are permitted, provided their numerical state and other applicable resource and security obligations remain soundly bounded or enforced throughout execution.
+
+Externally imposed binary representations, including hardware interfaces, binary formats and calling conventions, must be established through explicit representation contracts independently of ordinary mathematical type semantics.
+
+### 5.3 Information flow and external input
 
 - Track confidentiality, integrity and provenance as distinct properties. Default application data to restricted disclosure unless public release is established by its intended contract or authorized origin.
 - Treat external input as untrusted. Validation establishes specific predicates; it does not erase provenance or grant arbitrary trust.
@@ -66,7 +82,7 @@ The following objectives apply to every supported feature for which the property
 - Require scoped authority for declassification and endorsement. Ordinary casts or annotations must not manufacture this authority.
 - Protect ordinary private information through the universal information flow and authority model. Reserve `Unseen<T>` for genuine secrets requiring additional concealment guarantees, as defined in Section 6.
 
-### 5.3 Authority, authentication and authorization
+### 5.4 Authority, authentication and authorization
 
 - Distinguish an effect (what may occur), a capability (authority to perform it), and authorization (the basis for granting that authority).
 - Require unforgeable, scoped capabilities for external operations. A declaration of an effect must not grant filesystem, network, process or other ambient privileges.
@@ -74,7 +90,7 @@ The following objectives apply to every supported feature for which the property
 - Represent authentication and authorization evidence through protected abstractions rather than freely constructible flags. Bind evidence to the relevant principal, operation, resource and policy context.
 - Enforce application-defined ownership, access control, tenant isolation and state invariants using a common security model. Use mandatory runtime checks for changing external state, revocation and other dynamic conditions.
 
-### 5.4 Secure interfaces and protocols
+### 5.5 Secure interfaces and protocols
 
 The standard library and ecosystem must make ordinary insecure API usage unrepresentable or reject it. This includes structured SQL and command interfaces, context-aware output encoding, scoped filesystem access, validated decoding, authenticated transport, secure randomness, password hashing and authenticated encryption.
 
@@ -82,7 +98,7 @@ Use protocol and typestate abstractions to require valid operation sequences, su
 
 A new general-purpose escape hatch must not be introduced simply to make a secure API easier to implement or an existing insecure convention easier to port.
 
-### 5.5 Application invariants and dependencies
+### 5.6 Application invariants and dependencies
 
 Support machine-checkable contracts for application-specific requirements, including relational invariants, transactions and access policies. Provide reusable, verified abstractions so common requirements do not have to be reinvented by each author.
 

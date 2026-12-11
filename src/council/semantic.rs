@@ -93,11 +93,11 @@ fn require(condition: bool, site: Token<'_>, message: &str) -> Result<()> {
 
 fn same(a: Type<'_>, b: Type<'_>) -> bool {
     match (a, b) {
-        (Type::Integer(Some(a)), Type::Integer(Some(b))) => std::ptr::eq(a, b),
-        (Type::Integer(None), Type::Integer(None))
-        | (Type::Bool, Type::Bool)
-        | (Type::Secret, Type::Secret)
-        | (Type::SecretBool, Type::SecretBool) => true,
+        (Type::Num(fa, Some(a)), Type::Num(fb, Some(b))) => fa == fb && std::ptr::eq(a, b),
+        (Type::Num(fa, None), Type::Num(fb, None)) => fa == fb,
+        (Type::Secret(fa, Some(a)), Type::Secret(fb, Some(b))) => fa == fb && std::ptr::eq(a, b),
+        (Type::Secret(fa, None), Type::Secret(fb, None)) => fa == fb,
+        (Type::Bool, Type::Bool) | (Type::SecretBool, Type::SecretBool) => true,
         (Type::Resource(x), Type::Resource(y)) => x == y,
         (Type::Reference(x, a), Type::Reference(y, b)) => x == y && a == b,
         _ => false,
@@ -105,7 +105,12 @@ fn same(a: Type<'_>, b: Type<'_>) -> bool {
 }
 
 fn compatible(a: Type<'_>, b: Type<'_>) -> bool {
-    matches!((a, b), (Type::Integer(_), Type::Integer(_))) || same(a, b)
+    match (a, b) {
+        (Type::Num(fa, _), Type::Num(fb, _)) | (Type::Secret(fa, _), Type::Secret(fb, _)) => {
+            fa == fb
+        }
+        _ => same(a, b),
+    }
 }
 
 fn slot<'a, 'r>(frame: &'r mut Frame<'a>, reference: Local<'_>) -> Result<&'r mut Slot<'a>> {
@@ -133,7 +138,7 @@ fn read<'a>(frame: &mut Frame<'a>, reference: Local<'_>) -> Result<Type<'a>> {
         ty,
         Type::Resource(_)
             | Type::Reference(_, BorrowKind::Exclusive)
-            | Type::Secret
+            | Type::Secret(..)
             | Type::SecretBool
     ) {
         require(
@@ -274,7 +279,7 @@ impl<'a> Validator<'a, '_> {
 
     fn signature_type(&self, ty: Type<'a>, module: usize, site: Token<'_>) -> Result<()> {
         let valid = match ty {
-            Type::Integer(Some(r)) => self
+            Type::Num(_, Some(r)) | Type::Secret(_, Some(r)) => self
                 .refinements
                 .get(&r.name.offset)
                 .is_some_and(|(owner, found)| *owner == module && std::ptr::eq(*found, r)),
@@ -283,7 +288,7 @@ impl<'a> Validator<'a, '_> {
                 Some(id) => self.resources.get(&id) == Some(&(module, r)),
                 None => [UNSEEN_WORD_SOURCE, FILE_READ, FILE_HANDLE].contains(&r),
             },
-            Type::Integer(None) | Type::Bool | Type::Secret | Type::SecretBool => true,
+            Type::Num(_, None) | Type::Secret(_, None) | Type::Bool | Type::SecretBool => true,
         };
         require(
             valid,
@@ -356,10 +361,16 @@ impl<'a> Validator<'a, '_> {
                     "return leaves an owned resource or active loan",
                 )
             }
-            End::If { local, yes, no, .. } => {
+            End::If {
+                local,
+                bound,
+                yes,
+                no,
+                ..
+            } => {
                 let guard = read(&mut frame, *local)?;
                 require(
-                    matches!(guard, Type::Integer(_)),
+                    matches!(guard, Type::Num(f, _) if !(f == crate::check::native::NumFamily::Natural && *bound < 0)),
                     local.site,
                     "word guard is not public",
                 )?;
@@ -412,7 +423,31 @@ impl<'a> Validator<'a, '_> {
         frame: &mut Frame<'a>,
     ) -> Result<Type<'a>> {
         let ty = match &term.kind {
-            TermKind::Word(_) => Type::Integer(None),
+            TermKind::Literal(value) => {
+                let Type::Num(family, None) = term.ty else {
+                    return Err(term
+                        .site
+                        .error("Council semantic replay: invalid literal classification"));
+                };
+                require(
+                    !(family == crate::check::native::NumFamily::Natural && *value < 0),
+                    term.site,
+                    "negative literal in natural context",
+                )?;
+                Type::Num(family, None)
+            }
+            TermKind::Negate(inner) => {
+                let inner_ty = self.term(inner, c, frame)?;
+                require(
+                    matches!(
+                        inner_ty,
+                        Type::Num(crate::check::native::NumFamily::Integer, _)
+                    ),
+                    inner.site,
+                    "negation operand is not a public integer",
+                )?;
+                Type::Num(crate::check::native::NumFamily::Integer, None)
+            }
             TermKind::Bool(_) => Type::Bool,
             TermKind::Read(local) => read(frame, *local)?,
             TermKind::Borrow(..) => {
@@ -427,10 +462,10 @@ impl<'a> Validator<'a, '_> {
                     term.site,
                     "acquisition requires an owned UnseenSource",
                 )?;
-                Type::Secret
+                Type::Secret(crate::check::native::NumFamily::Natural, None)
             }
             TermKind::Wrap(arg) => match self.term(arg, c, frame)? {
-                Type::Integer(_) => Type::Secret,
+                Type::Num(family, domain) => Type::Secret(family, domain),
                 Type::Bool => Type::SecretBool,
                 _ => {
                     return Err(term
@@ -442,15 +477,18 @@ impl<'a> Validator<'a, '_> {
                 let a = self.term(left, c, frame)?;
                 let b = self.term(right, c, frame)?;
                 let valid = match (a, b) {
-                    (Type::Integer(_) | Type::Secret, Type::Integer(_) | Type::Secret) => true,
+                    (
+                        Type::Num(fa, _) | Type::Secret(fa, _),
+                        Type::Num(fb, _) | Type::Secret(fb, _),
+                    ) => fa == fb,
                     (Type::Bool | Type::SecretBool, Type::Bool | Type::SecretBool) => {
                         matches!(op, Comparison::Equal | Comparison::Unequal)
                     }
                     _ => false,
                 };
                 require(valid, term.site, "invalid comparison operands")?;
-                if matches!(a, Type::Secret | Type::SecretBool)
-                    || matches!(b, Type::Secret | Type::SecretBool)
+                if matches!(a, Type::Secret(..) | Type::SecretBool)
+                    || matches!(b, Type::Secret(..) | Type::SecretBool)
                 {
                     Type::SecretBool
                 } else {
@@ -458,15 +496,19 @@ impl<'a> Validator<'a, '_> {
                 }
             }
             TermKind::Arithmetic(_, left, right) => {
-                for operand in [left, right] {
-                    let ty = self.term(operand, c, frame)?;
-                    require(
-                        matches!(ty, Type::Integer(_)),
-                        operand.site,
-                        "arithmetic operand is not a public word",
-                    )?;
-                }
-                Type::Integer(None)
+                let a = self.term(left, c, frame)?;
+                let b = self.term(right, c, frame)?;
+                let (Type::Num(fa, _), Type::Num(fb, _)) = (a, b) else {
+                    return Err(term.site.error(
+                        "Council semantic replay: arithmetic operand is not a public number",
+                    ));
+                };
+                require(
+                    fa == fb,
+                    term.site,
+                    "mixed numerical families in arithmetic",
+                )?;
+                Type::Num(fa, None)
             }
             TermKind::Call {
                 target,
@@ -577,7 +619,7 @@ mod tests {
     #[test]
     fn replay_rejects_lost_cleanup_and_substituted_authority() {
         let source = "
-            function f(permit: show FileRead, handle: show FileHandle) -> u16 ! {Disk} {
+            function f(permit: show FileRead, handle: show FileHandle) -> natural ! {Disk} {
                 if bind opened to Disk.open(permit) {
                     Disk.close(opened)
                     return 0
@@ -615,8 +657,8 @@ mod tests {
     fn replay_rejects_redirected_loans_and_effects() {
         let source = "
             linear resource R
-            function borrow(a: lend R, b: show R) -> u16 ! {Disk} { return 0 }
-            function f(x: lend R, y: show R) -> u16 ! {Disk} {
+            function borrow(a: lend R, b: show R) -> natural ! {Disk} { return 0 }
+            function f(x: lend R, y: show R) -> natural ! {Disk} {
                 return borrow(lend x, show y)
             }";
         exercise(
@@ -659,7 +701,8 @@ mod tests {
     #[test]
     fn replay_rejects_secret_classification_and_unapproved_trusted_returns() {
         let source = "
-            function f(s:UnseenSource<u16>) -> u16 {
+            type SecretWord = natural where itself <= 65535
+            function f(s:UnseenSource<SecretWord>) -> natural {
                 bind credential to UnseenSource.read(s)
                 bind yes to credential == 7
                 return 0
@@ -695,7 +738,7 @@ mod tests {
     #[test]
     fn replay_binds_operation_and_guard_even_when_their_types_still_match() {
         exercise(
-            "function f() -> u16 { return 2 + 2 }",
+            "function f() -> natural { return 2 + 2 }",
             |ir| {
                 let End::Return { value, .. } = &mut ir.functions[0].body.exit else {
                     panic!()
@@ -708,7 +751,7 @@ mod tests {
             "expression differs from admitted source",
         );
         exercise(
-            "function f(n:u16) -> u16 { if n <= 6 { return 0 } else { return 0 } }",
+            "type Bound = natural where itself <= 100 function f(n:Bound) -> natural { if n <= 6 { return 0 } else { return 0 } }",
             |ir| {
                 let End::If { bound, .. } = &mut ir.functions[0].body.exit else {
                     panic!()
@@ -722,17 +765,20 @@ mod tests {
     #[test]
     fn replay_rejects_weakened_contracts_and_missing_call_evidence() {
         exercise(
-            "type Small = u16 where itself <= 6 function f() -> Small { return 1 }",
-            |ir| ir.functions[0].contract.result = Type::Integer(None),
+            "type Small = natural where itself <= 6 function f() -> Small { return 1 }",
+            |ir| {
+                ir.functions[0].contract.result =
+                    Type::Num(crate::check::native::NumFamily::Natural, None)
+            },
             "function contract differs from admitted source",
         );
         exercise(
-            "function f() -> u16 { return 1 } function g() -> u16 { return f() }",
+            "function f() -> natural { return 1 } function g() -> natural { return f() }",
             |ir| ir.sites.clear(),
             "call evidence differs from admitted source",
         );
         exercise(
-            "function spare() -> u16 { return 1 } function main() -> u16 { return 1 }",
+            "function spare() -> natural { return 1 } function main() -> natural { return 1 }",
             |ir| {
                 let removed = ir.functions.remove(0);
                 ir.bounds.remove(&removed.contract.name.offset);

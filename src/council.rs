@@ -1,7 +1,7 @@
 //! Recognize only the canonical Rust translation of this verified program.
 //! Consume exact bytes so comments, attributes and trailing items cannot hide
 //! additional Rust syntax. This checker does not invoke the source emitter.
-use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Program, Scalar};
+use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, IntRep, Program, Scalar};
 
 struct Reader<'a>(&'a str);
 type Result = std::result::Result<(), &'static str>;
@@ -17,13 +17,18 @@ impl Reader<'_> {
 
     fn scalar(&mut self, s: Scalar) -> Result {
         self.take(match s {
-            Scalar::Word => "u16",
+            Scalar::Num(_) => "i128",
             Scalar::Bool => "bool",
         })
     }
     fn expr(&mut self, e: &Expr) -> Result {
         match e {
             Expr::Bool(v) => self.take(if *v { "true" } else { "false" }),
+            Expr::Negate(inner) => {
+                self.take("(")?;
+                self.expr(inner)?;
+                self.take(").checked_neg().expect(\"verified Mairon negation\")")
+            }
             Expr::Compare(op, a, b) => {
                 self.take("(")?;
                 self.expr(a)?;
@@ -39,7 +44,7 @@ impl Reader<'_> {
                 self.take(")")
             }
             Expr::Local(id) => self.take(&format!("v{id}")),
-            Expr::Constant(n) => self.take(&format!("{n}u16")),
+            Expr::Constant(n) => self.take(&format!("{n}i128")),
             Expr::Call(id, _, args) => {
                 self.take(&format!("f{id}("))?;
                 for (i, arg) in args.iter().enumerate() {
@@ -57,8 +62,8 @@ impl Reader<'_> {
                     Arithmetic::Add => ").checked_add(",
                     Arithmetic::Subtract => ").checked_sub(",
                     Arithmetic::Multiply => ").checked_mul(",
-                    Arithmetic::Divide => ").checked_div(",
-                    Arithmetic::Remainder => ").checked_rem(",
+                    Arithmetic::Divide => ").checked_div_euclid(",
+                    Arithmetic::Remainder => ").checked_rem_euclid(",
                 })?;
                 self.expr(b)?;
                 self.take(").expect(\"verified Mairon arithmetic\")")
@@ -90,7 +95,7 @@ impl Reader<'_> {
                 yes,
                 no,
             } => {
-                self.take(&format!("if u64::from(v{local}) "))?;
+                self.take(&format!("if v{local} "))?;
                 self.take(match comparison {
                     Comparison::Equal => "==",
                     Comparison::Unequal => "!=",
@@ -99,7 +104,7 @@ impl Reader<'_> {
                     Comparison::LessEqual => "<=",
                     Comparison::GreaterEqual => ">=",
                 })?;
-                self.take(&format!(" {bound}u64 {{\n"))?;
+                self.take(&format!(" {bound}i128 {{\n"))?;
                 self.block(yes)?;
                 self.take("} else {\n")?;
                 self.block(no)?;
@@ -110,28 +115,63 @@ impl Reader<'_> {
     }
 }
 
-pub struct CheckedWord([u8; 5]);
+pub struct CheckedWord {
+    value: i128,
+    rep: IntRep,
+    #[cfg(test)]
+    bytes: Vec<u8>,
+}
 
 impl CheckedWord {
-    pub fn value(&self) -> u16 {
-        u16::from_le_bytes([self.0[1], self.0[2]])
+    pub fn value(&self) -> i128 {
+        self.value
+    }
+    pub fn rep(&self) -> IntRep {
+        self.rep
     }
     #[cfg(test)]
-    pub fn bytes(&self) -> &[u8; 5] {
-        &self.0
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
-pub(crate) fn check_word(expected: u16, bytes: &[u8]) -> std::result::Result<CheckedWord, String> {
-    let &[0xb8, lo, hi, 0, 0] = bytes else {
-        return Err("unsupported public x86-64 result instruction".into());
+pub(crate) fn check_word(expected: i128, bytes: &[u8]) -> std::result::Result<CheckedWord, String> {
+    let rep = IntRep::for_bounds(crate::check::native::Bounds::singleton(expected))
+        .ok_or("result exceeds 64-bit representation")?;
+    let actual: i128 = match bytes {
+        [0xb8, b0, b1, b2, b3] => i128::from(u32::from_le_bytes([*b0, *b1, *b2, *b3])),
+        [0x48, 0xb8, b0, b1, b2, b3, b4, b5, b6, b7] => {
+            let bits = u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7]);
+            if rep.signed() {
+                i128::from(bits as i64)
+            } else {
+                i128::from(bits)
+            }
+        }
+        _ => return Err("unsupported public x86-64 result instruction".into()),
     };
-    if u16::from(lo) + 256 * u16::from(hi) != expected {
+    if actual != expected {
         return Err("x86-64 result differs from the verified return value".into());
     }
-    Ok(CheckedWord(
-        bytes.try_into().expect("five matched instruction bytes"),
-    ))
+    Ok(CheckedWord {
+        value: expected,
+        rep,
+        #[cfg(test)]
+        bytes: bytes.to_vec(),
+    })
+}
+
+pub(crate) fn check_word_with_rep(
+    expected: i128,
+    rep: IntRep,
+    bytes: &[u8],
+) -> std::result::Result<CheckedWord, String> {
+    if !rep.contains(crate::check::native::Bounds::singleton(expected)) {
+        return Err("result outside claimed representation".into());
+    }
+    let mut checked = check_word(expected, bytes)?;
+    checked.rep = rep;
+    Ok(checked)
 }
 
 #[cfg(test)]
@@ -188,7 +228,7 @@ fn validate(program: &Program, source: &str) -> Result {
 }
 
 pub(crate) mod inscription;
-mod interval;
+pub(crate) mod interval;
 pub(crate) mod linked;
 pub(crate) mod literal;
 pub(crate) use interval::evidence as interval_evidence;
@@ -219,19 +259,28 @@ pub fn replay(
 #[cfg(test)]
 mod x64_tests {
     use super::check_word;
-    use crate::shaper::load_public_result;
+    use crate::{check::native::IntRep, shaper::load_public_result};
 
     #[test]
     fn public_result_covers_each_word_and_rejects_changes() {
         for word in 0..=u16::MAX {
-            let bytes = load_public_result(word);
-            assert_eq!(check_word(word, &bytes).unwrap().bytes(), &bytes);
+            let v = i128::from(word);
+            let bytes = load_public_result(v, IntRep::U16);
+            assert_eq!(check_word(v, &bytes).unwrap().bytes(), bytes.as_slice());
         }
-        let word = 0x8142;
-        let bytes = load_public_result(word);
+        for (v, rep) in [
+            (i128::from(i64::MIN), IntRep::I64),
+            (-100i128, IntRep::I8),
+            (i128::from(u64::MAX), IntRep::U64),
+        ] {
+            let bytes = load_public_result(v, rep);
+            assert_eq!(check_word(v, &bytes).unwrap().bytes(), bytes.as_slice());
+        }
+        let word = 0x8142i128;
+        let bytes = load_public_result(word, IntRep::U16);
         for i in 0..bytes.len() {
             for bit in 0..8 {
-                let mut changed = bytes;
+                let mut changed = bytes.clone();
                 changed[i] ^= 1 << bit;
                 assert!(check_word(word, &changed).is_err());
             }
@@ -239,7 +288,7 @@ mod x64_tests {
         for len in 0..bytes.len() {
             assert!(check_word(word, &bytes[..len]).is_err());
         }
-        let mut trailing = bytes.to_vec();
+        let mut trailing = bytes.clone();
         trailing.push(0x90);
         assert!(check_word(word, &trailing).is_err());
     }

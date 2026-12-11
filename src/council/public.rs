@@ -3,8 +3,8 @@
 //! evaluates the closed entry before admitting a public program to Shaper.
 mod ranges;
 use crate::check::native::{
-    Arithmetic, Block, CallKind, Comparison, Exit, Expr, Function, Module, Program, Scalar,
-    Signature, WordRefinement,
+    eval_arithmetic, eval_negate, Block, Bounds, CallKind, Comparison, Exit, Expr, Function,
+    IntRep, Module, NumFamily, NumRefinement, Program, Scalar, Signature,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -29,7 +29,10 @@ pub(crate) struct VerifiedPublicProgram {
     entry: usize,
     functions: Vec<Function>,
     bounds: HashMap<usize, (usize, usize)>,
-    result: u16,
+    param_bounds: HashMap<(usize, usize), Bounds>,
+    return_bounds: HashMap<usize, Bounds>,
+    result: i128,
+    result_rep: IntRep,
     semantic_digest: [u8; 32],
 }
 
@@ -43,8 +46,17 @@ impl VerifiedPublicProgram {
     pub(crate) fn bounds(&self) -> &HashMap<usize, (usize, usize)> {
         &self.bounds
     }
-    pub(crate) fn result(&self) -> u16 {
+    pub(crate) fn param_bounds(&self) -> &HashMap<(usize, usize), Bounds> {
+        &self.param_bounds
+    }
+    pub(crate) fn return_bounds(&self) -> &HashMap<usize, Bounds> {
+        &self.return_bounds
+    }
+    pub(crate) fn result(&self) -> i128 {
         self.result
+    }
+    pub(crate) fn result_rep(&self) -> IntRep {
+        self.result_rep
     }
     pub(crate) fn semantic_digest(&self) -> &[u8; 32] {
         &self.semantic_digest
@@ -55,7 +67,10 @@ impl VerifiedPublicProgram {
 pub(crate) struct AdmittedProgram<'a> {
     program: &'a Program,
     subject: Vec<u8>,
-    result: u16,
+    param_bounds: HashMap<(usize, usize), Bounds>,
+    return_bounds: HashMap<usize, Bounds>,
+    result: i128,
+    result_rep: IntRep,
     semantic_digest: [u8; 32],
 }
 
@@ -66,8 +81,17 @@ impl<'a> AdmittedProgram<'a> {
     pub(crate) fn subject(&self) -> &[u8] {
         &self.subject
     }
-    pub(crate) fn result(&self) -> u16 {
+    pub(crate) fn param_bounds(&self) -> &HashMap<(usize, usize), Bounds> {
+        &self.param_bounds
+    }
+    pub(crate) fn return_bounds(&self) -> &HashMap<usize, Bounds> {
+        &self.return_bounds
+    }
+    pub(crate) fn result(&self) -> i128 {
         self.result
+    }
+    pub(crate) fn result_rep(&self) -> IntRep {
+        self.result_rep
     }
     pub(crate) fn semantic_digest(&self) -> &[u8; 32] {
         &self.semantic_digest
@@ -88,7 +112,10 @@ pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
     Ok(AdmittedProgram {
         program,
         subject: bytes,
+        param_bounds: verified.param_bounds,
+        return_bounds: verified.return_bounds,
         result: verified.result,
+        result_rep: verified.result_rep,
         semantic_digest: verified.semantic_digest,
     })
 }
@@ -97,12 +124,12 @@ pub(super) fn encode(
     entry: usize,
     modules: &[Module],
     functions: &[Function],
-    refinements: &[WordRefinement],
+    refinements: &[NumRefinement],
 ) -> Result<Vec<u8>> {
     serde_json::to_vec(&(entry, modules, functions, refinements)).map_err(|e| e.to_string())
 }
 
-type Subject = (usize, Vec<Module>, Vec<Function>, Vec<WordRefinement>);
+type Subject = (usize, Vec<Module>, Vec<Function>, Vec<NumRefinement>);
 fn decode(bytes: &[u8]) -> Result<Subject> {
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
@@ -142,7 +169,8 @@ fn decode(bytes: &[u8]) -> Result<Subject> {
     Ok((entry, modules, functions, contracts))
 }
 
-pub fn replay(bytes: &[u8]) -> Result<u16> {
+#[cfg(test)]
+pub fn replay(bytes: &[u8]) -> Result<i128> {
     Ok(replay_program(bytes)?.result)
 }
 
@@ -155,7 +183,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         return Err("duplicate public function".into());
     }
     let main = table.get(&entry).ok_or("missing public entry")?;
-    if main.module != 0 || !main.parameters.is_empty() || main.result != Signature::Word {
+    if main.module != 0 || !main.parameters.is_empty() || main.result.family().is_none() {
         return Err("invalid closed public entry".into());
     }
     let mut declarations: HashSet<_> = table.keys().copied().collect();
@@ -204,12 +232,16 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         if ty.conditions.is_empty() || ty.module >= modules.len() {
             return Err("invalid refinement declaration".into());
         }
-        let domain = super::interval::make_domain(ty.conditions.iter().copied().map(Some))
-            .ok_or("uninhabited recorded refinement")?;
+        let domain =
+            super::interval::make_domain(ty.family, ty.conditions.iter().copied().map(Some))
+                .ok_or("uninhabited or unbounded recorded refinement")?;
         if !declarations.insert(ty.id) {
             return Err("duplicate refinement declaration identity".into());
         }
-        definitions.insert(ty.id, (ty.module, ty.conditions.as_slice(), domain));
+        definitions.insert(
+            ty.id,
+            (ty.module, ty.family, ty.conditions.as_slice(), domain),
+        );
     }
     let mut obligations = HashMap::new();
     for f in &functions {
@@ -219,17 +251,17 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
             .map(|(id, ty)| (ContractSite::Parameter(*id), *ty))
             .chain(std::iter::once((ContractSite::Return, f.result)));
         for (site, ty) in sites {
-            if let Signature::RefinedWord(id) = ty {
-                let (module, conditions, domain) =
+            if let Signature::Refined(family, id) = ty {
+                let (module, def_family, conditions, domain) =
                     definitions.get(&id).ok_or("unknown signature refinement")?;
-                if *module != f.module {
-                    return Err("signature refinement belongs to another module".into());
+                if *module != f.module || *def_family != family {
+                    return Err("signature refinement belongs to another module or family".into());
                 }
                 obligations.insert((f.id, site), Obligation { conditions, domain });
             }
         }
     }
-    ranges::verify(&functions, &table, &obligations)?;
+    let verified_domains = ranges::verify(&functions, &table, &obligations, &bounds)?;
     let mut steps = MAX_STEPS;
     let value = run_block(
         &main.body,
@@ -239,16 +271,29 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         &mut steps,
         0,
     )?;
-    let result = value.word()?;
+    let result = value.number()?;
+    let main_bounds = verified_domains
+        .return_bounds
+        .get(&entry)
+        .copied()
+        .ok_or("missing verified main return bounds")?;
+    if !main_bounds.contains_value(result) {
+        return Err("closed entry result outside verified return bounds".into());
+    }
+    let result_rep =
+        IntRep::for_bounds(main_bounds).ok_or("main return bounds exceed 64-bit representation")?;
     let mut hash = Sha256::new();
-    hash.update(b"mairon-semantic-program-v1");
+    hash.update(b"mairon-semantic-program-v2");
     hash.update(bytes);
     let semantic_digest: [u8; 32] = hash.finalize().into();
     Ok(VerifiedPublicProgram {
         entry,
         functions,
         bounds,
+        param_bounds: verified_domains.param_bounds,
+        return_bounds: verified_domains.return_bounds,
         result,
+        result_rep,
         semantic_digest,
     })
 }
@@ -306,15 +351,46 @@ fn call_bounds(
     Ok((depth, count))
 }
 
+fn expr_hint(e: &Expr, locals: &HashMap<usize, Scalar>, table: &Table) -> Option<NumFamily> {
+    match e {
+        Expr::Constant(n) if *n < 0 => Some(NumFamily::Integer),
+        Expr::Constant(_) | Expr::Bool(_) | Expr::Compare(..) => None,
+        Expr::Negate(_) => Some(NumFamily::Integer),
+        Expr::Local(id) => match locals.get(id) {
+            Some(Scalar::Num(f)) => Some(*f),
+            _ => None,
+        },
+        Expr::Call(id, _, _) => table.get(id).and_then(|f| f.result.family()),
+        Expr::Binary(_, a, b) => {
+            expr_hint(a, locals, table).or_else(|| expr_hint(b, locals, table))
+        }
+    }
+}
+
 fn check_expr(
     e: &Expr,
     locals: &HashMap<usize, Scalar>,
     table: &Table,
     calls: &mut Vec<(usize, CallKind)>,
+    expected: Option<NumFamily>,
 ) -> Result<Scalar> {
     Ok(match e {
-        Expr::Constant(_) => Scalar::Word,
+        Expr::Constant(n) => {
+            if *n < 0 {
+                Scalar::Num(NumFamily::Integer)
+            } else {
+                Scalar::Num(expected.unwrap_or(NumFamily::Natural))
+            }
+        }
         Expr::Bool(_) => Scalar::Bool,
+        Expr::Negate(inner) => {
+            if check_expr(inner, locals, table, calls, Some(NumFamily::Integer))?
+                != Scalar::Num(NumFamily::Integer)
+            {
+                return Err("negation requires public integer operand".into());
+            }
+            Scalar::Num(NumFamily::Integer)
+        }
         Expr::Local(id) => *locals.get(id).ok_or("unknown public local")?,
         Expr::Call(id, kind, args) => {
             let f = table.get(id).ok_or("unknown public function")?;
@@ -322,7 +398,7 @@ fn check_expr(
                 return Err("invalid public argument count".into());
             }
             for (arg, (_, ty)) in args.iter().zip(&f.parameters) {
-                if check_expr(arg, locals, table, calls)? != ty.scalar() {
+                if check_expr(arg, locals, table, calls, ty.family())? != ty.scalar() {
                     return Err("invalid public argument type".into());
                 }
             }
@@ -330,16 +406,20 @@ fn check_expr(
             f.result.scalar()
         }
         Expr::Binary(_, a, b) => {
-            if check_expr(a, locals, table, calls)? != Scalar::Word
-                || check_expr(b, locals, table, calls)? != Scalar::Word
-            {
-                return Err("expected public word operands".into());
+            let hint = expected
+                .or_else(|| expr_hint(a, locals, table))
+                .or_else(|| expr_hint(b, locals, table));
+            let ta = check_expr(a, locals, table, calls, hint)?;
+            let tb = check_expr(b, locals, table, calls, hint)?;
+            match (ta, tb) {
+                (Scalar::Num(fa), Scalar::Num(fb)) if fa == fb => Scalar::Num(fa),
+                _ => return Err("expected matching public numeric operands".into()),
             }
-            Scalar::Word
         }
         Expr::Compare(op, a, b) => {
-            let ty = check_expr(a, locals, table, calls)?;
-            if check_expr(b, locals, table, calls)? != ty
+            let hint = expr_hint(a, locals, table).or_else(|| expr_hint(b, locals, table));
+            let ty = check_expr(a, locals, table, calls, hint)?;
+            if check_expr(b, locals, table, calls, hint)? != ty
                 || (ty == Scalar::Bool && !matches!(op, Comparison::Equal | Comparison::Unequal))
             {
                 return Err("invalid public comparison".into());
@@ -358,27 +438,41 @@ fn check_block(
     declarations: &mut HashSet<usize>,
 ) -> Result<()> {
     for (id, e) in &b.bindings {
-        let ty = check_expr(e, locals, table, calls)?;
+        let ty = check_expr(e, locals, table, calls, None)?;
         if !declarations.insert(*id) {
             return Err("duplicate public local identity".into());
         }
         locals.insert(*id, ty);
     }
+    let expected_family = match result {
+        Scalar::Num(f) => Some(f),
+        Scalar::Bool => None,
+    };
     match &b.exit {
         Exit::Return(e) => {
-            if check_expr(e, locals, table, calls)? != result {
+            if check_expr(e, locals, table, calls, expected_family)? != result {
                 return Err("invalid public return type".into());
             }
         }
-        Exit::If { local, yes, no, .. } => {
-            if locals.get(local) != Some(&Scalar::Word) {
-                return Err("invalid public word guard".into());
+        Exit::If {
+            local,
+            bound,
+            yes,
+            no,
+            ..
+        } => {
+            match locals.get(local) {
+                Some(Scalar::Num(NumFamily::Natural)) if *bound < 0 => {
+                    return Err("negative bound in natural guard".into())
+                }
+                Some(Scalar::Num(_)) => (),
+                _ => return Err("invalid public numeric guard".into()),
             }
             check_block(yes, result, locals, table, calls, declarations)?;
             check_block(no, result, locals, table, calls, declarations)?;
         }
         Exit::When { condition, yes, no } => {
-            if check_expr(condition, locals, table, calls)? != Scalar::Bool {
+            if check_expr(condition, locals, table, calls, None)? != Scalar::Bool {
                 return Err("expected public Boolean guard".into());
             }
             check_block(yes, result, locals, table, calls, declarations)?;
@@ -393,15 +487,15 @@ fn check_block(
 
 #[derive(Clone, Copy)]
 enum Value {
-    Word(u16),
+    Num(i128),
     Bool(bool),
 }
 impl Value {
-    fn word(self) -> Result<u16> {
-        if let Self::Word(v) = self {
+    fn number(self) -> Result<i128> {
+        if let Self::Num(v) = self {
             Ok(v)
         } else {
-            Err("expected word".into())
+            Err("expected whole number".into())
         }
     }
     fn boolean(self) -> Result<bool> {
@@ -430,7 +524,7 @@ fn charge(steps: &mut usize, depth: usize) -> Result<()> {
     Ok(())
 }
 struct Obligation<'a> {
-    conditions: &'a [(Comparison, u64)],
+    conditions: &'a [(Comparison, i128)],
     domain: &'a super::interval::Domain,
 }
 
@@ -445,10 +539,13 @@ fn check_value(
     depth: usize,
 ) -> Result<Value> {
     if let Some(obligation) = obligations.get(&(function, site)) {
-        let word = u64::from(value.word()?);
+        let num = value.number()?;
+        if obligation.domain.family == NumFamily::Natural && num < 0 {
+            return Err("public value violates natural nonnegativity".into());
+        }
         for &(op, bound) in obligation.conditions {
             charge(steps, depth)?;
-            if !compare(op, word, bound) {
+            if !compare(op, num, bound) {
                 let kind = match site {
                     ContractSite::Parameter(_) => "parameter",
                     ContractSite::Return => "return",
@@ -469,28 +566,23 @@ fn run_expr(
 ) -> Result<Value> {
     charge(steps, depth)?;
     Ok(match e {
-        Expr::Constant(v) => Value::Word(*v),
+        Expr::Constant(v) => Value::Num(*v),
         Expr::Bool(v) => Value::Bool(*v),
+        Expr::Negate(inner) => {
+            let v = run_expr(inner, locals, table, obligations, steps, depth + 1)?.number()?;
+            Value::Num(eval_negate(v).ok_or("undefined public negation")?)
+        }
         Expr::Local(id) => *locals.get(id).ok_or("missing local value")?,
         Expr::Binary(op, a, b) => {
-            let a = run_expr(a, locals, table, obligations, steps, depth + 1)?.word()?;
-            let b = run_expr(b, locals, table, obligations, steps, depth + 1)?.word()?;
-            Value::Word(
-                match op {
-                    Arithmetic::Add => a.checked_add(b),
-                    Arithmetic::Subtract => a.checked_sub(b),
-                    Arithmetic::Multiply => a.checked_mul(b),
-                    Arithmetic::Divide => a.checked_div(b),
-                    Arithmetic::Remainder => a.checked_rem(b),
-                }
-                .ok_or("undefined public arithmetic")?,
-            )
+            let a = run_expr(a, locals, table, obligations, steps, depth + 1)?.number()?;
+            let b = run_expr(b, locals, table, obligations, steps, depth + 1)?.number()?;
+            Value::Num(eval_arithmetic(*op, a, b).ok_or("undefined public arithmetic")?)
         }
         Expr::Compare(op, a, b) => {
             let a = run_expr(a, locals, table, obligations, steps, depth + 1)?;
             let b = run_expr(b, locals, table, obligations, steps, depth + 1)?;
             Value::Bool(match a {
-                Value::Word(x) => compare(*op, x, b.word()?),
+                Value::Num(x) => compare(*op, x, b.number()?),
                 Value::Bool(x) => compare(*op, x, b.boolean()?),
             })
         }
@@ -555,7 +647,7 @@ fn run_block(
             } => {
                 if compare(
                     *comparison,
-                    u64::from(locals.get(local).ok_or("missing guard")?.word()?),
+                    locals.get(local).ok_or("missing guard")?.number()?,
                     *bound,
                 ) {
                     yes
@@ -570,6 +662,7 @@ fn run_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check::native::Arithmetic;
     fn closed(exit: Exit) -> Vec<u8> {
         serde_json::to_vec(&(
             1,
@@ -579,13 +672,13 @@ mod tests {
                 module: 0,
                 exported: false,
                 parameters: vec![],
-                result: Signature::Word,
+                result: Signature::Num(NumFamily::Natural),
                 body: Block {
                     bindings: vec![],
                     exit,
                 },
             }],
-            Vec::<WordRefinement>::new(),
+            Vec::<NumRefinement>::new(),
         ))
         .unwrap()
     }
@@ -609,21 +702,22 @@ mod tests {
                     module: 0,
                     exported: false,
                     parameters: vec![],
-                    result: Signature::Word,
+                    result: Signature::Num(NumFamily::Natural),
                     body: *ret(Expr::Call(4, kind, vec![Expr::Constant(7)])),
                 },
                 Function {
                     id: 4,
                     module: 2,
                     exported,
-                    parameters: vec![(5, Signature::RefinedWord(6))],
-                    result: Signature::Word,
+                    parameters: vec![(5, Signature::Refined(NumFamily::Natural, 6))],
+                    result: Signature::Num(NumFamily::Natural),
                     body: *ret(Expr::Local(5)),
                 },
             ];
-            let refinements = [WordRefinement {
+            let refinements = [NumRefinement {
                 id: 6,
                 module: refinement_owner,
+                family: NumFamily::Natural,
                 conditions: vec![(Comparison::Equal, 7)],
             }];
             encode(1, &modules, &functions, &refinements).unwrap()
@@ -659,7 +753,7 @@ mod tests {
             module: 0,
             exported: false,
             parameters: vec![],
-            result: Signature::Word,
+            result: Signature::Num(NumFamily::Natural),
             body: *ret(Expr::Constant(7)),
         }];
         for id in 1..=19 {
@@ -668,7 +762,7 @@ mod tests {
                 module: 0,
                 exported: false,
                 parameters: vec![],
-                result: Signature::Word,
+                result: Signature::Num(NumFamily::Natural),
                 body: Block {
                     bindings: vec![(100 + id, Expr::Call(id - 1, CallKind::Local, vec![]))],
                     exit: Exit::Return(Expr::Call(id - 1, CallKind::Local, vec![])),
@@ -680,7 +774,7 @@ mod tests {
                 0,
                 vec![Module { imports: vec![] }],
                 functions,
-                Vec::<WordRefinement>::new(),
+                Vec::<NumRefinement>::new(),
             ))
             .unwrap()
         };
@@ -692,21 +786,21 @@ mod tests {
 
     #[test]
     fn replay_requires_unique_and_inhabited_nominal_refinements() {
-        let subject = |definitions: Vec<WordRefinement>| {
+        let subject = |definitions: Vec<NumRefinement>| {
             let main = Function {
                 id: 1,
                 module: 0,
                 exported: false,
                 parameters: vec![],
-                result: Signature::Word,
+                result: Signature::Num(NumFamily::Natural),
                 body: *ret(Expr::Call(4, CallKind::Local, vec![Expr::Constant(0)])),
             };
             let callee = Function {
                 id: 4,
                 module: 0,
                 exported: false,
-                parameters: vec![(2, Signature::RefinedWord(6))],
-                result: Signature::RefinedWord(6),
+                parameters: vec![(2, Signature::Refined(NumFamily::Natural, 6))],
+                result: Signature::Refined(NumFamily::Natural, 6),
                 body: *ret(Expr::Local(2)),
             };
             serde_json::to_vec(&(
@@ -717,9 +811,10 @@ mod tests {
             ))
             .unwrap()
         };
-        let refined = |id, op, bound| WordRefinement {
+        let refined = |id, op, bound| NumRefinement {
             id,
             module: 0,
+            family: NumFamily::Natural,
             conditions: vec![(op, bound)],
         };
         let valid = || refined(6, Comparison::Equal, 0);
@@ -754,8 +849,8 @@ mod tests {
                 id: 4,
                 module: 0,
                 exported: false,
-                parameters: vec![(2, Signature::Word)],
-                result: Signature::Word,
+                parameters: vec![(2, Signature::Refined(NumFamily::Natural, 99))],
+                result: Signature::Num(NumFamily::Natural),
                 body: if guarded {
                     Block {
                         bindings: vec![],
@@ -776,23 +871,36 @@ mod tests {
                 module: 0,
                 exported: false,
                 parameters: vec![],
-                result: Signature::Word,
+                result: Signature::Num(NumFamily::Natural),
                 body: *ret(Expr::Constant(7)),
             };
             serde_json::to_vec(&(
                 1,
                 vec![Module { imports: vec![] }],
                 vec![main, unused],
-                Vec::<WordRefinement>::new(),
+                vec![NumRefinement {
+                    id: 99,
+                    module: 0,
+                    family: NumFamily::Natural,
+                    conditions: vec![(Comparison::LessEqual, i128::from(u64::MAX))],
+                }],
             ))
             .unwrap()
         };
         for (op, guard, bound) in [
             (Arithmetic::Divide, Comparison::Unequal, 0),
             (Arithmetic::Remainder, Comparison::Greater, 0),
-            (Arithmetic::Add, Comparison::LessEqual, 65515),
+            (
+                Arithmetic::Add,
+                Comparison::LessEqual,
+                i128::from(u64::MAX) - 20,
+            ),
             (Arithmetic::Subtract, Comparison::LessEqual, 20),
-            (Arithmetic::Multiply, Comparison::LessEqual, 3276),
+            (
+                Arithmetic::Multiply,
+                Comparison::LessEqual,
+                i128::from(u64::MAX) / 20,
+            ),
         ] {
             assert_eq!(replay(&subject(op, guard, bound, true)).unwrap(), 7);
             assert!(replay(&subject(op, guard, bound, false))

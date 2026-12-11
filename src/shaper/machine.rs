@@ -49,7 +49,10 @@ impl LockedPage {
         let (pointer, extent) = (self.address as u8, self.extent as u8);
         self.destroy(&mut code);
         let end = code.len() as u8;
-        code.extend(super::load_public_result(result));
+        code.extend(super::load_public_result(
+            i128::from(result),
+            crate::check::native::IntRep::U16,
+        ));
         let ret = code.len() as u8;
         code.push(0xc3);
         (code, [pointer, extent, end, ret])

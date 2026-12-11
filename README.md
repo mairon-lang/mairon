@@ -5,7 +5,7 @@ Mairon is an experimental systems programming language designed to catch securit
 ## Try it
 
 ```mairon
-type Port = u16 where itself >= 1 && itself <= 65535
+type Port = natural where itself >= 1 && itself <= 65535
 
 function https_port() -> Port {
     return 443

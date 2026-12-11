@@ -5,7 +5,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const PORT: &str = "type Port = u16 where itself >= 1 && itself <= 65535\n";
+const PORT: &str = "type Port = natural where itself >= 1 && itself <= 65535\n";
+const WORD: &str = "type Word = natural where itself <= 65535\n";
 
 fn forge(command: &str, source: &str, expected: Option<&str>) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -52,20 +53,20 @@ fn skill_examples_pass_the_checker() {
 #[test]
 fn capabilities_follow_each_call_including_forward_references() {
     let chain =
-        "function middle() -> u16 ! {Disk, Env} { return leaf() } function leaf() -> u16 ! {Env} { return 7 }";
+        "function middle() -> natural ! {Disk, Env} { return leaf() } function leaf() -> natural ! {Env} { return 7 }";
     forge(
         "check",
-        &format!("function root() -> u16 ! {{Env, Disk}} {{ return middle() }} {chain}"),
+        &format!("function root() -> natural ! {{Env, Disk}} {{ return middle() }} {chain}"),
         None,
     );
     forge(
         "check",
-        &format!("function root() -> u16 ! {{Env}} {{ return middle() }} {chain}"),
+        &format!("function root() -> natural ! {{Env}} {{ return middle() }} {chain}"),
         Some("requires capability 'Disk'"),
     );
     forge(
         "check",
-        "function pure() -> u16 { return effect() } function effect() -> u16 ! {Network} { return 0 }",
+        "function pure() -> natural { return effect() } function effect() -> natural ! {Network} { return 0 }",
         Some("requires capability 'Network'"),
     );
     for (effects, error) in [
@@ -75,7 +76,7 @@ fn capabilities_follow_each_call_including_forward_references() {
     ] {
         forge(
             "check",
-            &format!("function f() -> u16 ! {{{effects}}} {{ return 1 }}"),
+            &format!("function f() -> natural ! {{{effects}}} {{ return 1 }}"),
             Some(error),
         );
     }
@@ -93,14 +94,14 @@ fn calls_check_both_sides_of_the_contract() {
     ] {
         forge(
             "check",
-            &format!("{PORT}{id} function f(p: u16) -> Port {{ return {body} }}"),
+            &format!("{WORD}{PORT}{id} function f(p: Word) -> Port {{ return {body} }}"),
             error,
         );
     }
     forge(
         "check",
         &format!(
-            "{PORT}function any() -> u16 {{ return 7 }} function f() -> Port {{ return any() }}"
+            "{WORD}{PORT}function any(x: Word) -> Word {{ return x }} function f(x: Word) -> Port {{ return any(x) }}"
         ),
         Some("cannot return 'Port'"),
     );
@@ -128,12 +129,12 @@ fn runtime_solver_substitution_fails_verification_only() {
 fn solver_preserves_full_width_decimal_values() {
     forge(
         "check",
-        "function wide() -> u16 { return 18446744073709551615 }",
-        Some("18446744073709551615 is outside u16"),
+        "function wide() -> natural { return 18446744073709551616 }",
+        Some("exceeds supported 64-bit native integer representation"),
     );
     forge(
         "check",
-        "type All = u16 where itself < 18446744073709551615 function f(p: u16) -> All { return p }",
+        &format!("{WORD}type All = natural where itself < 18446744073709551615 function f(p: Word) -> All {{ return p }}"),
         None,
     );
 }
@@ -143,47 +144,47 @@ fn linear_transfers_are_nominal_and_exactly_once() {
     let declarations = "linear resource Socket linear resource File ";
     for (body, error) in [
         ("function pass(s: Socket) -> Socket { return s }", None),
-        ("function f(s: Socket) -> u16 { return 1 + 1 }", Some("without a move")),
+        ("function f(s: Socket) -> natural { return 1 + 1 }", Some("without a move")),
         ("function f(s: Socket) -> File { return s }", Some("differs from")),
         ("function f() -> Socket { return 1 }", Some("cannot produce resource")),
-        ("function f(s: Socket) -> u16 { return s + 0 }", Some("arithmetic requires an integer")),
-        ("function f(s: Socket) -> Socket { return pair(s,s) } function pair(a: Socket,b: Socket) -> Socket { return a }", Some("already moved")),
+        ("function f(s: Socket) -> natural { return s + 0 }", Some("arithmetic requires a whole number")),
+        ("function f(s: FileHandle) -> FileHandle ! {Disk} { return pair(s,s) } function pair(a: FileHandle,b: FileHandle) -> FileHandle ! {Disk} { Disk.close(b) return a }", Some("already moved")),
         ("function f(s: Socket) -> Socket { return pass(1) } function pass(x: Socket) -> Socket { return x }", Some("cannot produce resource")),
-        ("type Socket = u16 where itself > 0", Some("duplicate type")),
+        ("type Socket = natural where itself > 0 && itself <= 10", Some("duplicate type")),
     ] { forge("check", &format!("{declarations}{body}"), error); }
 }
 
 #[test]
 fn guards_refine_both_arms_without_leaking_to_siblings() {
     let source =
-        "function f(n: u16) -> u16 { bind d to n if d != 0 { return 7 / n } else { return 0 } }";
+        "type Word = natural where itself <= 65535\nfunction f(n: Word) -> natural { bind d to n if d != 0 { return 7 / n } else { return 0 } }";
     forge("check", source, None);
     forge(
         "check",
         &source.replace("else { return 0", "else { return 7 / d"),
         Some("divisor is zero"),
     );
-    forge("check", "function f(n: u16) -> u16 { if n > 0 { if n <= 5 { return n - 1 } else { return n } } else { return n } }", None);
+    forge("check", &format!("{WORD}function f(n: Word) -> natural {{ if n > 0 {{ if n <= 5 {{ return n - 1 }} else {{ return n }} }} else {{ return n }} }}"), None);
     forge(
         "check",
-        "function f(n: u16) -> u16 { if n == 0 { bind x to 1 return x } else { return x } }",
+        &format!("{WORD}function f(n: Word) -> natural {{ if n == 0 {{ bind x to 1 return x }} else {{ return x }} }}"),
         Some("unknown parameter or local"),
     );
     forge(
         "check",
-        "function f(n: u16) -> u16 { bind n to 2 return n }",
+        &format!("{WORD}function f(n: Word) -> natural {{ bind n to 2 return n }}"),
         Some("duplicate local"),
     );
     forge(
         "check",
-        "function f() -> u16 { bind unused to 65536 return 1 }",
-        Some("outside u16"),
+        "function f() -> natural { bind unused to 18446744073709551616 return 1 }",
+        Some("exceeds supported 64-bit native integer representation"),
     );
 }
 
 #[test]
 fn resources_move_on_each_branch() {
-    let valid = "function consume(a: FileHandle,b: FileHandle,n: u16) -> FileHandle ! {Disk} { Disk.close(a) return b } function f(s: FileHandle,t: FileHandle,n: u16) -> FileHandle ! {Disk} { bind x to s if n == 0 { return consume(x,t,n) } else { return consume(t,x,n) } }";
+    let valid = "type Word = natural where itself <= 65535\nfunction consume(a: FileHandle,b: FileHandle,n: Word) -> FileHandle ! {Disk} { Disk.close(a) return b } function f(s: FileHandle,t: FileHandle,n: Word) -> FileHandle ! {Disk} { bind x to s if n == 0 { return consume(x,t,n) } else { return consume(t,x,n) } }";
     forge("check", valid, None);
     forge(
         "check",
@@ -198,16 +199,13 @@ fn resources_move_on_each_branch() {
     forge(
         "check",
         &valid.replace("if n == 0", "if x == 0"),
-        Some("guard requires an integer"),
+        Some("guard requires a whole number"),
     );
 }
 
 #[test]
 fn invalid_returns_have_distinct_diagnostics() {
-    for (value, error) in [
-        ("0", "0 violates itself >= 1"),
-        ("65536", "65536 is outside u16"),
-    ] {
+    for (value, error) in [("0", "0 violates itself >= 1"), ("65536", "65536 violates")] {
         forge(
             "check",
             &format!("{PORT}function f() -> Port {{\n return {value}\n}}"),
@@ -216,14 +214,14 @@ fn invalid_returns_have_distinct_diagnostics() {
     }
     forge(
         "check",
-        &format!("{PORT}function f(p: u16) -> Port {{ return p }}"),
+        &format!("{WORD}{PORT}function f(p: Word) -> Port {{ return p }}"),
         Some("counterexample p = 0"),
     );
 }
 
 #[test]
 fn proof_checks_interior_holes_and_different_refinements() {
-    let types = "type A = u16 where itself > 9 && itself < 20\ntype B = u16 where itself != 15\n";
+    let types = "type A = natural where itself > 9 && itself < 20\ntype B = natural where itself != 15 && itself <= 100\n";
     forge(
         "check",
         &format!("{types}function f(p: A) -> B {{ return p }}"),
@@ -232,7 +230,7 @@ fn proof_checks_interior_holes_and_different_refinements() {
     forge(
         "check",
         &format!(
-            "{PORT}type Positive = u16 where itself > 0\nfunction f(p: Positive) -> Port {{ return p }}"
+            "{PORT}type Positive = natural where itself > 0 && itself <= 65535\nfunction f(p: Positive) -> Port {{ return p }}"
         ),
         None,
     );
@@ -242,24 +240,24 @@ fn proof_checks_interior_holes_and_different_refinements() {
 fn unsupported_or_ill_formed_code_fails_closed() {
     for (source, error) in [
         (
-            "function f() -> u16 { shadow { return 7 } }",
-            ":1:23: shadow blocks are disabled by default",
+            "function f() -> natural { shadow { return 7 } }",
+            ":1:27: shadow blocks are disabled by default",
         ),
-        ("function f() -> u16 { return 2 + * 4 }", "found '*'"),
-        ("function f() -> u16 { return p }", "unknown parameter"),
+        ("function f() -> natural { return 2 + * 4 }", "found '*'"),
+        ("function f() -> natural { return p }", "unknown parameter"),
         (
-            "function f(p: Mystery) -> u16 { return 1 }",
+            "function f(p: Mystery) -> natural { return 1 }",
             "unknown or unsupported type",
         ),
         (
-            "function f(p: u16, p: u16) -> u16 { return p }",
+            "type W = natural where itself <= 10 function f(p: W, p: W) -> natural { return p }",
             "duplicate parameter",
         ),
         (
-            "type Bad = u16 where itself > 0 || itself == 0",
+            "type Bad = natural where itself > 0 || itself == 0",
             "found '||'",
         ),
-        ("function f() -> u16 { return 7", "end of file"),
+        ("function f() -> natural { return 7", "end of file"),
     ] {
         forge("check", source, Some(error));
     }
@@ -269,16 +267,20 @@ fn unsupported_or_ill_formed_code_fails_closed() {
 fn addition_checks_bounds_and_preserves_input_identity() {
     forge(
         "check",
-        "function inc(n: u16) -> u16 { return n + 1 }",
-        Some("65535 + 1; 65536 is outside u16"),
+        "type Max = natural where itself <= 18446744073709551615 function inc(n: Max) -> natural { return n + 1 }",
+        Some("18446744073709551615 + 1; 18446744073709551616 exceeds"),
     );
-    forge("check", "function f() -> u16 { return 65535 + 0 }", None);
     forge(
         "check",
-        "function f() -> u16 { return 65536 + 0 }",
-        Some("outside u16"),
+        "function f() -> natural { return 65535 + 0 }",
+        None,
     );
-    let types = "type Bit = u16 where itself <= 1 type EvenBitSum = u16 where itself != 1";
+    forge(
+        "check",
+        "function f() -> natural { return 18446744073709551616 + 0 }",
+        Some("exceeds supported 64-bit native integer representation"),
+    );
+    let types = "type Bit = natural where itself <= 1 type EvenBitSum = natural where itself != 1 && itself <= 2";
     forge(
         "check",
         &format!("{types} function f(a: Bit) -> EvenBitSum {{ return a + a }}"),
@@ -296,27 +298,30 @@ fn arithmetic_is_defined_for_every_admitted_input() {
     for (expr, error) in [
         ("0 - 1", Some("below zero")),
         ("65535 - 65535", None),
-        ("256 * 256", Some("65536 is outside u16")),
+        (
+            "4294967296 * 4294967296",
+            Some("exceeds supported 64-bit native integer representation"),
+        ),
         ("255 * 257", None),
         ("7 / 0", Some("divisor is zero")),
         ("7 % 0", Some("divisor is zero")),
     ] {
         forge(
             "check",
-            &format!("function f() -> u16 {{ return {expr} }}"),
+            &format!("function f() -> natural {{ return {expr} }}"),
             error,
         );
     }
     for op in ["/", "%"] {
         forge(
             "check",
-            &format!("function f(n: u16) -> u16 {{ return 7 {op} n }}"),
+            &format!("{WORD}function f(n: Word) -> natural {{ return 7 {op} n }}"),
             Some("divisor is zero"),
         );
         forge(
             "check",
             &format!(
-                "type NZ = u16 where itself != 0 function f(n: NZ) -> u16 {{ return 7 {op} n }}"
+                "type NZ = natural where itself != 0 && itself <= 65535 function f(n: NZ) -> natural {{ return 7 {op} n }}"
             ),
             None,
         );
@@ -325,45 +330,45 @@ fn arithmetic_is_defined_for_every_admitted_input() {
         forge(
             "check",
             &format!(
-                "type Exact = u16 where itself == {result} function f(n: u16) -> Exact {{ return {expr} }}"
+                "{WORD}type Exact = natural where itself == {result} function f(n: Word) -> Exact {{ return {expr} }}"
             ),
             None,
         );
     }
     forge(
         "check",
-        "function product(a: u16, b: u16) -> u16 { return a * b }",
-        Some("outside u16"),
+        "type Big = natural where itself <= 4294967296 function product(a: Big, b: Big) -> natural { return a * b }",
+        Some("exceeds supported 64-bit native integer representation"),
     );
 }
 
 #[test]
 fn computed_values_retain_relations_across_guards_and_calls() {
-    let source = "type Small = u16 where itself < 100 type NonZero = u16 where itself > 0 function id(p: NonZero) -> NonZero { return p } function f(n: Small) -> NonZero { bind next to n + 1 bind p to id(id(next - n)) return p }";
+    let source = "type Small = natural where itself < 100 type NonZero = natural where itself > 0 && itself <= 100 function id(p: NonZero) -> NonZero { return p } function f(n: Small) -> NonZero { bind next to n + 1 bind p to id(id(next - n)) return p }";
     forge("check", source, None);
     forge(
         "check",
-        "function f(n: u16) -> u16 { bind half to n / 2 if half != 0 { return 1 / n } else { return 0 } }",
+        &format!("{WORD}function f(n: Word) -> natural {{ bind half to n / 2 if half != 0 {{ return 1 / n }} else {{ return 0 }} }}"),
         None,
     );
     forge(
         "check",
-        "type Exact = u16 where itself == 4 function f() -> Exact { return (2 + 3 * 4) - 6 - 4 }",
+        "type Exact = natural where itself == 4 function f() -> Exact { return (2 + 3 * 4) - 6 - 4 }",
         None,
     );
     forge(
         "check",
-        "function f(n: u16) -> u16 { bind unused to n + 1 return 0 }",
-        Some("outside u16"),
+        "type Max = natural where itself <= 18446744073709551615 function f(n: Max) -> natural { bind unused to n + 1 return 0 }",
+        Some("exceeds supported 64-bit native integer representation"),
     );
     forge(
         "check",
-        "function f(n: u16) -> u16 { return (n + 1) - 1 }",
-        Some("outside u16"),
+        "type Max = natural where itself <= 18446744073709551615 function f(n: Max) -> natural { return (n + 1) - 1 }",
+        Some("exceeds supported 64-bit native integer representation"),
     );
     forge(
         "check",
-        "function env() -> u16 ! {Env} { return 1 } function f() -> u16 { bind x to 1 + env() return x }",
+        "function env() -> natural ! {Env} { return 1 } function f() -> natural { bind x to 1 + env() return x }",
         Some("requires capability"),
     );
     forge("check","linear resource R function pass(x: R) -> R { return x } function f(x: R) -> R { bind y to pass(pass(x)) return y }",None);
@@ -371,7 +376,7 @@ fn computed_values_retain_relations_across_guards_and_calls() {
 
 #[test]
 fn shared_loans_end_at_the_call_boundary() {
-    let helpers = "linear resource R function read(x: show R) -> u16 {return 1} function both(x: show R,y: show R) -> u16 {return read(y)} function keep(x: R,n: u16) -> R {return x} function view(x: show R,y: R) -> R {return y} ";
+    let helpers = "type Word = natural where itself <= 65535 linear resource R function read(x: show R) -> natural {return 1} function both(x: show R,y: show R) -> natural {return read(y)} function keep(x: R,n: Word) -> R {return x} function view(x: show R,y: R) -> R {return y} ";
     for (body, error) in [
         ("bind n to both(show r,show r) return r", None),
         ("bind n to read(show r) return keep(r,n)", None),
@@ -394,7 +399,7 @@ fn shared_loans_end_at_the_call_boundary() {
     }
     forge(
         "check",
-        &format!("{helpers}function f(owned:R)->u16 {{ bind n to read(show owned) return n }}"),
+        &format!("{helpers}function f(owned:R)->natural {{ bind n to read(show owned) return n }}"),
         Some("without a move"),
     );
 }
@@ -402,10 +407,10 @@ fn shared_loans_end_at_the_call_boundary() {
 #[test]
 fn shared_references_cannot_be_forged_or_escape() {
     let helpers =
-        "linear resource File linear resource Socket function inspect(f:show File)->u16 {return 1} ";
+        "linear resource File linear resource Socket function inspect(f:show File)->natural {return 1} ";
     for (f, error) in [
         (
-            "function f(s:show Socket)->u16 {return inspect(s)}",
+            "function f(s:show Socket)->natural {return inspect(s)}",
             Some("expected a shared reference to 'File'"),
         ),
         (
@@ -413,7 +418,7 @@ fn shared_references_cannot_be_forged_or_escape() {
             Some("cannot transfer ownership"),
         ),
         (
-            "function f()->u16 {return inspect(7)}",
+            "function f()->natural {return inspect(7)}",
             Some("expected a shared reference"),
         ),
         (
@@ -431,7 +436,7 @@ fn shared_references_cannot_be_forged_or_escape() {
 
 #[test]
 fn exclusive_loans_cover_nested_argument_evaluation() {
-    let helpers = "linear resource R function edit(x:lend R)->u16 {return 1} function read(x:show R)->u16 {return 1} function during(x:lend R,n:u16)->u16 {return n} function observe(x:show R,n:u16)->u16 {return n} function keep(x:R,n:u16)->R {return x} function handoff(x:lend R,y:R)->R {return y}";
+    let helpers = "type Word = natural where itself <= 65535 linear resource R function edit(x:lend R)->natural {return 1} function read(x:show R)->natural {return 1} function during(x:lend R,n:Word)->natural {return n} function observe(x:show R,n:Word)->natural {return n} function keep(x:R,n:Word)->R {return x} function handoff(x:lend R,y:R)->R {return y}";
     for (body, error) in [
         (
             "bind n to edit(lend r) bind m to read(show r) return r",
@@ -466,7 +471,7 @@ fn exclusive_loans_cover_nested_argument_evaluation() {
     forge(
         "check",
         &format!(
-            "{helpers} function independent(a:lend R,b:show R)->u16 {{ return during(lend a,read(b)) }}"
+            "{helpers} function independent(a:lend R,b:show R)->natural {{ return during(lend a,read(b)) }}"
         ),
         None,
     );
@@ -475,19 +480,19 @@ fn exclusive_loans_cover_nested_argument_evaluation() {
 #[test]
 fn exclusive_references_move_and_reborrow() {
     let helpers =
-        "linear resource R function edit(x:lend R)->u16 {return 1} function read(x:show R)->u16 {return 1}";
+        "linear resource R function edit(x:lend R)->natural {return 1} function read(x:show R)->natural {return 1}";
     for (f, error) in [
         (
-            "function f(p:lend R)->u16 {bind a to edit(lend p) bind b to read(show p) return edit(lend p)}",
+            "function f(p:lend R)->natural {bind a to edit(lend p) bind b to read(show p) return edit(lend p)}",
             None,
         ),
-        ("function f(p:lend R)->u16 {start q at p return edit(lend q)}", None),
+        ("function f(p:lend R)->natural {start q at p return edit(lend q)}", None),
         (
-            "function f(p:lend R)->u16 {bind q to p return edit(lend p)}",
+            "function f(p:lend R)->natural {bind q to p return edit(lend p)}",
             Some("already moved"),
         ),
         (
-            "function f(p:show R)->u16 {return edit(lend p)}",
+            "function f(p:show R)->natural {return edit(lend p)}",
             Some("cannot grant exclusive"),
         ),
         (
@@ -501,8 +506,9 @@ fn exclusive_references_move_and_reborrow() {
 
 #[test]
 fn disk_handles_are_consumed_on_each_success_path() {
-    let source = r#"function inspect(f: show FileHandle) -> u16 { return 1 }
-function probe(permit: show FileRead, n: u16) -> u16 ! {Disk} {
+    let source = r#"type Word = natural where itself <= 65535
+function inspect(f: show FileHandle) -> natural { return 1 }
+function probe(permit: show FileRead, n: Word) -> natural ! {Disk} {
     if bind f to Disk.open(permit) {
         bind status to inspect(show f)
         if n == 0 { Disk.close(f) return status }
@@ -537,12 +543,12 @@ function probe(permit: show FileRead, n: u16) -> u16 ! {Disk} {
     }
     forge(
         "check",
-        "function close(f: FileHandle) -> u16 { Disk.close(f) return 0 }",
+        "function close(f: FileHandle) -> natural { Disk.close(f) return 0 }",
         Some("Disk.close requires capability 'Disk'"),
     );
     forge(
         "check",
-        "function close(f: show FileHandle) -> u16 ! {Disk} { Disk.close(f) return 0 }",
+        "function close(f: show FileHandle) -> natural ! {Disk} { Disk.close(f) return 0 }",
         Some("requires an owned FileHandle"),
     );
     forge(
@@ -557,7 +563,7 @@ fn shadow_in_comments_strings_and_longer_names_is_ordinary_source() {
     let source = r#"
 // shadow { }
 /* shadow { } */
-function shadow_probe(permit: show FileRead) -> u16 ! {Disk} {
+function shadow_probe(permit: show FileRead) -> natural ! {Disk} {
     bind shadow_state to 7
     if bind file to Disk.open(permit) {
         Disk.close(file)
@@ -572,49 +578,46 @@ function shadow_probe(permit: show FileRead) -> u16 ! {Disk} {
 
 #[test]
 fn plain_english_bindings_and_quoted_names_keep_their_roles() {
-    let source = "function 'shadow'(to: u16, at: u16) -> u16 { bind 'start' to to start 'bind' at at return ('start' + 'bind') % 2 } function 'function'() -> u16 { return 'shadow'(7, 0) }";
-    // Narrow the inputs so this tests naming and separators independently of overflow.
-    let source = format!(
-        "type Small = u16 where itself <= 7 {}",
-        source.replace("to: u16, at: u16", "to: Small, at: Small")
-    );
-    forge("parse", &source, None);
-    forge("check", &source, None);
+    let source = "type Small = natural where itself <= 7 function 'shadow'(to: Small, at: Small) -> natural { bind 'start' to to start 'bind' at at return ('start' + 'bind') % 2 } function 'function'() -> natural { return 'shadow'(7, 0) }";
+    forge("parse", source, None);
+    forge("check", source, None);
     forge(
         "check",
-        "function fn(pub: u16, let: u16, self: u16) -> u16 { return self }",
+        &format!(
+            "{WORD}function fn(pub: Word, let: Word, self: Word) -> natural {{ return self }}"
+        ),
         None,
     );
     forge(
         "check",
-        "function f(name: u16, 'name': u16) -> u16 { return name }",
+        &format!("{WORD}function f(name: Word, 'name': Word) -> natural {{ return name }}"),
         Some("duplicate parameter"),
     );
     for (source, error) in [
         (
-            "'function' f() -> u16 { return 7 }",
+            "'function' f() -> natural { return 7 }",
             "expected a declaration",
         ),
-        ("function f() -> u16 { 'return' 7 }", "expected return"),
-        ("type Bad = u16 where self > 0", "expected itself"),
+        ("function f() -> natural { 'return' 7 }", "expected return"),
+        ("type Bad = natural where self > 0", "expected itself"),
         (
-            "function f() -> u16 { bind x at 7 return x }",
+            "function f() -> natural { bind x at 7 return x }",
             "expected to",
         ),
         (
-            "function f() -> u16 { start x to 7 return x }",
+            "function f() -> natural { start x to 7 return x }",
             "expected at",
         ),
-        ("fn f() -> u16 { return 7 }", "expected a declaration"),
+        ("fn f() -> natural { return 7 }", "expected a declaration"),
         (
-            "function f() -> u16 { let x = 7 return x }",
+            "function f() -> natural { let x = 7 return x }",
             "expected return",
         ),
         (
-            "function f() -> u16 { bind 'myself' to 1 return 0 }",
+            "function f() -> natural { bind 'myself' to 1 return 0 }",
             "cannot be escaped",
         ),
-        ("type Bad = u16 where 'itself' > 0", "cannot be escaped"),
+        ("type Bad = natural where 'itself' > 0", "cannot be escaped"),
     ] {
         forge("check", source, Some(error));
     }
@@ -622,7 +625,7 @@ fn plain_english_bindings_and_quoted_names_keep_their_roles() {
 
 #[test]
 fn lending_requires_a_mutable_binding_or_lend_parameter() {
-    let helpers = "linear resource R function edit(x: lend R) -> u16 { return 1 } ";
+    let helpers = "linear resource R function edit(x: lend R) -> natural { return 1 } ";
     for (function, error) in [
         (
             "function f(r: R) -> R { start owner at r bind n to edit(lend owner) return owner }",
@@ -636,9 +639,12 @@ fn lending_requires_a_mutable_binding_or_lend_parameter() {
             "function f(r: R) -> R { bind n to edit(lend r) return r }",
             Some("lend requires a mutable local"),
         ),
-        ("function f(r: lend R) -> u16 { return edit(lend r) }", None),
         (
-            "function f(r: lend R) -> u16 { bind alias to r return edit(lend alias) }",
+            "function f(r: lend R) -> natural { return edit(lend r) }",
+            None,
+        ),
+        (
+            "function f(r: lend R) -> natural { bind alias to r return edit(lend alias) }",
             Some("lend requires a mutable local"),
         ),
     ] {
@@ -655,7 +661,7 @@ fn native_build_verifies_then_runs_the_project() {
     let executable = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
     fs::write(
         &helper,
-        "type Small = u16 where itself < 100 type Bounded = u16 where itself <= 100 export function bump(a: Small) -> Bounded { return a + 1 }",
+        "type Small = natural where itself < 100 type Bounded = natural where itself <= 100 export function bump(a: Small) -> Bounded { return a + 1 }",
     )
     .unwrap();
     let run_build = |source| {
@@ -669,13 +675,16 @@ fn native_build_verifies_then_runs_the_project() {
             .unwrap()
     };
     for (source, expected) in [
-        ("function main() -> u16 { return 65535 + 1 }", "outside u16"),
         (
-            "function main() -> u16 { bind key to Unseen(7) return 42 }",
+            "function main() -> natural { return 18446744073709551615 + 1 }",
+            "exceeds supported 64-bit native integer representation",
+        ),
+        (
+            "function main() -> natural { bind key to Unseen(7) return 42 }",
             "zeroization",
         ),
         (
-            "function main() -> u16 { shadow { return 42 } }",
+            "function main() -> natural { shadow { return 42 } }",
             "disabled by default",
         ),
     ] {
@@ -687,7 +696,7 @@ fn native_build_verifies_then_runs_the_project() {
         );
         assert!(!executable.exists());
     }
-    let source = "import arithmetic function is_zero(n:u16)->bool { return n == 0 } function main() -> u16 { bind n to 20 if is_zero(n) { return 0 } else { return arithmetic.bump(n) * 2 } }";
+    let source = "import arithmetic type Word = natural where itself <= 65535 function is_zero(n: Word)->bool { return n == 0 } function main() -> natural { bind n to 20 if is_zero(n) { return 0 } else { return arithmetic.bump(n) * 2 } }";
     let output = run_build(source);
     assert!(
         output.status.success(),
@@ -697,7 +706,7 @@ fn native_build_verifies_then_runs_the_project() {
     let result = Command::new(&executable).output().unwrap();
     assert!(result.status.success());
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "42");
-    let output = run_build("function main() -> u16 { return 7 }");
+    let output = run_build("function main() -> natural { return 7 }");
     assert!(!output.status.success());
     let result = Command::new(&executable).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "42");
@@ -711,21 +720,21 @@ fn native_build_verifies_then_runs_the_project() {
 fn secrets_are_opaque_and_affine() {
     forge(
         "check",
-        "function f(s: Secret<u16>)->u16{return 1}",
+        "function f(s: Secret<natural>)->natural{return 1}",
         Some("expected"),
     );
-    let helpers = "function sink(value: u16) -> u16 ! {Console} { return value } function keep(key: Unseen<u16>) -> Unseen<u16> { return key } ";
+    let helpers = "type Word = natural where itself <= 65535 function sink(value: Word) -> natural ! {Console} { return value } function keep(key: Unseen<Word>) -> Unseen<Word> { return key } ";
     for (function, error) in [
-        ("function f(key: Unseen<u16>) -> Unseen<u16> { bind next to keep(key) return next }", None),
-        ("function f(key: Unseen<u16>) -> u16 { return 1 }", None),
-        ("function f(key: Unseen<u16>) -> u16 { bind alias to key if alias == 0 { return 1 } else { return 0 } }", Some("secret values cannot control a branch")),
-        ("function f(key: Unseen<u16>) -> u16 { return key + 1 }", Some("secret values cannot be used in arithmetic")),
-        ("function f(key: Unseen<u16>) -> u16 { return key }", Some("secret value cannot become a public value")),
-        ("function f(key: Unseen<u16>) -> u16 ! {Console} { return sink(keep(key)) }", Some("secret value cannot become a public value")),
-        ("function f(key: Unseen<u16>) -> Unseen<u16> { bind alias to key return key }", Some("already moved")),
-        ("function f() -> Unseen<u16> { return 7 }", Some("expected a secret value")),
-        ("function f() -> Unseen<u16> { return Unseen(65536) }", Some("outside u16")),
-        ("function f(key: Unseen<u64>) -> u16 { return 0 }", Some("currently support only u16")),
+        ("function f(key: Unseen<Word>) -> Unseen<Word> { bind next to keep(key) return next }", None),
+        ("function f(key: Unseen<Word>) -> natural { return 1 }", None),
+        ("function f(key: Unseen<Word>) -> natural { bind alias to key if alias == 0 { return 1 } else { return 0 } }", Some("secret values cannot control a branch")),
+        ("function f(key: Unseen<Word>) -> natural { return key + 1 }", Some("secret values cannot be used in arithmetic")),
+        ("function f(key: Unseen<Word>) -> natural { return key }", Some("secret value cannot become a public value")),
+        ("function f(key: Unseen<Word>) -> natural ! {Console} { return sink(keep(key)) }", Some("secret value cannot become a public value")),
+        ("function f(key: Unseen<Word>) -> Unseen<Word> { bind alias to key return key }", Some("already moved")),
+        ("function f() -> Unseen<Word> { return 7 }", Some("expected a secret value")),
+        ("function f() -> Unseen<natural> { return Unseen(18446744073709551616) }", Some("exceeds supported 64-bit native integer representation")),
+        ("function f(key: Unseen<u64>) -> natural { return 0 }", Some("unknown or unsupported type 'u64'")),
     ] {
         forge("check", &format!("{helpers}{function}"), error);
     }
@@ -753,8 +762,8 @@ fn shadow_approval_is_explicit_and_module_scoped() {
             String::from_utf8_lossy(&output.stderr).into_owned(),
         )
     };
-    let root = "import helper function main() -> u16 ! {Shadow} { return helper.assume() }";
-    let module = "type Positive = u16 where itself > 0\nexport function assume() -> Positive ! {Shadow} {\n shadow { return 0 }\n}";
+    let root = "import helper function main() -> natural ! {Shadow} { return helper.assume() }";
+    let module = "type Positive = natural where itself > 0 && itself <= 65535\nexport function assume() -> Positive ! {Shadow} {\n shadow { return 0 }\n}";
     let (ok, diagnostic) = run(root, module, "main.mai\nhelper.mai", true);
     assert!(
         !ok && diagnostic.contains("lacks toolchain authorization"),
@@ -787,8 +796,8 @@ fn projects_check_transitive_imports_and_module_contracts() {
     let entry = dir.join("main.mai");
     let helper = dir.join("helper.mai");
     let leaf = dir.join("leaf.mai");
-    fs::write(&helper, "import leaf\ntype Port = u16 where itself > 0\nexport function get(p: Port) -> u16 ! {Disk} { return leaf.read(p) }\nfunction hidden() -> u16 { return 1 }").unwrap();
-    let good_leaf = "import main\nexport function read(p: u16) -> u16 ! {Disk} { return p }";
+    fs::write(&helper, "import leaf\ntype Port = natural where itself > 0 && itself <= 65535\nexport function get(p: Port) -> natural ! {Disk} { return leaf.read(p) }\nfunction hidden() -> natural { return 1 }").unwrap();
+    let good_leaf = "import main\ntype Word = natural where itself <= 65535\nexport function read(p: Word) -> natural ! {Disk} { return p }";
     fs::write(&leaf, good_leaf).unwrap();
 
     let check = |source, expected: Option<(&str, &str)>| {
@@ -807,31 +816,31 @@ fn projects_check_transitive_imports_and_module_contracts() {
             );
         }
     };
-    let valid = "import helper\nfunction main() -> u16 ! {Disk} { return helper.get(7) }";
+    let valid = "import helper\nfunction main() -> natural ! {Disk} { return helper.get(7) }";
     check(valid, None);
-    fs::write(&leaf, "export function read(p: u16) -> u16 ! {Disk} { return p } export function secret() -> Unseen<u16> { return Unseen(7) }").unwrap();
+    fs::write(&leaf, "type Word = natural where itself <= 65535\nexport function read(p: Word) -> natural ! {Disk} { return p } export function secret() -> Unseen<natural> { return Unseen(7) }").unwrap();
     check(
-        "import leaf function f() -> Unseen<u16> { return leaf.secret() }",
+        "import leaf function f() -> Unseen<natural> { return leaf.secret() }",
         None,
     );
     check(
-        "import leaf function f() -> u16 { return leaf.secret() }",
+        "import leaf function f() -> natural { return leaf.secret() }",
         Some(("main.mai:1:", "secret value cannot become a public value")),
     );
     check(
-        "import helper\nfunction main() -> u16 { return helper.get(7) }",
+        "import helper\nfunction main() -> natural { return helper.get(7) }",
         Some(("main.mai:2:", "requires capability 'Disk'")),
     );
     check(
-        "import helper\nfunction main() -> u16 ! {Disk} { return helper.get(0) }",
+        "import helper\nfunction main() -> natural ! {Disk} { return helper.get(0) }",
         Some(("main.mai:2:", "0 violates itself > 0")),
     );
     check(
-        "import helper\nfunction main() -> u16 { return helper.hidden() }",
+        "import helper\nfunction main() -> natural { return helper.hidden() }",
         Some(("main.mai:2:", "private")),
     );
     check(
-        "import helper\nfunction main() -> u16 ! {Disk} { return leaf.read(7) }",
+        "import helper\nfunction main() -> natural ! {Disk} { return leaf.read(7) }",
         Some(("main.mai:2:", "module is not imported")),
     );
     check(
@@ -840,18 +849,24 @@ fn projects_check_transitive_imports_and_module_contracts() {
     );
     fs::write(
         &leaf,
-        "export function read(p: u16) -> u16 ! {Disk} { return 65536 }",
-    )
-    .unwrap();
-    check("import helper", Some(("leaf.mai:1:", "outside u16")));
-    fs::write(
-        &leaf,
-        "function unused(x: u16) -> u16 ! {Shadow} {\n if x == 0 { return 0 } else {\n  shadow { return x }\n }\n}",
+        "type Word = natural where itself <= 65535\nexport function read(p: Word) -> natural ! {Disk} { return 18446744073709551616 }",
     )
     .unwrap();
     check(
         "import helper",
-        Some(("leaf.mai:3:3:", "shadow blocks are disabled by default")),
+        Some((
+            "leaf.mai:2:",
+            "exceeds supported 64-bit native integer representation",
+        )),
+    );
+    fs::write(
+        &leaf,
+        "type Word = natural where itself <= 65535\nfunction unused(x: Word) -> natural ! {Shadow} {\n if x == 0 { return 0 } else {\n  shadow { return x }\n }\n}",
+    )
+    .unwrap();
+    check(
+        "import helper",
+        Some(("leaf.mai:4:3:", "shadow blocks are disabled by default")),
     );
     fs::write(
         &helper,
@@ -871,57 +886,60 @@ fn projects_check_transitive_imports_and_module_contracts() {
 #[test]
 fn refinement_declarations_require_a_witness() {
     for predicate in [
-        "itself > 65535",
         "itself < 0",
-        "itself > 18446744073709551615",
         "itself <= 1 && itself != 0 && itself != 1",
         "itself == 1 && itself == 2",
     ] {
         forge(
             "check",
             &format!(
-                "type Empty = u16 where {predicate} function f(x: Empty) -> u16 {{ return x }}"
+                "type Empty = natural where {predicate} function f(x: Empty) -> natural {{ return x }}"
             ),
             Some("empty refinement"),
         );
     }
-    forge("check", "type One = u16 where itself <= 1 && itself != 0 && itself != 0 function f() -> One { return 1 }", None);
+    forge(
+        "check",
+        "type TooBig = natural where itself > 18446744073709551615 function f(x: TooBig) -> natural { return x }",
+        Some("finite mathematical bounds within supported 64-bit representation"),
+    );
+    forge("check", "type One = natural where itself <= 1 && itself != 0 && itself != 0 function f() -> One { return 1 }", None);
 }
 
 #[test]
 fn rejects_unbounded_calls_and_excessive_static_depth() {
     forge(
         "check",
-        "function f() -> u16 { return f() }",
+        "function f() -> natural { return f() }",
         Some("termination proof"),
     );
     forge(
         "check",
-        "function f() -> u16 { return g() } function g() -> u16 { return f() }",
+        "function f() -> natural { return g() } function g() -> natural { return f() }",
         Some("termination proof"),
     );
-    let mut program = "function f0() -> u16 { return 7 }".to_owned();
+    let mut program = "function f0() -> natural { return 7 }".to_owned();
     for i in 1..64 {
         program.push_str(&format!(
-            " function f{i}() -> u16 {{ return f{}() }}",
+            " function f{i}() -> natural {{ return f{}() }}",
             i - 1
         ));
     }
     forge("check", &program, None);
-    program.push_str(" function f64() -> u16 { return f63() }");
+    program.push_str(" function f64() -> natural { return f63() }");
     forge("check", &program, Some("64-frame limit"));
 }
 
 #[test]
 fn disk_effect_alone_cannot_authorize_an_open() {
-    forge("check", "function f(n: u16) -> u16 ! {Disk} { if bind h to Disk.open(n) { Disk.close(h) return 1 } else { return 0 } }", Some("FileRead authority"));
+    forge("check", &format!("{WORD}function f(n: Word) -> natural ! {{Disk}} {{ if bind h to Disk.open(n) {{ Disk.close(h) return 1 }} else {{ return 0 }} }}"), Some("FileRead authority"));
     forge("check", "linear resource FileRead", Some("duplicate type"));
 }
 
 #[test]
 fn json_errors_report_source_positions() {
     let path = std::env::temp_dir().join(format!("mairon-json-{}.mai", std::process::id()));
-    fs::write(&path, "function f() -> u16 { return missing }").unwrap();
+    fs::write(&path, "function f() -> natural { return missing }").unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_forge"))
         .arg("--json")
         .arg("check")
@@ -933,16 +951,16 @@ fn json_errors_report_source_positions() {
     let record: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
     assert_eq!(record["code"], "F0002");
     assert_eq!(record["line"], 1);
-    assert_eq!(record["column"], 30);
+    assert_eq!(record["column"], 34);
 }
 
 #[test]
 fn aggregate_call_budget_counts_repeated_calls() {
     // Passing a shared reference avoids unrelated arithmetic proof work.
-    let mut source = "linear resource R function f0(r: show R) -> u16 { return 1 }".to_owned();
+    let mut source = "linear resource R function f0(r: show R) -> natural { return 1 }".to_owned();
     for i in 1..=19 {
         source.push_str(&format!(
-            " function f{i}(r: show R) -> u16 {{ bind a to f{}(r) return f{}(r) }}",
+            " function f{i}(r: show R) -> natural {{ bind a to f{}(r) return f{}(r) }}",
             i - 1,
             i - 1
         ));
@@ -959,10 +977,10 @@ fn native_ir_preserves_resolved_module_and_binding_identity() {
     let binary = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
     fs::write(
         &other,
-        "export function 'match'(x: u16) -> u16 { if x == 0 { return 13 } else { return 29 } }",
+        "type Word = natural where itself <= 65535\nexport function 'match'(x: Word) -> natural { if x == 0 { return 13 } else { return 29 } }",
     )
     .unwrap();
-    fs::write(&entry,"import other function 'match'(x: u16) -> u16 { return 7 } function main() -> u16 { bind 'match' to 0 if 'match' == 0 { bind result to other.'match'('match') return result } else { bind result to 'match'(0) return result } }").unwrap();
+    fs::write(&entry,"import other type Word = natural where itself <= 65535 function 'match'(x: Word) -> natural { return 7 } function main() -> natural { bind 'match' to 0 if 'match' == 0 { bind result to other.'match'('match') return result } else { bind result to 'match'(0) return result } }").unwrap();
     let build = Command::new(env!("CARGO_BIN_EXE_forge"))
         .env("LINK", "/FORGE_INVALID_PROJECT_LINK_OPTION")
         .env("LIB", &dir)
@@ -1039,7 +1057,7 @@ fn native_ir_preserves_resolved_module_and_binding_identity() {
 #[test]
 fn assembled_expression_tree_obeys_the_depth_limit() {
     let chain = std::iter::repeat_n("0", 40).collect::<Vec<_>>().join("+");
-    let source = format!("function f() -> u16 {{ return ({chain})+{chain} }}");
+    let source = format!("function f() -> natural {{ return ({chain})+{chain} }}");
     forge(
         "parse",
         &source,
@@ -1047,7 +1065,7 @@ fn assembled_expression_tree_obeys_the_depth_limit() {
     );
     forge(
         "parse",
-        &format!("function f() -> u16 {{ return {chain} }}"),
+        &format!("function f() -> natural {{ return {chain} }}"),
         None,
     );
 }
@@ -1057,16 +1075,16 @@ fn verification_diagnostics_preserve_structured_evidence() {
     let path = std::env::temp_dir().join(format!("mairon-evidence-{}.mai", std::process::id()));
     for (source, code, field, expected) in [
         (
-            "function f() -> u16 { return 65535 + 1 }",
+            "function f() -> natural { return 18446744073709551615 + 1 }",
             "F1102",
             "/details/counterexample/left",
-            serde_json::json!(65535),
+            serde_json::json!(18446744073709551615u64),
         ),
         (
-            "function f(s: Unseen<u16>) -> u16 { return s }",
+            "type Word = natural where itself <= 65535 function f(s: Unseen<Word>) -> natural { return s }",
             "F1302",
             "/details/actual_type",
-            serde_json::json!("Unseen<u16>"),
+            serde_json::json!("Unseen<natural>"),
         ),
     ] {
         fs::write(&path, source).unwrap();
@@ -1086,20 +1104,20 @@ fn verification_diagnostics_preserve_structured_evidence() {
 
 #[test]
 fn smt_names_are_independent_of_source_spelling() {
-    forge("check","function f(x: u16,a:u16,b:u16,v0:u16)->u16 { if v0 == 0 { return x + v0 } else { return b } }",None);
-    forge("check","function f(x: u16,a:u16,b:u16,v0:u16)->u16 { if v0 == 0 { return x + a } else { return b } }",Some("outside u16"));
+    forge("check","type Max = natural where itself <= 18446744073709551615 function f(x: Max,a:Max,b:Max,v0:Max)->natural { if v0 == 0 { return x + v0 } else { return b } }",None);
+    forge("check","type Max = natural where itself <= 18446744073709551615 function f(x: Max,a:Max,b:Max,v0:Max)->natural { if v0 == 0 { return x + a } else { return b } }",Some("exceeds supported 64-bit native integer representation"));
 }
 
 #[test]
 fn unreachable_branches_still_require_valid_primitive_literals() {
     forge(
         "check",
-        "function main()->u16 { bind x to 0 if x == 0 {return 1} else {return 65536} }",
-        Some("outside u16"),
+        "function main()->natural { bind x to 0 if x == 0 {return 1} else {return 18446744073709551616} }",
+        Some("exceeds supported 64-bit native integer representation"),
     );
     forge(
         "check",
-        "function main()->u16 { bind x to 0 if x == 0 {return 1} else {return 1 / x} }",
+        "function main()->natural { bind x to 0 if x == 0 {return 1} else {return 1 / x} }",
         None,
     );
 }
@@ -1121,7 +1139,7 @@ fn source_and_syntax_limits_are_checked_before_symbolic_work() {
 #[test]
 fn ordinary_json_check_has_no_trusted_operations() {
     let path = std::env::temp_dir().join(format!("forge-json-outcome-{}.mai", std::process::id()));
-    let source = "function f()->u16 {return 1} function g()->u16 {return f()}";
+    let source = "function f()->natural {return 1} function g()->natural {return f()}";
     fs::write(&path, source).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_forge"))
         .arg("--json")
@@ -1154,17 +1172,18 @@ fn ordinary_json_check_has_no_trusted_operations() {
 #[test]
 fn file_outcomes_preserve_origin_through_guards_and_secret_wrapping() {
     let source = "
-function probe(p: show FileRead)->u16 ! {Disk} {
+type Word = natural where itself <= 65535
+function probe(p: show FileRead)->natural ! {Disk} {
     if bind h to Disk.open(p) { Disk.close(h) return 1 } else { return 0 }
 }
 
-function wrap(n: u16)->Unseen<u16> {return Unseen(n)}
-function classify(p: show FileRead)->Unseen<u16> ! {Disk} {
+function wrap(n: Word)->Unseen<natural> {return Unseen(n)}
+function classify(p: show FileRead)->Unseen<natural> ! {Disk} {
     bind n to probe(p)
     if n == 1 {return wrap(3)} else {return wrap(4)}
 }
-function fixed()->Unseen<u16> {return wrap(2)}
-function matches_source(input:UnseenSource<u16>)->Unseen<bool>{return UnseenSource.read(input) == 23}";
+function fixed()->Unseen<natural> {return wrap(2)}
+function matches_source(input:UnseenSource<Word>)->Unseen<bool>{return UnseenSource.read(input) == 23}";
     let path = std::env::temp_dir().join(format!("forge-flow-{}.mai", std::process::id()));
     fs::write(&path, source).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_forge"))
@@ -1200,9 +1219,9 @@ fn independently_rechecks_call_evidence_against_captured_modules() {
     let entry = dir.join("main.mai");
     let helper = dir.join("helper.mai");
     let cert = dir.join("record.json");
-    let source = "import helper function main()->u16{return helper.f()}";
+    let source = "import helper function main()->natural{return helper.f()}";
     fs::write(&entry, source).unwrap();
-    fs::write(&helper, "export function f()->u16{return 3}").unwrap();
+    fs::write(&helper, "export function f()->natural{return 3}").unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
     let original = Command::new(forge)
         .args(["--json", "check"])
@@ -1244,7 +1263,7 @@ fn independently_rechecks_call_evidence_against_captured_modules() {
     changed["call_evidence"]["bounds"][source.find("main").unwrap().to_string()] =
         serde_json::json!([1, 1]);
     assert!(!replay(&changed));
-    fs::write(&helper, "export function f()->u16{return 4}").unwrap();
+    fs::write(&helper, "export function f()->natural{return 4}").unwrap();
     assert!(!replay(&record));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1255,7 +1274,7 @@ fn interval_replay_lists_coverage_and_rejects_modified_ranges() {
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
     let cert = dir.join("proof.json");
-    let text="type Small = u16 where itself <= 5 type EvenRange = u16 where itself >= 2 && itself <= 12 function twice(x:Small)->EvenRange { bind n to x+1 return n*2 } function main()->u16{return twice(3)}";
+    let text="type Small = natural where itself <= 5 type EvenRange = natural where itself >= 2 && itself <= 12 function twice(x:Small)->EvenRange { bind n to x+1 return n*2 } function main()->natural{return twice(3)}";
     fs::write(&entry, text).unwrap();
     let binary = env!("CARGO_BIN_EXE_forge");
     let out = Command::new(binary)
@@ -1316,8 +1335,8 @@ fn interval_replay_validates_declarations_in_every_module() {
     let entry = dir.join("main.mai");
     let helper = dir.join("helper.mai");
     let cert = dir.join("record.json");
-    let main_source = "import helper function same()->u16{return 1}";
-    let helper_source = "function same()->u16{return 2}";
+    let main_source = "import helper function same()->natural{return 1}";
+    let helper_source = "function same()->natural{return 2}";
     fs::write(&entry, main_source).unwrap();
     fs::write(&helper, helper_source).unwrap();
     let helper_start = main_source.len() + 1;
@@ -1333,7 +1352,7 @@ fn interval_replay_validates_declarations_in_every_module() {
             {"path":helper.canonicalize().unwrap().to_string_lossy(),"start":helper_start,
              "sha256":format!("{:x}",Sha256::digest(helper_source)), "imports":{}}
         ],
-        "interval_evidence":{"rule":"u16-interval-v1",
+        "interval_evidence":{"rule":"bounded-integer-interval-v1",
             "proved":{(main_id):[1,1],(helper_id):[2,2]}, "uncovered":[]}
     });
     let replay = |record: &serde_json::Value| {
@@ -1353,30 +1372,30 @@ fn interval_replay_validates_declarations_in_every_module() {
     );
     for (suffix, message) in [
         (
-            " function 'same'()->u16{return 3}",
+            " function 'same'()->natural{return 3}",
             "distinct, non-reserved function names",
         ),
         (
-            " function other(n:u16,n:u16)->u16{return n}",
+            " type W = natural where itself <= 10 function other(n:W,n:W)->natural{return n}",
             "distinct parameter names",
         ),
         (
-            " type Empty = u16 where itself <= 1 && itself != 0 && itself != 1",
-            "inhabited refinement",
-        ),
-        (" type Empty = u16 where itself < 0", "inhabited refinement"),
-        (
-            " type Empty = u16 where itself > 18446744073709551615",
+            " type Empty = natural where itself <= 1 && itself != 0 && itself != 1",
             "inhabited refinement",
         ),
         (
-            " type FileRead = u16 where itself == 2",
+            " type Empty = natural where itself < 0",
+            "inhabited refinement",
+        ),
+        (
+            " type Empty = natural where itself >= 5 && itself <= 4",
+            "inhabited refinement",
+        ),
+        (
+            " type FileRead = natural where itself == 2",
             "distinct, non-reserved type names",
         ),
-        (
-            " type Other = i16 where itself == 1",
-            "u16 refinement bases",
-        ),
+        (" type Other = i16 where itself == 1", "refinement bases"),
     ] {
         let invalid = format!("{helper_source}{suffix}");
         fs::write(&helper, &invalid).unwrap();
@@ -1395,15 +1414,15 @@ fn interval_replay_validates_declarations_in_every_module() {
 
 #[test]
 fn public_and_protected_comparison_results() {
-    forge("check","function guard(b: bool) -> bool { return b == false } function f(n:u16)->u16 { bind fits to n < 100 if guard(fits) {return 1} else {return n+1} }",Some("65536"));
+    forge("check","type Max = natural where itself <= 18446744073709551615 function guard(b: bool) -> bool { return b == false } function f(n:Max)->natural { bind fits to n < 100 if guard(fits) {return 1} else {return n+1} }",Some("exceeds supported 64-bit native integer representation"));
     forge(
         "check",
-        "function f(n:u16)->u16 { bind fits to n < 100 if fits {return n+1} else {return 1} }",
+        &format!("{WORD}function f(n:Word)->natural {{ bind fits to n < 100 if fits {{return n+1}} else {{return 1}} }}"),
         None,
     );
     forge(
         "check",
-        "function f(n:Unseen<u16>,m:u16)->Unseen<bool> {return m < n}",
+        &format!("{WORD}function f(n:Unseen<Word>,m:Word)->Unseen<bool> {{return m < n}}"),
         None,
     );
     forge(
@@ -1417,14 +1436,14 @@ fn public_and_protected_comparison_results() {
         None,
     );
     for (source,reason) in [
-        ("function f(a:Unseen<bool>)->u16 {if a {return 1} else {return 0}}","secret values cannot control"),
-        ("function f(a:Unseen<u16>)->bool {return a == 1}","cannot become a public value"),
-        ("function f(a:Unseen<u16>)->u16 {bind same to a == 1 if same {return 1} else {return 0}}","secret values cannot control"),
+        ("function f(a:Unseen<bool>)->natural {if a {return 1} else {return 0}}","secret values cannot control"),
+        ("type W = natural where itself <= 10 function f(a:Unseen<W>)->bool {return a == 1}","cannot become a public value"),
+        ("type W = natural where itself <= 10 function f(a:Unseen<W>)->natural {bind same to a == 1 if same {return 1} else {return 0}}","secret values cannot control"),
         ("function f(a:Unseen<bool>)->Unseen<bool>{return a == a}","already moved"),
         ("function f(a:bool)->bool {return a == 1}","compatible scalar"),
-        ("function f(a:bool)->u16 {return a}","implicit scalar conversions"),
-        ("function f(a:u16)->bool {return a}","implicit scalar conversions"),
-        ("function f(a:u16)->u16 {if a {return 1} else {return 0}}","guard requires a public bool"),
+        ("function f(a:bool)->natural {return a}","implicit scalar conversions"),
+        ("type W = natural where itself <= 10 function f(a:W)->bool {return a}","implicit scalar conversions"),
+        ("type W = natural where itself <= 10 function f(a:W)->natural {if a {return 1} else {return 0}}","guard requires a public bool"),
         ("function f()->bool {return true < false}","Booleans support equality"),
         ("function f()->bool {return true && false}","found '&&'"),
     ] { forge("check",source,Some(reason)); }
@@ -1438,7 +1457,7 @@ fn literal_inscription_replays_without_source_and_rejects_rehashed_mutations() {
     fs::create_dir(&root).unwrap();
     let source = root.join("answer.mai");
     let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
-    fs::write(&source, "function main() -> u16 { return 33090 }").unwrap();
+    fs::write(&source, "function main() -> natural { return 33090 }").unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
     let result = Command::new(forge)
         .args(["--json", "build"])
@@ -1493,7 +1512,7 @@ fn literal_inscription_replays_without_source_and_rejects_rehashed_mutations() {
         fs::write(&bin, bad).unwrap();
         assert!(!verify().status.success(), "rehashed change at {offset}");
     }
-    fs::write(&bin, &bytes[..bytes.len() - 56]).unwrap();
+    fs::write(&bin, &bytes[..bytes.len() - 64]).unwrap();
     assert!(!verify().status.success());
     fs::remove_dir_all(root).unwrap();
 }
@@ -1508,7 +1527,7 @@ fn arithmetic_inscription_binds_the_machine_result() {
     let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
     fs::write(
         &source,
-        "function main() -> u16 { return ((12 * 8 + 4) / 5 - 2) % 7 }",
+        "function main() -> natural { return ((12 * 8 + 4) / 5 - 2) % 7 }",
     )
     .unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
@@ -1535,7 +1554,7 @@ fn arithmetic_inscription_binds_the_machine_result() {
     // Commuting the factors preserves the return value but changes the recorded expression.
     fs::write(
         &source,
-        "function main() -> u16 { return ((8 * 12 + 4) / 5 - 2) % 7 }",
+        "function main() -> natural { return ((8 * 12 + 4) / 5 - 2) % 7 }",
     )
     .unwrap();
     assert!(!verify_source().status.success());
@@ -1571,26 +1590,26 @@ fn arithmetic_inscription_binds_the_machine_result() {
 
 #[test]
 fn unseen_source_is_owned_scoped_and_never_grants_disclosure() {
-    let source="function main(input:UnseenSource<u16>)->u16 {bind credential to UnseenSource.read(input) return 0}";
+    let source="type Word = natural where itself <= 65535 function main(input:UnseenSource<Word>)->natural {bind credential to UnseenSource.read(input) return 0}";
     forge("check", source, None);
-    forge("check","function take(input:UnseenSource<u16>)->Unseen<u16>{return UnseenSource.read(input)} function f(input:UnseenSource<u16>)->Unseen<bool>{return take(input)==7}",None);
+    forge("check","type Word = natural where itself <= 65535 function take(input:UnseenSource<Word>)->Unseen<Word>{return UnseenSource.read(input)} function f(input:UnseenSource<Word>)->Unseen<bool>{return take(input)==7}",None);
     for (source,reason) in [
-        ("function f(input:UnseenSource<u16>)->u16{bind a to UnseenSource.read(input) bind b to UnseenSource.read(input) return 0}","already moved"),
-        ("function f(input:UnseenSource<u16>)->u16{return 0}","without a move"),
-        ("function f(input:UnseenSource<u16>,b:bool)->u16{if b {bind a to UnseenSource.read(input) return 0} else {return 1}}","without a move"),
-        ("function f(input:UnseenSource<u16>)->u16{return UnseenSource.read(input)}","cannot become a public value"),
-        ("function f()->Unseen<u16>{return UnseenSource.read(7)}","requires an owned UnseenSource"),
-        ("linear resource Input function f(x:Input)->Unseen<u16>{return UnseenSource.read(x)}","requires an owned UnseenSource"),
-        ("function f(input:show UnseenSource<u16>)->u16{return 0}","must be owned"),
-        ("function f(input:UnseenSource<bool>)->u16{return 0}","supports only u16"),
+        ("type Word = natural where itself <= 65535 function f(input:UnseenSource<Word>)->natural{bind a to UnseenSource.read(input) bind b to UnseenSource.read(input) return 0}","already moved"),
+        ("type Word = natural where itself <= 65535 function f(input:UnseenSource<Word>)->natural{return 0}","without a move"),
+        ("type Word = natural where itself <= 65535 function f(input:UnseenSource<Word>,b:bool)->natural{if b {bind a to UnseenSource.read(input) return 0} else {return 1}}","without a move"),
+        ("type Word = natural where itself <= 65535 function f(input:UnseenSource<Word>)->natural{return UnseenSource.read(input)}","cannot become a public value"),
+        ("function f()->Unseen<natural>{return UnseenSource.read(7)}","requires an owned UnseenSource"),
+        ("linear resource Input function f(x:Input)->Unseen<natural>{return UnseenSource.read(x)}","requires an owned UnseenSource"),
+        ("type Word = natural where itself <= 65535 function f(input:show UnseenSource<Word>)->natural{return 0}","must be owned"),
+        ("function f(input:UnseenSource<bool>)->natural{return 0}","bounded natural refinement"),
         ("linear resource UnseenSource","reserved secret type"),
-        ("function UnseenSource()->u16{return 0}","host-issued capability"),
+        ("function UnseenSource()->natural{return 0}","host-issued capability"),
     ] {forge("check",source,Some(reason));}
 }
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
-    let source="function main(input:UnseenSource<u16>)->u16 {bind credential to UnseenSource.read(input) return 0}";
+    let source="type Word = natural where itself <= 65535 function main(input:UnseenSource<Word>)->natural {bind credential to UnseenSource.read(input) return 0}";
     let path = std::env::temp_dir().join(format!("mairon-source-{}.mai", std::process::id()));
     fs::write(&path, source).unwrap();
     let output = path.with_extension(std::env::consts::EXE_EXTENSION);
@@ -1652,7 +1671,7 @@ fn hosted_acquisition_checks_identity_and_cleanup_before_reading() {
     let invalid = output.with_extension("invalid");
     fs::write(&invalid, bad_image).unwrap();
     // Even an authentic Council-verified public image cannot use this grant.
-    fs::write(&path, "function main() -> u16 { return 7 }").unwrap();
+    fs::write(&path, "function main() -> natural { return 7 }").unwrap();
     let public = output.with_extension("public");
     let build_public = Command::new(env!("CARGO_BIN_EXE_forge"))
         .arg("build")
@@ -1766,7 +1785,7 @@ fn hosted_dead_comparisons_replay_without_materializing_the_input() {
     fs::create_dir(&root).unwrap();
     let source = root.join("main.mai");
     let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
-    fs::write(&source,"function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind y to x bind b to 7 <= y bind c to b != false bind d to c return 65535 }").unwrap();
+    fs::write(&source,"type Word = natural where itself <= 65535 function main(input:UnseenSource<Word>)->natural { bind x to UnseenSource.read(input) bind y to x bind b to 7 <= y bind c to b != false bind d to c return 65535 }").unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
     let build = Command::new(forge)
         .arg("build")
@@ -1782,7 +1801,7 @@ fn hosted_dead_comparisons_replay_without_materializing_the_input() {
     fs::remove_file(&bin).unwrap();
     // Nesting keeps the comparison steps, even without a named Boolean
     // temporary. Operand order may put the public literal on either side.
-    fs::write(&source,"function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind y to x bind c to false != (7 <= y) bind d to c return 65535 }").unwrap();
+    fs::write(&source,"type Word = natural where itself <= 65535 function main(input:UnseenSource<Word>)->natural { bind x to UnseenSource.read(input) bind y to x bind c to false != (7 <= y) bind d to c return 65535 }").unwrap();
     let nested = Command::new(forge)
         .arg("build")
         .arg(&source)
@@ -1880,7 +1899,7 @@ fn hosted_dead_comparisons_replay_without_materializing_the_input() {
 fn hosted_nested_comparison_requires_a_literal_sibling() {
     forge(
         "build",
-        "function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind b to (x == 7) != (1 == 1) return 0 }",
+        "type Word = natural where itself <= 65535 function main(input:UnseenSource<Word>)->natural { bind x to UnseenSource.read(input) bind b to (x == 7) != (1 == 1) return 0 }",
         Some("unsupported hosted credential operation"),
     );
 }
@@ -1893,7 +1912,11 @@ fn native_addition_replays_and_rejects_rehashed_instruction_changes() {
     fs::create_dir(&root).unwrap();
     let source = root.join("sum.mai");
     let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
-    fs::write(&source, "function main() -> u16 { return 65520 + 10 + 5 }").unwrap();
+    fs::write(
+        &source,
+        "function main() -> natural { return 65520 + 10 + 5 }",
+    )
+    .unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
     let build = Command::new(forge)
         .arg("build")
@@ -1926,9 +1949,9 @@ fn native_addition_replays_and_rejects_rehashed_instruction_changes() {
         format!("{:x}", Sha256::digest(fs::read(&source).unwrap()))
     );
     for other in [
-        "function main()->u16{return 65520 + 5 + 10}",
-        "function main()->u16{return 65535}",
-        "type Positive = u16 where itself > 0 function main()->u16{return 65520 + 10 + 5}",
+        "function main()->natural{return 65520 + 5 + 10}",
+        "function main()->natural{return 65535}",
+        "type Positive = natural where itself > 0 && itself <= 65535 function main()->natural{return 65520 + 10 + 5}",
     ] {
         fs::write(&source, other).unwrap();
         assert!(!check_source().status.success());
@@ -1971,7 +1994,7 @@ fn public_machine_preserves_live_values_through_calls_branches_and_spills() {
     let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
     let forge = env!("CARGO_BIN_EXE_forge");
     for (flag, expected) in [("true", 41), ("false", 15)] {
-        let program=format!("function choose(flag:bool, a:u16, b:u16)->u16 {{ if flag {{return a}} else {{return b}} }} function main()->u16 {{bind a to 3 * 7 bind b to 4 * 5 bind c to 9 - 2 bind d to 32 / 4 bind v to choose({flag}, a + b, c + d) return v }}");
+        let program=format!("type Word = natural where itself <= 65535 function choose(flag:bool, a:Word, b:Word)->natural {{ if flag {{return a}} else {{return b}} }} function main()->natural {{bind a to 3 * 7 bind b to 4 * 5 bind c to 9 - 2 bind d to 32 / 4 bind v to choose({flag}, a + b, c + d) return v }}");
         // Both argument expressions are evaluated before the selection.
         fs::write(&source, program).unwrap();
         let build = Command::new(forge)
@@ -2000,7 +2023,7 @@ fn public_machine_preserves_live_values_through_calls_branches_and_spills() {
         let size = u32::from_le_bytes(image[size_at..size_at + 4].try_into().unwrap()) as usize;
         assert!(image[offset..offset + size]
             .windows(3)
-            .any(|w| w == [0x89, 0x44, 0x24]));
+            .any(|w| w == [0x88, 0x44, 0x24] || w == [0x89, 0x44, 0x24]));
         fs::remove_file(&bin).unwrap();
     }
     fs::remove_dir_all(dir).unwrap();
@@ -2013,7 +2036,7 @@ fn source_replay_checks_refinement_for_every_argument() {
     fs::create_dir(&dir).unwrap();
     let source = dir.join("main.mai");
     let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
-    let text="type Small = u16 where itself <= 3 type InputSmall = u16 where itself <= 3 function reduce(n:u16)->Small {return n % 4} function consume(n:InputSmall)->u16 {return n} function forward(n:u16)->u16 {bind x to n % 3 return consume(x)} function unused(n:u16)->u16 {if n <= 3 {return consume(n)} else {return consume(n % 4)}} function main()->u16{return forward(reduce(0))}";
+    let text="type Word = natural where itself <= 65535 type Small = natural where itself <= 3 type InputSmall = natural where itself <= 3 function reduce(n:Word)->Small {return n % 4} function consume(n:InputSmall)->natural {return n} function forward(n:Word)->natural {bind x to n % 3 return consume(x)} function unused(n:Word)->natural {if n <= 3 {return consume(n)} else {return consume(n % 4)}} function main()->natural{return forward(reduce(0))}";
     fs::write(&source, text).unwrap();
     let forge = env!("CARGO_BIN_EXE_forge");
     let build = Command::new(forge)
@@ -2093,16 +2116,17 @@ fn source_replay_checks_refinement_for_every_argument() {
 #[test]
 fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
     let source = "
-        type Small = u16 where itself <= 3
-        type Zero = u16 where itself == 0
-        type One = u16 where itself == 1
-        type Two = u16 where itself == 2
-        type Positive = u16 where itself > 0
-        type BelowMax = u16 where itself < 65535
-        type EvenSample = u16 where itself <= 4 && itself != 1 && itself != 3
-        type Thirds = u16 where itself <= 6 && itself != 1 && itself != 2 && itself != 4 && itself != 5
-        function reduce(n:u16) -> Small { return n % 4 }
-        function probe(permit:show FileRead, n:u16) -> Small ! {Disk} {
+        type Word = natural where itself <= 65535
+        type Small = natural where itself <= 3
+        type Zero = natural where itself == 0
+        type One = natural where itself == 1
+        type Two = natural where itself == 2
+        type Positive = natural where itself > 0 && itself <= 65535
+        type BelowMax = natural where itself < 65535
+        type EvenSample = natural where itself <= 4 && itself != 1 && itself != 3
+        type Thirds = natural where itself <= 6 && itself != 1 && itself != 2 && itself != 4 && itself != 5
+        function reduce(n:Word) -> Small { return n % 4 }
+        function probe(permit:show FileRead, n:Word) -> Small ! {Disk} {
             if bind file to Disk.open(permit) {
                 Disk.close(file)
                 return reduce(n)
@@ -2110,54 +2134,54 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
                 if n <= 3 { return n } else { return 0 }
             }
         }
-        function same(n:u16) -> Zero { return n - n }
-        function offset(n:u16) -> One {
+        function same(n:Word) -> Zero { return n - n }
+        function offset(n:Word) -> One {
             if n < 65535 {
                 bind successor to n + 1
                 bind copy to successor
                 return copy - n
             } else { return 1 }
         }
-        function ordered(a:u16, b:u16) -> u16 {
+        function ordered(a:Word, b:Word) -> natural {
             if a >= b { return a - b } else { return 0 }
         }
-        function strict(a:u16, b:u16) -> Positive {
+        function strict(a:Word, b:Word) -> Positive {
             if a <= b { return 1 } else { return a - b }
         }
-        function adjacent(a:BelowMax, b:u16) -> One {
+        function adjacent(a:BelowMax, b:Word) -> One {
             if a + 1 == b {
                 bind copy to b
                 return copy - a
             } else { return 1 }
         }
-        function indirect(a:u16, b:u16, c:u16) -> u16 {
+        function indirect(a:Word, b:Word, c:Word) -> natural {
             if a >= b {
                 if b >= c { return a - c } else { return 0 }
             } else { return 0 }
         }
-        function exact_chain(a:BelowMax, b:BelowMax, c:u16) -> Two {
+        function exact_chain(a:BelowMax, b:BelowMax, c:Word) -> Two {
             if b == a + 1 {
                 if b + 1 == c { return c - a } else { return 2 }
             } else { return 2 }
         }
-        function remainder_sample(n:u16) -> EvenSample {
+        function remainder_sample(n:Word) -> EvenSample {
             bind residue to n % 3
             return residue + residue
         }
-        function multiples(n:u16) -> Thirds { return 3 * (n % 3) }
-        function accept_even(even:EvenSample) -> u16 { return even }
-        function pass_even(n:u16) -> u16 { return accept_even(4 - 2 * (n % 3)) }
-        function repeated_remainders(n:u16) -> Zero {
+        function multiples(n:Word) -> Thirds { return 3 * (n % 3) }
+        function accept_even(even:EvenSample) -> natural { return even }
+        function pass_even(n:Word) -> natural { return accept_even(4 - 2 * (n % 3)) }
+        function repeated_remainders(n:Word) -> Zero {
             return (n % 3) - (n % 3)
         }
-        function alias_remainder(n:u16) -> Zero {
+        function alias_remainder(n:Word) -> Zero {
             bind residue to n % 3
             return residue - (n % 3)
         }
-        function twice_remainder(n:u16) -> EvenSample {
+        function twice_remainder(n:Word) -> EvenSample {
             return (n % 3) + (n % 3)
         }
-        function reordered_products(n:u16) -> Zero {
+        function reordered_products(n:Word) -> Zero {
             return ((n % 3) * 2) - (2 * (n % 3))
         }
         function reordered_sum(a:Small, b:Small, c:Small) -> Zero {
@@ -2185,7 +2209,7 @@ fn numeric_replay_distinguishes_covered_and_forge_checked_obligations() {
         function exact_remainder(n:Small) -> Zero {
             return (n * 3) % 3
         }
-        function rounded_remainder(n:u16) -> Small {
+        function rounded_remainder(n:Word) -> Small {
             return n - 3 * (n / 3)
         }";
     let dir = std::env::temp_dir().join(format!("forge-numeric-replay-{}", std::process::id()));
@@ -2286,7 +2310,7 @@ fn native_build_rejects_a_source_proof_outside_the_independent_native_rules() {
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
     let image = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
-    fs::write(&entry, "function remainder(n:u16) -> u16 { return n - 3 * (n / 3) } function main() -> u16 { return 1 }").unwrap();
+    fs::write(&entry, "type Word = natural where itself <= 65535 function remainder(n:Word) -> natural { return n - 3 * (n / 3) } function main() -> natural { return 1 }").unwrap();
     let binary = env!("CARGO_BIN_EXE_forge");
     let checked = Command::new(binary)
         .arg("check")
@@ -2322,11 +2346,13 @@ fn closed_constant_evaluation_reports_an_explicit_encoding_limit() {
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
     let image = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
-    fs::write(
-        &entry,
-        "function main() -> u16 { bind x to 3 if x < 4294967296 { return 7 } else { return 9 } }",
-    )
-    .unwrap();
+    // Exceed the 4096-byte native `.maiword` code budget to trigger Rule 3 fallback.
+    let mut body = String::from("bind x0 to 1\n");
+    for i in 1..=220 {
+        body.push_str(&format!("bind x{i} to x{} + 1\n", i - 1));
+    }
+    let source = format!("function main() -> natural {{\n{body}return x220\n}}");
+    fs::write(&entry, source).unwrap();
     let binary = env!("CARGO_BIN_EXE_forge");
     let built = Command::new(binary)
         .args(["--json", "build"])
@@ -2344,12 +2370,9 @@ fn closed_constant_evaluation_reports_an_explicit_encoding_limit() {
     fs::remove_dir_all(dir).unwrap();
     let record: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
     assert_eq!(record["verification"], "closed-public-program");
-    assert_eq!(
-        record["constant_evaluation"]["category"],
-        "unsupported-encoding"
-    );
+    assert_eq!(record["constant_evaluation"]["category"], "encoding-limit");
     assert!(execution.status.success());
-    assert_eq!(execution.stdout, b"7\n");
+    assert_eq!(execution.stdout, b"221\n");
 }
 
 #[test]
@@ -2364,14 +2387,15 @@ fn native_functions_verify_universally_and_reject_single_result_preserving_mutat
     let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let mutated = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
     let source = "\
-type Small = u16 where itself <= 1000
-type SafeInput = u16 where itself <= 65534
+type Small = natural where itself <= 1000
+type SafeInput = natural where itself <= 65534
+type Word = natural where itself <= 65535
 
-function increment(n: SafeInput) -> u16 {
+function increment(n: SafeInput) -> natural {
     return n + 1
 }
 
-function classify(n: u16, flag: bool) -> SafeInput {
+function classify(n: Word, flag: bool) -> SafeInput {
     if flag {
         if n >= 100 {
             return n - 100
@@ -2383,11 +2407,11 @@ function classify(n: u16, flag: bool) -> SafeInput {
     }
 }
 
-function sum7(a: Small, b: Small, c: Small, d: Small, e: Small, f: Small, g: Small) -> u16 {
+function sum7(a: Small, b: Small, c: Small, d: Small, e: Small, f: Small, g: Small) -> natural {
     return a + b + c + d + e + f + g
 }
 
-function main() -> u16 {
+function main() -> natural {
     bind s to sum7(1, 2, 3, 4, 5, 6, 7)
     bind c to classify(s, true)
     return increment(c)
@@ -2484,10 +2508,10 @@ function main() -> u16 {
     let code_start = if cfg!(windows) { 0x400 } else { 0x2000 };
     let mut cmp_mut = original.clone();
     let pos = cmp_mut[code_start..]
-        .windows(4)
-        .position(|w| w == [0x39, 0xc8, 0x0f, 0x93])
-        .expect("CMP+SETGE in classify");
-    cmp_mut[code_start + pos + 3] = 0x97;
+        .windows(5)
+        .position(|w| w == [0x48, 0x39, 0xc8, 0x0f, 0x93])
+        .expect("CMP+SETAE in classify");
+    cmp_mut[code_start + pos + 4] = 0x97;
     fs::write(&mutated, rehash(cmp_mut)).unwrap();
     let rejected = Command::new(binary)
         .arg("verify")
@@ -2500,9 +2524,9 @@ function main() -> u16 {
     );
 
     // Adversarial evidence mutation: corrupt semantic_digest and rehash footer.
-    let footer_start = original.len() - 56;
+    let footer_start = original.len() - 64;
     let img_len = u64::from_le_bytes(
-        original[footer_start + 16..footer_start + 24]
+        original[footer_start + 24..footer_start + 32]
             .try_into()
             .unwrap(),
     ) as usize;
@@ -2536,6 +2560,8 @@ struct TestFunctionLayout {
     offset: u32,
     size: u32,
     frame_size: u32,
+    param_reps: Vec<Option<String>>,
+    return_rep: Option<String>,
 }
 
 /// Rebuild a Rule 6 native executable and its Inscription after mutating one
@@ -2549,11 +2575,11 @@ fn rewrite_rule6_artifact(
 ) -> Vec<u8> {
     use sha2::{Digest, Sha256};
 
-    let footer_start = original.len() - 56;
-    let mut header: [u8; 24] = original[footer_start..footer_start + 24]
+    let footer_start = original.len() - 64;
+    let mut header: [u8; 32] = original[footer_start..footer_start + 32]
         .try_into()
         .unwrap();
-    let old_img_len = u64::from_le_bytes(header[16..24].try_into().unwrap()) as usize;
+    let old_img_len = u64::from_le_bytes(header[24..32].try_into().unwrap()) as usize;
     let old_aligned = old_img_len.next_multiple_of(4096);
     let proof = &original[old_aligned..footer_start];
     let source_and_semantic = &proof[0..64];
@@ -2619,7 +2645,7 @@ fn rewrite_rule6_artifact(
     new_proof.extend_from_slice(&new_layout_json);
     new_proof.extend_from_slice(semantic_subject);
 
-    header[16..24].copy_from_slice(&(new_image.len() as u64).to_le_bytes());
+    header[24..32].copy_from_slice(&(new_image.len() as u64).to_le_bytes());
     let new_aligned = new_image.len().next_multiple_of(4096);
     new_image.resize(new_aligned, 0);
     new_image.extend_from_slice(&new_proof);
@@ -2639,13 +2665,13 @@ fn mr023_executable_rejects_discarded_unsafe_arithmetic() {
     let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let mutated = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
     let source = "\
-type SafeInput = u16 where itself <= 65534
+type Big = natural where itself <= 4294967294
 
-function increment(n: SafeInput) -> u16 {
+function increment(n: Big) -> natural {
     return n + 1
 }
 
-function main() -> u16 {
+function main() -> natural {
     return increment(41)
 }
 ";
@@ -2685,7 +2711,7 @@ function main() -> u16 {
         0x8b, 0x44, 0x24, 0x08, 0xe9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x18, 0xc3,
     ];
 
-    // 1. Discarded division-by-zero (`1 / 0`) whose EAX result is overwritten by
+    // 1. Discarded division-by-zero (`1 / 0`) whose RAX result is overwritten by
     //    `MOV EAX, [RSP+8]`, preserving the exact final symbolic return `n + 1`.
     let div_zero_artifact = rewrite_rule6_artifact(&original, |funcs, layouts| {
         assert_eq!(layouts[1].frame_size, 24);
@@ -2697,7 +2723,7 @@ function main() -> u16 {
             0x89, 0x44, 0x24, 0x10, // MOV [RSP+16], EAX
             0xb8, 0x01, 0x00, 0x00, 0x00, // MOV EAX, 1
             0x8b, 0x4c, 0x24, 0x10, // MOV ECX, [RSP+16]
-            0x31, 0xd2, 0xf7, 0xf1, // XOR EDX, EDX; DIV ECX (1 / 0!)
+            0x31, 0xd2, 0x48, 0xf7, 0xf1, // XOR EDX, EDX; DIV RCX (1 / 0!)
         ];
         inc.splice(split..split, injected.iter().copied());
     });
@@ -2710,11 +2736,13 @@ function main() -> u16 {
     let div_err = String::from_utf8_lossy(&rejected_div.stderr);
     assert!(!rejected_div.status.success(), "must reject discarded 1/0");
     assert!(
-        div_err.contains("machine arithmetic lacks a matching verified semantic obligation"),
+        div_err.contains("machine arithmetic lacks a matching verified semantic obligation")
+            || div_err
+                .contains("unsigned division requires nonnegative dividend and positive divisor"),
         "unexpected rejection reason for discarded div-by-zero: {div_err}"
     );
 
-    // 2. Discarded unjustified overflowing addition (`65535 + 65535`) whose EAX
+    // 2. Discarded unjustified addition (`65535 + 65535`) whose RAX
     //    result is overwritten by `MOV EAX, [RSP+8]`, preserving `n + 1`.
     let extra_add_artifact = rewrite_rule6_artifact(&original, |funcs, layouts| {
         assert_eq!(layouts[1].frame_size, 24);
@@ -2725,7 +2753,7 @@ function main() -> u16 {
             0xb8, 0xff, 0xff, 0x00, 0x00, // MOV EAX, 65535
             0x89, 0x44, 0x24, 0x10, // MOV [RSP+16], EAX
             0x8b, 0x4c, 0x24, 0x10, // MOV ECX, [RSP+16]
-            0x01, 0xc8, // ADD EAX, ECX (unjustified 65535 + 65535!)
+            0x48, 0x01, 0xc8, // ADD RAX, RCX
         ];
         inc.splice(split..split, injected.iter().copied());
     });
@@ -2758,13 +2786,13 @@ fn mr024_executable_rejects_invalid_native_call_preconditions() {
     let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let mutated = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
     let source = "\
-type NonZero = u16 where itself >= 1
+type NonZero = natural where itself >= 1 && itself <= 65535
 
-function invert(d: NonZero) -> u16 {
+function invert(d: NonZero) -> natural {
     return 100 / d
 }
 
-function main() -> u16 {
+function main() -> natural {
     bind ignored to invert(2)
     return 7
 }
@@ -2887,19 +2915,20 @@ fn mr025_executable_rejects_overlapping_stack_widths() {
 
     // Case 1: Mixed-width overlapping local write.
     // A 64-bit store at [RSP + local0] overwrites [local0..local0+8], which
-    // overlaps the 32-bit local at [RSP + local0 + 4]. The subsequent 32-bit
-    // load of [RSP + local0 + 4] would previously have obtained a stale value.
+    // overlaps the 8-bit local `b` at [RSP + local0 + 1]. The subsequent
+    // load of `[RSP + local0 + 1]` must be rejected.
     let entry1 = dir.join("mixed.mai");
     let image1 = dir.join(format!("mixed{}", std::env::consts::EXE_SUFFIX));
     let mutated1 = dir.join(format!("mixed_mut{}", std::env::consts::EXE_SUFFIX));
     fs::write(
         &entry1,
         "\
-function id(x: u16) -> u16 {
+type Word = natural where itself <= 65535
+function id(x: Word) -> natural {
     return x
 }
 
-function main() -> u16 {
+function main() -> natural {
     bind a to 10
     bind b to 20
     return id(b)
@@ -2931,11 +2960,11 @@ function main() -> u16 {
     let mixed_width_artifact = rewrite_rule6_artifact(&original1, |funcs, _| {
         let main = &mut funcs[0];
         let local0: u8 = if cfg!(windows) { 32 } else { 0 };
-        let local1: u8 = local0 + 4;
-        // Find `MOV [RSP+local1], EAX` (stores `b = 20`) and immediately follow
+        let local1: u8 = local0 + 1;
+        // Find `MOV [RSP+local1], AL` (stores `b = 20`) and immediately follow
         // it with a 64-bit `MOV [RSP+local0], RAX` overlapping [local0..local0+8]
-        // before the original 32-bit load of `[RSP+local1]` for `id(b)`.
-        let store_b = [0x89, 0x44, 0x24, local1];
+        // before the original load of `[RSP+local1]` for `id(b)`.
+        let store_b = [0x88, 0x44, 0x24, local1];
         let pos = main
             .windows(4)
             .position(|w| w == store_b)
@@ -2953,7 +2982,7 @@ function main() -> u16 {
     let err1 = String::from_utf8_lossy(&rejected1.stderr);
     assert!(
         !rejected1.status.success(),
-        "must reject 32-bit load after overlapping 64-bit write"
+        "must reject 8-bit load after overlapping 64-bit write"
     );
     assert!(
         err1.contains("load from uninitialized or incompatible stack slot"),
@@ -2970,13 +2999,13 @@ function main() -> u16 {
     fs::write(
         &entry2,
         "\
-type Small = u16 where itself <= 1000
+type Small = natural where itself <= 1000
 
-function sum7(a: Small, b: Small, c: Small, d: Small, e: Small, f: Small, g: Small) -> u16 {
+function sum7(a: Small, b: Small, c: Small, d: Small, e: Small, f: Small, g: Small) -> natural {
     return a + b + c + d + e + f + g
 }
 
-function main() -> u16 {
+function main() -> natural {
     return sum7(1, 2, 3, 4, 5, 6, 7)
 }
 ",
@@ -3030,6 +3059,158 @@ function main() -> u16 {
     assert!(
         err2.contains("CALL missing initialized full-width stack argument"),
         "unexpected rejection reason for outgoing stack arg overlap: {err2}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl01_bounded_integers_widening_euclidean_and_representation_inference() {
+    // 1. Public fixed-width types, unbounded parameters, negative naturals, and mixed families fail closed.
+    for (source, expected) in [
+        ("function f() -> u16 { return 1 }", "unknown or unsupported type 'u16'"),
+        ("function f() -> u32 { return 1 }", "unknown or unsupported type 'u32'"),
+        ("function f() -> i64 { return 1 }", "unknown or unsupported type 'i64'"),
+        ("function f(n: natural) -> natural { return n }", "requires finite mathematical bounds"),
+        ("function f(n: integer) -> integer { return n }", "requires finite mathematical bounds"),
+        ("type Unbounded = natural where itself >= 5 function f(n: Unbounded) -> natural { return n }", "requires finite mathematical bounds"),
+        ("type HalfBounded = integer where itself <= 100 function f(n: HalfBounded) -> integer { return n }", "requires finite mathematical bounds"),
+        ("function f() -> natural { return -1 }", "cannot return 'natural'"),
+        ("type N = natural where itself <= 10 type I = integer where itself >= -10 && itself <= 10 function f(a: N, b: I) -> integer { return a + b }", "cannot mix 'natural' and 'integer'"),
+    ] {
+        forge("check", source, Some(expected));
+    }
+
+    // 2. End-to-end build, native execution, standalone `forge verify`, and `--source` verify
+    //    covering intermediate widening, negative integers, Euclidean div/rem across all 4 sign combos,
+    //    inferred return bounds (`multiply`), and negative 64-bit decimal output.
+    let dir = std::env::temp_dir().join(format!("forge-cl01-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let mutated = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
+    let source = "\
+type Factor = natural where itself <= 1000
+type Amount = natural where itself <= 65535
+type Dividend = integer where itself >= -100 && itself <= 100
+type PosDiv = integer where itself >= 1 && itself <= 10
+type NegDiv = integer where itself >= -10 && itself <= -1
+
+function multiply(a: Factor, b: Factor) -> natural {
+    return a * b
+}
+
+function average(a: Amount, b: Amount) -> Amount {
+    return (a + b) / 2
+}
+
+function div_pos(a: Dividend, b: PosDiv) -> integer {
+    return a / b
+}
+
+function rem_pos(a: Dividend, b: PosDiv) -> integer {
+    return a % b
+}
+
+function div_neg(a: Dividend, b: NegDiv) -> integer {
+    return a / b
+}
+
+function rem_neg(a: Dividend, b: NegDiv) -> integer {
+    return a % b
+}
+
+function main() -> integer {
+    bind m to multiply(1000, 1000)
+    bind avg to average(65535, 65535)
+    bind q1 to div_pos(-7, 3)
+    bind r1 to rem_pos(-7, 3)
+    bind q2 to div_neg(-7, -3)
+    bind r2 to rem_neg(-7, -3)
+    bind q3 to div_neg(7, -3)
+    bind r3 to rem_neg(7, -3)
+    if m == 1000000 {
+        if avg == 65535 {
+            return q1 * 1000 + r1 * 100 + q2 * 10 + r2 + q3 + r3
+        } else {
+            return -9999
+        }
+    } else {
+        return -9999
+    }
+}
+";
+    // Expected: q1=-3, r1=2, q2=3, r2=2, q3=-2, r3=1
+    // => (-3)*1000 + 2*100 + 3*10 + 2 + (-2) + 1 = -3000 + 200 + 30 + 2 - 2 + 1 = -2769
+    fs::write(&entry, source).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+
+    let built = Command::new(binary)
+        .args(["--json", "build"])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new(&image).output().unwrap();
+    assert!(ran.status.success());
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "-2769");
+
+    let verified = Command::new(binary)
+        .args(["--json", "verify"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(receipt["outcome"], "closed-public-machine-verified");
+    assert_eq!(receipt["result"], -2769);
+    assert_eq!(receipt["representation"], "i32");
+    assert_eq!(receipt["native_functions"], 7);
+
+    let with_source = Command::new(binary)
+        .args(["--json", "verify"])
+        .arg(&image)
+        .arg("--source")
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert!(
+        with_source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_source.stderr)
+    );
+
+    // 3. Adversarial standalone `forge verify` test: downgrade `multiply`'s
+    //    claimed parameter representation from `U16` (0..=1000) to `U8` (0..=255)
+    //    and rehash Inscription — must fail closed at representation validation.
+    let original = fs::read(&image).unwrap();
+    let bad_rep = rewrite_rule6_artifact(&original, |_, layouts| {
+        layouts[1].param_reps[0] = Some("U8".into());
+    });
+    fs::write(&mutated, &bad_rep).unwrap();
+    let rej = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    assert!(!rej.status.success());
+    assert!(
+        String::from_utf8_lossy(&rej.stderr)
+            .contains("claimed parameter representation does not contain verified bounds"),
+        "{}",
+        String::from_utf8_lossy(&rej.stderr)
     );
 
     fs::remove_dir_all(dir).unwrap();

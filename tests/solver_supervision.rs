@@ -88,7 +88,11 @@ fn main() {
         .join("debug")
         .join(format!("forge{}", std::env::consts::EXE_SUFFIX));
     let input = dir.join("main.mai");
-    fs::write(&input, "function f(x: u16) -> u16 { return x }").unwrap();
+    fs::write(
+        &input,
+        "type Word = natural where itself <= 65535 function f(x: Word) -> natural { return x }",
+    )
+    .unwrap();
     let reject = |expected: &str| {
         let out = Command::new(&binary)
             .arg("check")

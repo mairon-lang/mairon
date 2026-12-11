@@ -1,5 +1,5 @@
 // Only ports in this range satisfy the refinement.
-type Port = u16 where itself >= 1 && itself <= 65535
+type Port = natural where itself >= 1 && itself <= 65535
 
 function https_port() -> Port {
     return 443

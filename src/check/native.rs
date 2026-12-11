@@ -1,6 +1,175 @@
 use super::{Body, End, Instruction, Term, TermKind, Type, VerifiedProject};
 use crate::{lexer::Token, parser, Diagnostic};
 
+/// Mathematical whole-number family, independent of machine representation width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NumFamily {
+    Natural,
+    Integer,
+}
+
+impl NumFamily {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Natural => "natural",
+            Self::Integer => "integer",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "natural" => Some(Self::Natural),
+            "integer" => Some(Self::Integer),
+            _ => None,
+        }
+    }
+}
+
+/// Finite inclusive mathematical bounds `[lo, hi]` with `lo <= hi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    pub lo: i128,
+    pub hi: i128,
+}
+
+impl Bounds {
+    pub const fn new(lo: i128, hi: i128) -> Option<Self> {
+        if lo <= hi {
+            Some(Self { lo, hi })
+        } else {
+            None
+        }
+    }
+
+    pub const fn singleton(v: i128) -> Self {
+        Self { lo: v, hi: v }
+    }
+
+    pub const fn contains_value(self, v: i128) -> bool {
+        self.lo <= v && v <= self.hi
+    }
+
+    pub const fn fits_u16(self) -> bool {
+        self.lo >= 0 && self.hi <= u16::MAX as i128
+    }
+}
+
+/// Internal native integer representation inferred from established finite bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum IntRep {
+    U8,
+    U16,
+    U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+}
+
+impl IntRep {
+    /// Select the most compact conventional native representation (8..64 bits)
+    /// containing every value in `bounds`. Entirely nonnegative `integer` domains
+    /// may use an unsigned internal representation.
+    pub fn for_bounds(bounds: Bounds) -> Option<Self> {
+        if bounds.lo > bounds.hi {
+            return None;
+        }
+        if bounds.lo >= 0 {
+            if bounds.hi <= i128::from(u8::MAX) {
+                Some(Self::U8)
+            } else if bounds.hi <= i128::from(u16::MAX) {
+                Some(Self::U16)
+            } else if bounds.hi <= i128::from(u32::MAX) {
+                Some(Self::U32)
+            } else if bounds.hi <= i128::from(u64::MAX) {
+                Some(Self::U64)
+            } else {
+                None
+            }
+        } else if bounds.lo >= i128::from(i8::MIN) && bounds.hi <= i128::from(i8::MAX) {
+            Some(Self::I8)
+        } else if bounds.lo >= i128::from(i16::MIN) && bounds.hi <= i128::from(i16::MAX) {
+            Some(Self::I16)
+        } else if bounds.lo >= i128::from(i32::MIN) && bounds.hi <= i128::from(i32::MAX) {
+            Some(Self::I32)
+        } else if bounds.lo >= i128::from(i64::MIN) && bounds.hi <= i128::from(i64::MAX) {
+            Some(Self::I64)
+        } else {
+            None
+        }
+    }
+
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::U8 | Self::I8 => 1,
+            Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 => 4,
+            Self::U64 | Self::I64 => 8,
+        }
+    }
+
+    pub const fn signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    pub const fn min(self) -> i128 {
+        match self {
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 => 0,
+            Self::I8 => i8::MIN as i128,
+            Self::I16 => i16::MIN as i128,
+            Self::I32 => i32::MIN as i128,
+            Self::I64 => i64::MIN as i128,
+        }
+    }
+
+    pub const fn max(self) -> i128 {
+        match self {
+            Self::U8 => u8::MAX as i128,
+            Self::U16 => u16::MAX as i128,
+            Self::U32 => u32::MAX as i128,
+            Self::U64 => u64::MAX as i128,
+            Self::I8 => i8::MAX as i128,
+            Self::I16 => i16::MAX as i128,
+            Self::I32 => i32::MAX as i128,
+            Self::I64 => i64::MAX as i128,
+        }
+    }
+
+    pub const fn contains(self, bounds: Bounds) -> bool {
+        self.min() <= bounds.lo && bounds.hi <= self.max()
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+        }
+    }
+}
+
+/// Exact checked Euclidean whole-number arithmetic in `i128`.
+pub fn eval_arithmetic(op: Arithmetic, a: i128, b: i128) -> Option<i128> {
+    match op {
+        Arithmetic::Add => a.checked_add(b),
+        Arithmetic::Subtract => a.checked_sub(b),
+        Arithmetic::Multiply => a.checked_mul(b),
+        Arithmetic::Divide => (b != 0).then(|| a.checked_div_euclid(b)).flatten(),
+        Arithmetic::Remainder => (b != 0).then(|| a.checked_rem_euclid(b)).flatten(),
+    }
+}
+
+pub fn eval_negate(a: i128) -> Option<i128> {
+    a.checked_neg()
+}
+
 // Only this child of the verifier constructs a native program. Its expressions
 // have public scalar types, and all name operands refer to resolved IDs.
 pub struct Program {
@@ -8,7 +177,7 @@ pub struct Program {
     entry: usize,
     modules: Vec<Module>,
     functions: Vec<Function>,
-    refinements: Vec<WordRefinement>,
+    refinements: Vec<NumRefinement>,
 }
 impl Program {
     pub fn source_digest(&self) -> &[u8; 32] {
@@ -25,7 +194,7 @@ impl Program {
         &self.modules
     }
 
-    pub fn refinements(&self) -> &[WordRefinement] {
+    pub fn refinements(&self) -> &[NumRefinement] {
         &self.refinements
     }
 
@@ -51,20 +220,27 @@ impl Program {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Scalar {
-    Word,
+    Num(NumFamily),
     Bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Signature {
-    Word,
-    RefinedWord(usize),
+    Num(NumFamily),
+    Refined(NumFamily, usize),
     Bool,
 }
 impl Signature {
     pub fn scalar(self) -> Scalar {
         match self {
-            Self::Word | Self::RefinedWord(_) => Scalar::Word,
+            Self::Num(f) | Self::Refined(f, _) => Scalar::Num(f),
             Self::Bool => Scalar::Bool,
+        }
+    }
+
+    pub fn family(self) -> Option<NumFamily> {
+        match self {
+            Self::Num(f) | Self::Refined(f, _) => Some(f),
+            Self::Bool => None,
         }
     }
 }
@@ -87,17 +263,24 @@ impl Module {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WordRefinement {
+pub struct NumRefinement {
     pub id: usize,
     pub module: usize,
-    pub conditions: Vec<(Comparison, u64)>,
+    pub family: NumFamily,
+    pub conditions: Vec<(Comparison, i128)>,
 }
 
-impl WordRefinement {
+impl NumRefinement {
     pub fn lower(module: usize, source: &parser::Refinement) -> Result<Self, Diagnostic> {
+        let family = NumFamily::from_name(source.base.text).ok_or_else(|| {
+            source
+                .base
+                .error("refinement base must be natural or integer")
+        })?;
         Ok(Self {
             id: source.name.offset,
             module,
+            family,
             conditions: source
                 .conditions
                 .iter()
@@ -135,7 +318,7 @@ pub enum Exit {
     If {
         local: usize,
         comparison: Comparison,
-        bound: u64,
+        bound: i128,
         yes: Box<Block>,
         no: Box<Block>,
     },
@@ -143,8 +326,9 @@ pub enum Exit {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Expr {
-    Constant(u16),
+    Constant(i128),
     Bool(bool),
+    Negate(Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     Local(usize),
     Call(usize, CallKind, Vec<Expr>),
@@ -191,11 +375,11 @@ pub enum ProtectedStep {
 impl ProtectedStep {
     pub fn evidence(self) -> u8 {
         match self {
-            Self::Move(Scalar::Word) => 1,
+            Self::Move(Scalar::Num(_)) => 1,
             Self::Move(Scalar::Bool) => 2,
             Self::Compare(ty, op) => {
                 let base = match ty {
-                    Scalar::Word => 16,
+                    Scalar::Num(_) => 16,
                     Scalar::Bool => 32,
                 };
                 base + match op {
@@ -237,7 +421,7 @@ impl VerifiedProject<'_> {
         if !matches!(parameter.ty, Type::Resource(source) if source == super::UNSEEN_WORD_SOURCE)
             || !contract.is_entry()
             || !contract.effects.is_empty()
-            || !matches!(contract.result, Type::Integer(None))
+            || !matches!(contract.result, Type::Num(NumFamily::Natural, _))
         {
             return None;
         }
@@ -260,7 +444,7 @@ impl VerifiedProject<'_> {
         let End::Return {
             value:
                 Term {
-                    kind: TermKind::Word(result),
+                    kind: TermKind::Literal(result),
                     ..
                 },
             trusted: None,
@@ -268,9 +452,10 @@ impl VerifiedProject<'_> {
         else {
             return None;
         };
+        let result = u16::try_from(result).ok()?;
 
         let mut current = first.name.offset;
-        let mut ty = Scalar::Word;
+        let mut ty = Scalar::Num(NumFamily::Natural);
         let mut steps = Vec::new();
         for stmt in rest {
             if steps.len() == MAX_PROTECTED_STEPS {
@@ -305,7 +490,9 @@ impl VerifiedProject<'_> {
             TermKind::Read(local) if local.declaration.name.offset == current => Some(ty),
             TermKind::Compare(comparison, left, right) => {
                 let literal_kind = |expr: &Term| match expr.kind {
-                    TermKind::Word(_) => Some(Scalar::Word),
+                    TermKind::Literal(v) if (0..=i128::from(u16::MAX)).contains(&v) => {
+                        Some(Scalar::Num(NumFamily::Natural))
+                    }
                     TermKind::Bool(_) => Some(Scalar::Bool),
                     _ => None,
                 };
@@ -333,7 +520,11 @@ impl VerifiedProject<'_> {
             .map(|f| &f.contract)
             .find(|f| f.is_entry())
             .ok_or_else(|| {
-                Diagnostic(0, 1, "native builds require function main() -> u16".into())
+                Diagnostic(
+                    0,
+                    1,
+                    "native builds require function main() returning a bounded whole number".into(),
+                )
             })?;
         if entry
             .parameters
@@ -342,10 +533,10 @@ impl VerifiedProject<'_> {
         {
             return Err(entry.name.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return"));
         }
-        if !entry.parameters.is_empty() || !matches!(entry.result, Type::Integer(None)) {
+        if !entry.parameters.is_empty() || !matches!(entry.result, Type::Num(_, _)) {
             return Err(entry
                 .name
-                .error("native entry must have signature function main() -> u16"));
+                .error("native entry must have signature function main() -> natural or integer"));
         }
         let mut functions = Vec::new();
         for f in &self.typed.functions {
@@ -354,10 +545,10 @@ impl VerifiedProject<'_> {
                 return Err(effect.error("native builds currently support only pure functions"));
             }
             let scalar = |ty: Type| match ty {
-                Type::Integer(None) => Ok(Signature::Word),
-                Type::Integer(Some(ty)) => Ok(Signature::RefinedWord(ty.name.offset)),
+                Type::Num(family, None) => Ok(Signature::Num(family)),
+                Type::Num(family, Some(ty)) => Ok(Signature::Refined(family, ty.name.offset)),
                 Type::Bool => Ok(Signature::Bool),
-                Type::Secret | Type::SecretBool => Err(contract
+                Type::Secret(..) | Type::SecretBool => Err(contract
                     .name
                     .error("native secret handling requires backend support for zeroization")),
                 _ => Err(contract
@@ -386,7 +577,7 @@ impl VerifiedProject<'_> {
                 .typed
                 .refinements
                 .iter()
-                .map(|&(module, ty)| WordRefinement::lower(module, ty))
+                .map(|&(module, ty)| NumRefinement::lower(module, ty))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -444,8 +635,9 @@ impl VerifiedProject<'_> {
                 .error("native secret handling requires backend support for zeroization"));
         }
         Ok(match &expr.kind {
-            TermKind::Word(value) => Expr::Constant(*value),
+            TermKind::Literal(value) => Expr::Constant(*value),
             TermKind::Bool(value) => Expr::Bool(*value),
+            TermKind::Negate(inner) => Expr::Negate(Box::new(self.native_expr(inner)?)),
             TermKind::Read(local) => Expr::Local(local.declaration.name.offset),
             TermKind::Call {
                 target,

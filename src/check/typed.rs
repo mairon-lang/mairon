@@ -73,7 +73,7 @@ pub(crate) enum End<'a> {
     If {
         local: Local<'a>,
         comparison: Comparison,
-        bound: u64,
+        bound: i128,
         yes: Box<Body<'a>>,
         no: Box<Body<'a>>,
     },
@@ -93,8 +93,9 @@ pub(crate) struct Term<'a> {
 }
 
 pub(crate) enum TermKind<'a> {
-    Word(u16),
+    Literal(i128),
     Bool(bool),
+    Negate(Box<Term<'a>>),
     Read(Local<'a>),
     Borrow(Local<'a>, BorrowKind),
     Acquire(Box<Term<'a>>),
@@ -242,7 +243,9 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
                 term(left, caller, functions, sites);
                 term(right, caller, functions, sites);
             }
-            TermKind::Wrap(arg) | TermKind::Acquire(arg) => term(arg, caller, functions, sites),
+            TermKind::Wrap(arg) | TermKind::Acquire(arg) | TermKind::Negate(arg) => {
+                term(arg, caller, functions, sites)
+            }
             TermKind::Call {
                 target, arguments, ..
             } => {
@@ -254,7 +257,8 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
                     term(arg, caller, functions, sites);
                 }
             }
-            TermKind::Word(_) | TermKind::Bool(_) | TermKind::Read(_) | TermKind::Borrow(..) => (),
+            TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Read(_) | TermKind::Borrow(..) => {
+            }
         }
     }
     fn block(
@@ -328,7 +332,7 @@ impl<'a> Resolver<'a, '_> {
                     value,
                     mutable,
                 } => {
-                    let value = self.expr(function.module, value, &scope)?;
+                    let value = self.expr(function.module, value, &scope, None)?;
                     let declaration = BindingDecl {
                         name: *name,
                         ty: value.ty,
@@ -355,7 +359,8 @@ impl<'a> Resolver<'a, '_> {
         }
         let exit = match &body.exit {
             Exit::Return(value) | Exit::Shadow(_, value) => {
-                let value = self.expr(function.module, value, &scope)?;
+                let value =
+                    self.expr(function.module, value, &scope, function.result.num_family())?;
                 if let Some(reason) = value.ty.base_mismatch(function.result) {
                     return Err(value.ty.contract_error(
                         value.site,
@@ -371,10 +376,10 @@ impl<'a> Resolver<'a, '_> {
                 End::Return { value, trusted }
             }
             Exit::When { condition, yes, no } => {
-                let condition = self.expr(function.module, condition, &scope)?;
+                let condition = self.expr(function.module, condition, &scope, None)?;
                 match condition.ty {
                     Type::Bool => (),
-                    Type::SecretBool | Type::Secret => {
+                    Type::SecretBool | Type::Secret(..) => {
                         return Err(condition.site.property(
                             "F1301",
                             "confidentiality",
@@ -399,15 +404,18 @@ impl<'a> Resolver<'a, '_> {
                 let comparison = Comparison::resolve(*op)?;
                 let local = Self::local(*name, &scope)?;
                 match local.declaration.ty {
-                    Type::Integer(_) => (),
-                    Type::Secret | Type::SecretBool => {
+                    Type::Num(native::NumFamily::Natural, _) if *bound < 0 => {
+                        return Err(op.error("cannot compare natural with a negative literal"))
+                    }
+                    Type::Num(..) => (),
+                    Type::Secret(..) | Type::SecretBool => {
                         return Err(name.property(
                             "F1301",
                             "confidentiality",
                             "secret values cannot control a branch",
                         ))
                     }
-                    _ => return Err(name.error("guard requires an integer")),
+                    _ => return Err(name.error("guard requires a whole number")),
                 }
                 End::If {
                     local,
@@ -453,28 +461,101 @@ impl<'a> Resolver<'a, '_> {
         Ok(Body { statements, exit })
     }
 
+    fn infer_family(
+        &self,
+        module: usize,
+        expr: &Expression<'a>,
+        scope: &Scope<'a>,
+    ) -> Option<native::NumFamily> {
+        match expr {
+            Expression::Atom(t) if t.kind == "number" || t.boolean() => None,
+            Expression::Negate(..) => Some(native::NumFamily::Integer),
+            Expression::Atom(t) => scope.get(t.text).and_then(|d| d.ty.num_family()),
+            Expression::Acquire(..) => Some(native::NumFamily::Natural),
+            Expression::Borrow(..) => None,
+            Expression::Binary(op, a, b) if !op.comparison() => self
+                .infer_family(module, a, scope)
+                .or_else(|| self.infer_family(module, b, scope)),
+            Expression::Binary(..) => None,
+            Expression::Call(None, t, args) if t.text == "Unseen" => args
+                .first()
+                .and_then(|a| self.infer_family(module, a, scope)),
+            Expression::Call(q, t, _) => {
+                let owner = match q {
+                    Some(alias) => *self.modules[module].imports.get(alias.text)?,
+                    None => module,
+                };
+                let f = self.modules[owner].functions.get(t.text)?;
+                let target = self.indices.get(&f.name.offset)?;
+                self.contracts[*target].result.num_family()
+            }
+        }
+    }
+
     fn expr(
         &self,
         module: usize,
         expr: &Expression<'a>,
         scope: &Scope<'a>,
+        expected: Option<native::NumFamily>,
     ) -> Result<Term<'a>, Diagnostic> {
         let (ty, kind) = match expr {
             Expression::Atom(t) if t.boolean() => (Type::Bool, TermKind::Bool(t.text == "true")),
             Expression::Atom(t) if t.kind == "number" => {
-                check_literal(expr)?;
-                (Type::Integer(None), TermKind::Word(t.integer()? as u16))
+                let family = expected.unwrap_or(native::NumFamily::Natural);
+                let value = t.integer()?;
+                check_literal(family, *t, value)?;
+                (Type::Num(family, None), TermKind::Literal(value))
+            }
+            Expression::Negate(minus, inner) => {
+                if let Expression::Atom(t) = &**inner {
+                    if t.kind == "number" {
+                        let value = t
+                            .integer()?
+                            .checked_neg()
+                            .ok_or_else(|| minus.error("negative literal out of range"))?;
+                        check_literal(native::NumFamily::Integer, *minus, value)?;
+                        return Ok(Term {
+                            site: *minus,
+                            ty: Type::Num(native::NumFamily::Integer, None),
+                            kind: TermKind::Literal(value),
+                        });
+                    }
+                }
+                let operand = self.expr(module, inner, scope, Some(native::NumFamily::Integer))?;
+                match operand.ty {
+                    Type::Num(native::NumFamily::Integer, _) => (
+                        Type::Num(native::NumFamily::Integer, None),
+                        TermKind::Negate(Box::new(operand)),
+                    ),
+                    Type::Num(native::NumFamily::Natural, _) => {
+                        return Err(minus.error(
+                            "unary negation requires an integer operand; natural cannot be negated",
+                        ))
+                    }
+                    ty if ty.protected() => {
+                        return Err(minus.property(
+                            "F1301",
+                            "confidentiality",
+                            "secret values cannot be used in arithmetic",
+                        ))
+                    }
+                    _ => return Err(minus.error("unary negation requires an integer operand")),
+                }
             }
             Expression::Atom(t) => {
                 let local = Self::local(*t, scope)?;
                 (local.declaration.ty, TermKind::Read(local))
             }
             Expression::Acquire(t, arg) => {
-                let arg = self.expr(module, arg, scope)?;
+                let arg = self.expr(module, arg, scope, None)?;
                 if !matches!(arg.ty, Type::Resource(r) if r == UNSEEN_WORD_SOURCE) {
-                    return Err(t.error("UnseenSource.read requires an owned UnseenSource<u16>"));
+                    return Err(t.error("UnseenSource.read requires an owned UnseenSource"));
                 }
-                (Type::Secret, TermKind::Acquire(Box::new(arg)))
+                (
+                    Type::Secret(native::NumFamily::Natural, None),
+                    TermKind::Acquire(Box::new(arg)),
+                )
             }
             Expression::Borrow(t, kind) => {
                 let local = Self::local(*t, scope)?;
@@ -483,7 +564,7 @@ impl<'a> Resolver<'a, '_> {
                         return Err(t.error("UnseenSource must be owned"))
                     }
                     Type::Resource(r) | Type::Reference(r, _) => r,
-                    Type::Secret | Type::SecretBool => {
+                    Type::Secret(..) | Type::SecretBool => {
                         return Err(t.error("secret values cannot be borrowed in this prototype"))
                     }
                     _ => return Err(t.error("borrowing currently requires a linear resource")),
@@ -494,11 +575,23 @@ impl<'a> Resolver<'a, '_> {
                 )
             }
             Expression::Binary(op, a, b) if op.comparison() => {
-                let lhs = self.expr(module, a, scope)?;
-                let rhs = self.expr(module, b, scope)?;
+                let hint = self
+                    .infer_family(module, a, scope)
+                    .or_else(|| self.infer_family(module, b, scope));
+                let lhs = self.expr(module, a, scope, hint)?;
+                let rhs = self.expr(module, b, scope, hint)?;
                 let comparison = Comparison::resolve(*op)?;
                 match (lhs.ty, rhs.ty) {
-                    (Type::Integer(_) | Type::Secret, Type::Integer(_) | Type::Secret) => (),
+                    (Type::Num(fa, _) | Type::Secret(fa, _), Type::Num(fb, _) | Type::Secret(fb, _))
+                        if fa == fb => {}
+                    (Type::Num(fa, _) | Type::Secret(fa, _), Type::Num(fb, _) | Type::Secret(fb, _)) =>
+                    {
+                        return Err(op.error(format!(
+                            "cannot compare '{}' and '{}' without explicit conversion",
+                            fa.name(),
+                            fb.name()
+                        )))
+                    }
                     (Type::Bool | Type::SecretBool, Type::Bool | Type::SecretBool)
                         if matches!(comparison, Comparison::Equal | Comparison::Unequal) => (),
                     _ => return Err(op.error("comparison requires compatible scalar types; Booleans support equality and inequality")),
@@ -515,27 +608,38 @@ impl<'a> Resolver<'a, '_> {
             }
             Expression::Binary(op, a, b) => {
                 let operation = Arithmetic::resolve(*op)?;
-                let left = self.integer_operand(module, a, scope)?;
-                let right = self.integer_operand(module, b, scope)?;
+                let hint = expected
+                    .or_else(|| self.infer_family(module, a, scope))
+                    .or_else(|| self.infer_family(module, b, scope));
+                let (fa, left) = self.num_operand(module, a, scope, hint)?;
+                let (fb, right) = self.num_operand(module, b, scope, hint)?;
+                if fa != fb {
+                    return Err(op.error(format!(
+                        "cannot mix '{}' and '{}' in arithmetic without explicit conversion",
+                        fa.name(),
+                        fb.name()
+                    )));
+                }
                 (
-                    Type::Integer(None),
+                    Type::Num(fa, None),
                     TermKind::Arithmetic(operation, Box::new(left), Box::new(right)),
                 )
             }
             Expression::Call(None, t, args) if t.text == "Unseen" => {
                 let [operand] = args.as_slice() else {
-                    return Err(t.error("Unseen expects one u16 argument"));
+                    return Err(t.error("Unseen expects one argument"));
                 };
-                let operand = self.expr(module, operand, scope)?;
+                let operand = self.expr(module, operand, scope, expected)?;
                 let ty = match operand.ty {
                     Type::Bool => Type::SecretBool,
+                    Type::Num(family, domain) => Type::Secret(family, domain),
                     other => {
-                        if let Some(reason) = other.base_mismatch(Type::Integer(None)) {
-                            return Err(operand
-                                .site
-                                .error(format!("cannot wrap as Unseen<u16>: {reason}")));
-                        }
-                        Type::Secret
+                        let reason = other
+                            .base_mismatch(Type::Num(native::NumFamily::Natural, None))
+                            .unwrap_or_else(|| "unsupported secret operand".into());
+                        return Err(operand
+                            .site
+                            .error(format!("cannot wrap as Unseen: {reason}")));
                     }
                 };
                 (ty, TermKind::Wrap(Box::new(operand)))
@@ -569,7 +673,7 @@ impl<'a> Resolver<'a, '_> {
                 }
                 let mut arguments = Vec::new();
                 for (arg, &(parameter, spelling)) in args.iter().zip(&contract.parameters) {
-                    let argument = self.expr(module, arg, scope)?;
+                    let argument = self.expr(module, arg, scope, parameter.ty.num_family())?;
                     if let Some(reason) = argument.ty.base_mismatch(parameter.ty) {
                         return Err(argument.ty.contract_error(
                             argument.site,
@@ -600,21 +704,22 @@ impl<'a> Resolver<'a, '_> {
         })
     }
 
-    fn integer_operand(
+    fn num_operand(
         &self,
         module: usize,
         operand: &Expression<'a>,
         scope: &Scope<'a>,
-    ) -> Result<Term<'a>, Diagnostic> {
-        let operand = self.expr(module, operand, scope)?;
+        expected: Option<native::NumFamily>,
+    ) -> Result<(native::NumFamily, Term<'a>), Diagnostic> {
+        let operand = self.expr(module, operand, scope, expected)?;
         match operand.ty {
-            Type::Integer(_) => Ok(operand),
+            Type::Num(family, _) => Ok((family, operand)),
             ty if ty.protected() => Err(operand.site.property(
                 "F1301",
                 "confidentiality",
                 "secret values cannot be used in arithmetic",
             )),
-            _ => Err(operand.site.error("arithmetic requires an integer")),
+            _ => Err(operand.site.error("arithmetic requires a whole number")),
         }
     }
 }
@@ -626,14 +731,15 @@ mod tests {
     #[test]
     fn resolves_effects_and_authority_against_typed_bindings() {
         let source = "
+            type SecretWord = natural where itself <= 65535
             linear resource R
-            function probe(permit: show FileRead, owner: lend R) -> u16 ! {Disk} {
+            function probe(permit: show FileRead, owner: lend R) -> natural ! {Disk} {
                 if bind file to Disk.open(permit) {
                     Disk.close(file)
                     return 1
                 } else { return 0 }
             }
-            function protected(input: UnseenSource<u16>) -> u16 {
+            function protected(input: UnseenSource<SecretWord>) -> natural {
                 bind credential to UnseenSource.read(input)
                 return 0
             }";

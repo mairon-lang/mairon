@@ -1,8 +1,10 @@
-// Canonical x86-64 executable layouts for a closed literal entry.
+// Canonical x86-64 executable layouts for public 64-bit signed/unsigned and hosted entries.
 // All references in the startup code are relative; neither target needs
 // address fixups in its code, nor writable executable mappings.
-const ELF_ENTRY: &[u8] = include_bytes!("runtime/elf.bin");
-const PE_ENTRY: &[u8] = include_bytes!("runtime/pe.bin");
+use crate::check::native::IntRep;
+
+pub(crate) const WIN_ENTRY_SIZE: usize = 176;
+pub(crate) const ELF_ENTRY_SIZE: usize = 128;
 
 fn put(image: &mut [u8], at: usize, bytes: &[u8]) {
     image[at..at + bytes.len()].copy_from_slice(bytes);
@@ -17,34 +19,116 @@ fn wide(image: &mut [u8], at: usize, value: u64) {
     put(image, at, &value.to_le_bytes());
 }
 
-pub(crate) fn literal(value: u16, windows: bool) -> Vec<u8> {
-    let (mut image, leaf) = if windows {
-        (pe(), 0x400)
-    } else {
-        (elf(), 0x2000)
+/// Position-independent startup stub that calls `result_leaf` (at entry + 0x1000),
+/// formats the 64-bit unsigned (`signed = false`) or signed (`signed = true`)
+/// integer in RAX as decimal + LF, writes it to stdout, and exits.
+pub(crate) fn entry_stub(windows: bool, signed: bool) -> Vec<u8> {
+    let mut code = Vec::new();
+    let emit_rel32 = |code: &mut Vec<u8>, op: &[u8], target: usize| {
+        code.extend_from_slice(op);
+        let next_ip = code.len() + 4;
+        let rel = (target as isize - next_ip as isize) as i32;
+        code.extend_from_slice(&rel.to_le_bytes());
     };
-    put(&mut image, leaf, &super::load_public_result(value));
-    image[leaf + 5] = 0xc3;
-    image
+    if windows {
+        code.extend([0x48, 0x83, 0xec, 88]); // sub rsp, 88 (16-byte aligned before CALL)
+        code.extend([0xb9, 0xf5, 0xff, 0xff, 0xff]); // mov ecx, -11 (STD_OUTPUT_HANDLE)
+        emit_rel32(&mut code, &[0xff, 0x15], 0x2060); // call [rip + stdout_slot]
+        code.extend([0x48, 0x89, 0x44, 0x24, 48]); // mov [rsp+48], rax
+    } else {
+        code.extend([0x48, 0x83, 0xec, 96]); // sub rsp, 96 (16-byte aligned before CALL)
+    }
+    emit_rel32(&mut code, &[0xe8], 0x1000); // call result_leaf
+    code.extend([0x4c, 0x8d, 0x54, 0x24, 79]); // lea r10, [rsp+79]
+    code.extend([0x41, 0xc6, 0x02, 10]); // mov byte ptr [r10], 10 ('\n')
+    code.extend([0x41, 0xbb, 10, 0, 0, 0]); // mov r11d, 10
+    code.extend([0x41, 0xb8, 1, 0, 0, 0]); // mov r8d, 1
+    if signed {
+        code.extend([0x45, 0x31, 0xc9]); // xor r9d, r9d (is_negative = 0)
+        code.extend([0x48, 0x85, 0xc0]); // test rax, rax
+        code.extend([0x79, 6]); // jns +6
+        code.extend([0x48, 0xf7, 0xd8]); // neg rax (handles i64::MIN cleanly as u64)
+        code.extend([0x41, 0xff, 0xc1]); // inc r9d
+    }
+    let digit_loop = code.len();
+    code.extend([0x31, 0xd2]); // xor edx, edx
+    code.extend([0x49, 0xf7, 0xf3]); // div r11 (64-bit unsigned RDX:RAX / 10)
+    code.extend([0x80, 0xc2, 48]); // add dl, '0'
+    code.extend([0x49, 0xff, 0xca]); // dec r10
+    code.extend([0x41, 0x88, 0x12]); // mov [r10], dl
+    code.extend([0x41, 0xff, 0xc0]); // inc r8d
+    code.extend([0x48, 0x85, 0xc0]); // test rax, rax
+    let back = (digit_loop as isize - (code.len() as isize + 2)) as i8;
+    code.extend([0x75, back as u8]); // jne digit_loop
+    if signed {
+        code.extend([0x45, 0x85, 0xc9]); // test r9d, r9d
+        code.extend([0x74, 10]); // je +10
+        code.extend([0x49, 0xff, 0xca]); // dec r10
+        code.extend([0x41, 0xc6, 0x02, 45]); // mov byte ptr [r10], '-'
+        code.extend([0x41, 0xff, 0xc0]); // inc r8d
+    }
+    if windows {
+        code.extend([0x48, 0x8b, 0x4c, 0x24, 48]); // mov rcx, [rsp+48]
+        code.extend([0x4c, 0x89, 0xd2]); // mov rdx, r10
+        code.extend([0x4c, 0x8d, 0x4c, 0x24, 40]); // lea r9, [rsp+40]
+        code.extend([0x44, 0x89, 0x44, 0x24, 44]); // mov [rsp+44], r8d
+        code.extend([0x48, 0xc7, 0x44, 0x24, 32, 0, 0, 0, 0]); // mov qword [rsp+32], 0
+        emit_rel32(&mut code, &[0xff, 0x15], 0x2068); // call [rip + write_slot]
+        code.extend([0x85, 0xc0]); // test eax, eax
+        code.extend([0x74, 14]); // je write_failed (skips 4+4+2+2+2 = 14)
+        code.extend([0x8b, 0x44, 0x24, 40]); // mov eax, [rsp+40]
+        code.extend([0x3b, 0x44, 0x24, 44]); // cmp eax, [rsp+44]
+        code.extend([0x75, 4]); // jne write_failed (skips 2+2 = 4)
+        code.extend([0x31, 0xc9]); // xor ecx, ecx
+        code.extend([0xeb, 5]); // jmp terminate (skips 5)
+        code.extend([0xb9, 1, 0, 0, 0]); // write_failed: mov ecx, 1
+        emit_rel32(&mut code, &[0xff, 0x15], 0x2070); // terminate: call [rip + exit_slot]
+    } else {
+        code.extend([0x44, 0x89, 0xc2]); // mov edx, r8d
+        code.extend([0x4c, 0x89, 0xd6]); // mov rsi, r10
+        code.extend([0xbf, 1, 0, 0, 0]); // mov edi, 1
+        code.extend([0xb8, 1, 0, 0, 0]); // mov eax, 1 (sys_write)
+        code.extend([0x0f, 0x05]); // syscall
+        code.extend([0x48, 0x39, 0xd0]); // cmp rax, rdx
+        code.extend([0x40, 0x0f, 0x95, 0xc7]); // setne dil
+        code.extend([0x40, 0x0f, 0xb6, 0xff]); // movzx edi, dil
+        code.extend([0xb8, 60, 0, 0, 0]); // mov eax, 60 (sys_exit)
+        code.extend([0x0f, 0x05]); // syscall
+    }
+    code.extend([0x0f, 0x0b]); // ud2
+    let target_len = if windows {
+        WIN_ENTRY_SIZE
+    } else {
+        ELF_ENTRY_SIZE
+    };
+    assert!(code.len() <= target_len, "entry stub exceeded fixed extent");
+    code.resize(target_len, 0xcc);
+    code
+}
+
+pub(crate) fn literal(value: i128, rep: IntRep, windows: bool) -> Vec<u8> {
+    let mut code = super::load_public_result(value, rep);
+    code.push(0xc3);
+    public_leaf(&code, rep.signed(), windows)
 }
 
 /// Select the immediate ADD form for a closed two-literal arithmetic block.
 pub(crate) fn addition(left: u16, addends: &[u16], windows: bool) -> Vec<u8> {
-    let mut code = super::load_public_result(left).to_vec();
+    let mut code = super::load_public_result(i128::from(left), IntRep::U16);
     for n in addends {
         let [lo, hi] = n.to_le_bytes();
         code.extend([5, lo, hi, 0, 0]);
     }
     code.push(0xc3);
-    public_leaf(&code, windows)
+    public_leaf(&code, false, windows)
 }
-pub(crate) fn public_leaf(code: &[u8], windows: bool) -> Vec<u8> {
+pub(crate) fn public_leaf(code: &[u8], signed: bool, windows: bool) -> Vec<u8> {
     let size = code.len();
     assert!(
         (6..=super::MAX_CODE_SIZE).contains(&size),
         "public native code size out of bounds"
     );
-    let mut image = literal(0, windows);
+    let mut image = if windows { pe(signed) } else { elf(signed) };
     let at = if windows {
         let raw_size = size.next_multiple_of(512);
         let extra = raw_size - 512;
@@ -69,7 +153,8 @@ pub(crate) fn public_leaf(code: &[u8], windows: bool) -> Vec<u8> {
     put(&mut image, at, code);
     image
 }
-fn elf() -> Vec<u8> {
+fn elf(signed: bool) -> Vec<u8> {
+    let stub = entry_stub(false, signed);
     let mut image = vec![0; 0x2006];
     put(&mut image, 0, b"\x7fELF\x02\x01\x01");
     half(&mut image, 16, 3); // ET_DYN
@@ -83,7 +168,7 @@ fn elf() -> Vec<u8> {
     }
     for (index, (ty, perm, start, size, align)) in [
         (1, 4, 0, 0x300, 0x1000),
-        (1, 5, 0x1000, ELF_ENTRY.len() as u64, 0x1000),
+        (1, 5, 0x1000, ELF_ENTRY_SIZE as u64, 0x1000),
         (1, 5, 0x2000, 6, 0x1000),
         (0x6474e551, 6, 0, 0, 16),
     ]
@@ -103,7 +188,7 @@ fn elf() -> Vec<u8> {
     let names = b"\0.text\0.maiword\0.shstrtab\0";
     put(&mut image, 0x180, names);
     for (i, (name, ty, flags, addr, offset, len)) in [
-        (1, 1, 6, 0x1000, 0x1000, ELF_ENTRY.len() as u64),
+        (1, 1, 6, 0x1000, 0x1000, ELF_ENTRY_SIZE as u64),
         (7, 1, 6, 0x2000, 0x2000, 6),
         (16, 3, 0, 0, 0x180, names.len() as u64),
     ]
@@ -119,11 +204,12 @@ fn elf() -> Vec<u8> {
         wide(&mut image, h + 32, len);
         wide(&mut image, h + 48, 1);
     }
-    put(&mut image, 0x1000, ELF_ENTRY);
+    put(&mut image, 0x1000, &stub);
     image
 }
 
-fn pe() -> Vec<u8> {
+fn pe(signed: bool) -> Vec<u8> {
+    let stub = entry_stub(true, signed);
     let mut image = vec![0; 0x800];
     put(&mut image, 0, b"MZ");
     word(&mut image, 60, 0x80);
@@ -168,7 +254,7 @@ fn pe() -> Vec<u8> {
             &b".text"[..],
             0x1000,
             0x200,
-            PE_ENTRY.len() as u32,
+            WIN_ENTRY_SIZE as u32,
             0x60000020,
         ),
         (&b".maiword"[..], 0x2000, 0x400, 6, 0x60000020),
@@ -183,14 +269,14 @@ fn pe() -> Vec<u8> {
             word(&mut image, h + off, v);
         }
     }
-    put(&mut image, 0x200, PE_ENTRY);
+    put(&mut image, 0x200, &stub);
     let data = 0x600;
     for (off, v) in [
         (0, 0x3040),
         (12, 0x3080),
         (16, 0x3060),
         (0x110, 0x1000),
-        (0x114, 0x1000 + PE_ENTRY.len() as u32),
+        (0x114, 0x1000 + WIN_ENTRY_SIZE as u32),
         (0x118, 0x3120),
         (0x140, 0x1000),
         (0x144, 12),
@@ -211,7 +297,7 @@ fn pe() -> Vec<u8> {
         put(&mut image, data + off + 2, name);
     }
     put(&mut image, data + 0x80, b"KERNEL32.dll\0");
-    put(&mut image, data + 0x120, &[1, 4, 1, 0, 4, 0x82, 0, 0]); // UWOP_ALLOC_SMALL, 72 bytes
+    put(&mut image, data + 0x120, &[1, 4, 1, 0, 4, 0xa2, 0, 0]); // UWOP_ALLOC_SMALL, 88 bytes
     image
 }
 
@@ -224,17 +310,17 @@ pub(crate) fn credential(
 ) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
     let result = plan.result();
-    let mut image = literal(result, windows);
+    let mut image = literal(i128::from(result), IntRep::U16, windows);
     let (start, size, leaf) = if windows {
-        (512, 131, 1024)
+        (512, WIN_ENTRY_SIZE, 1024)
     } else {
-        (4096, 89, 8192)
+        (4096, ELF_ENTRY_SIZE, 8192)
     };
     image[start..start + size].fill(0xcc);
     image[leaf..leaf + 6].fill(0xcc);
     let mut deny = Vec::new();
     if windows {
-        deny.extend([0x48, 0x83, 0xec, 72, 0xb9, 1, 0, 0, 0, 0xff, 0x15]);
+        deny.extend([0x48, 0x83, 0xec, 88, 0xb9, 1, 0, 0, 0, 0xff, 0x15]);
         let next = deny.len() as i32 + 4;
         deny.extend((0x2070i32 - next).to_le_bytes());
     } else {
@@ -271,7 +357,7 @@ mod tests {
     fn council_rejects_every_single_bit_change_to_the_hosted_leaf() {
         use crate::{check, council, lexer, parser, project::AdmittedProject};
         use sha2::{Digest, Sha256};
-        let source = "function main(input:UnseenSource<u16>)->u16 { bind x to UnseenSource.read(input) bind b to x == 7 return 19 }";
+        let source = "type SecretWord = natural where itself <= 65535 function main(input:UnseenSource<SecretWord>)->natural { bind x to UnseenSource.read(input) bind b to x == 7 return 19 }";
         let programs = [parser::parse(lexer::lex(source).unwrap(), source.len()).unwrap()];
         let imports = [Default::default()];
         let project = AdmittedProject::untrusted_fixture(&programs, &imports).unwrap();
@@ -300,23 +386,36 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
     fn executes_owned_image() {
         for windows in [false, true] {
-            let image = literal(0x8142, windows);
+            let image = literal(0x8142, IntRep::U16, windows);
             crate::council::linked::inspect(&image, windows, 0x8142).unwrap();
-            crate::council::literal::check(&image, windows, 0x8142).unwrap();
+            crate::council::literal::check(&image, windows, 0x8142, false).unwrap();
+            let signed_zero = literal(0, IntRep::I8, windows);
+            crate::council::literal::check(&signed_zero, windows, 0, true).unwrap();
         }
         let dir = std::env::temp_dir().join(format!("forge-image-{}", std::process::id()));
         crate::staging::create(&dir).unwrap();
         let path = dir.join(format!("public{}", std::env::consts::EXE_SUFFIX));
-        for n in [0, 9, 10, 10000, u16::MAX] {
-            fs::write(&path, literal(n, cfg!(windows))).unwrap();
+        for (n, rep) in [
+            (0i128, IntRep::U8),
+            (9, IntRep::U8),
+            (10, IntRep::U8),
+            (10000, IntRep::U16),
+            (i128::from(u16::MAX), IntRep::U16),
+            (i128::from(u64::MAX), IntRep::U64),
+            (-1, IntRep::I8),
+            (-100, IntRep::I8),
+            (i128::from(i64::MIN), IntRep::I64),
+            (i128::from(i64::MAX), IntRep::I64),
+        ] {
+            fs::write(&path, literal(n, rep, cfg!(windows))).unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             }
             let run = Command::new(&path).output().unwrap();
-            assert!(run.status.success(), "{:?}", run.status);
-            assert_eq!(run.stdout, format!("{n}\n").as_bytes());
+            assert!(run.status.success(), "{:?} for {n}", run.status);
+            assert_eq!(run.stdout, format!("{n}\n").as_bytes(), "for {n}");
         }
         fs::remove_dir_all(dir).unwrap();
     }

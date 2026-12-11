@@ -1,39 +1,91 @@
-//! Check recorded call and return contracts for every body in the acyclic program.
+//! Independently verify finite parameter bounds, arithmetic/negation definedness,
+//! intermediate representability, and inferred return bounds for every function
+//! in topological call order.
 use super::{Block, ContractSite, Exit, Expr, Function, Obligations, Result, Scalar, Table};
-use crate::council::interval::{Range, WORD};
+use crate::{
+    check::native::{Bounds, Comparison, IntRep, NumFamily},
+    council::interval::Range,
+};
 use std::collections::HashMap;
+
+pub(super) struct VerifiedDomains {
+    pub(super) param_bounds: HashMap<(usize, usize), Bounds>,
+    pub(super) return_bounds: HashMap<usize, Bounds>,
+}
 
 struct Checker<'a> {
     table: &'a Table<'a>,
     obligations: &'a Obligations<'a>,
+    return_bounds: HashMap<usize, Bounds>,
 }
 
 pub(super) fn verify(
     functions: &[Function],
     table: &Table,
     obligations: &Obligations,
-) -> Result<()> {
-    let checker = Checker { table, obligations };
-    for f in functions {
+    call_depths: &HashMap<usize, (usize, usize)>,
+) -> Result<VerifiedDomains> {
+    let mut order: Vec<&Function> = functions.iter().collect();
+    order.sort_unstable_by_key(|f| call_depths[&f.id].0);
+
+    let mut checker = Checker {
+        table,
+        obligations,
+        return_bounds: HashMap::new(),
+    };
+    let mut param_bounds = HashMap::new();
+
+    for f in order {
         let mut locals = HashMap::new();
         for &(id, ty) in &f.parameters {
-            if ty.scalar() == Scalar::Word {
-                let range = checker
+            if let Scalar::Num(family) = ty.scalar() {
+                let obligation = checker
                     .obligations
                     .get(&(f.id, ContractSite::Parameter(id)))
-                    .map_or(WORD, |o| o.domain.range);
-                locals.insert(id, range);
+                    .ok_or("public parameter requires finite mathematical bounds")?;
+                let range = obligation.domain.range;
+                if family == NumFamily::Natural && range.0 < 0 {
+                    return Err("natural parameter domain cannot include negative values".into());
+                }
+                if !range.fits_native() {
+                    return Err("parameter bounds exceed supported 64-bit representation".into());
+                }
+                locals.insert(id, (family, range));
+                param_bounds.insert((f.id, id), range.bounds());
             }
         }
-        checker.block(&f.body, f.id, &mut locals)?;
+        let mut inferred_return: Option<Range> = None;
+        checker.block(
+            &f.body,
+            f.id,
+            f.result.family(),
+            &mut locals,
+            &mut inferred_return,
+        )?;
+        if let Some(family) = f.result.family() {
+            let ret = inferred_return
+                .ok_or("cannot establish finite return bounds for public function")?;
+            if family == NumFamily::Natural && ret.0 < 0 {
+                return Err("natural return domain cannot include negative values".into());
+            }
+            if IntRep::for_bounds(ret.bounds()).is_none() {
+                return Err("inferred return bounds exceed supported 64-bit representation".into());
+            }
+            // If the function declares a refined return contract, we already checked
+            // every arm against it; use the tighter of inferred vs declared domain.
+            checker.return_bounds.insert(f.id, ret.bounds());
+        }
     }
-    Ok(())
+    Ok(VerifiedDomains {
+        param_bounds,
+        return_bounds: checker.return_bounds,
+    })
 }
 
 impl Checker<'_> {
-    fn require(&self, id: usize, site: ContractSite, r: Option<Range>) -> Result<()> {
+    fn require(&self, id: usize, site: ContractSite, r: Option<(NumFamily, Range)>) -> Result<()> {
         if let Some(domain) = self.obligations.get(&(id, site)) {
-            if !r.is_some_and(|r| domain.domain.contains(r)) {
+            if !r.is_some_and(|(f, r)| f == domain.domain.family && domain.domain.contains(r)) {
                 let kind = match site {
                     ContractSite::Parameter(_) => "parameter",
                     ContractSite::Return => "return",
@@ -46,73 +98,159 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn expr(&self, e: &Expr, locals: &HashMap<usize, Range>) -> Result<Option<Range>> {
+    fn expr(
+        &self,
+        e: &Expr,
+        locals: &HashMap<usize, (NumFamily, Range)>,
+        expected: Option<NumFamily>,
+    ) -> Result<Option<(NumFamily, Range)>> {
         Ok(match e {
-            Expr::Constant(n) => Some(Range::literal(*n)),
+            Expr::Constant(n) => {
+                let family = if *n < 0 {
+                    NumFamily::Integer
+                } else {
+                    expected.unwrap_or(NumFamily::Natural)
+                };
+                if family == NumFamily::Natural && *n < 0 {
+                    return Err("negative literal in natural context".into());
+                }
+                let r = Range::literal(*n);
+                if !r.fits_native() {
+                    return Err("literal exceeds supported 64-bit representation".into());
+                }
+                Some((family, r))
+            }
             Expr::Local(id) => locals.get(id).copied(),
             Expr::Bool(_) => None,
+            Expr::Negate(inner) => {
+                let (f, r) = self
+                    .expr(inner, locals, Some(NumFamily::Integer))?
+                    .ok_or("negation requires a whole-number operand")?;
+                if f != NumFamily::Integer {
+                    return Err("unary negation requires an integer operand".into());
+                }
+                let res = r
+                    .negate()
+                    .ok_or("cannot prove negation fits supported 64-bit representation")?;
+                Some((NumFamily::Integer, res))
+            }
             Expr::Compare(_, a, b) => {
-                self.expr(a, locals)?;
-                self.expr(b, locals)?;
+                let hint = self.hint(a, locals).or_else(|| self.hint(b, locals));
+                let la = self.expr(a, locals, hint)?;
+                let lb = self.expr(b, locals, hint)?;
+                if let (Some((_, ra)), Some((_, rb))) = (la, lb) {
+                    // Reject cross-sign comparisons where one side exceeds i64::MAX and the other < 0.
+                    let both_nonneg = ra.0 >= 0 && rb.0 >= 0;
+                    let both_i64 = ra.0 >= i128::from(i64::MIN)
+                        && ra.1 <= i128::from(i64::MAX)
+                        && rb.0 >= i128::from(i64::MIN)
+                        && rb.1 <= i128::from(i64::MAX);
+                    if !both_nonneg && !both_i64 {
+                        return Err(
+                            "comparison operands exceed common 64-bit signed or unsigned range"
+                                .into(),
+                        );
+                    }
+                }
                 None
             }
             Expr::Binary(op, a, b) => {
-                let a = self.expr(a, locals)?;
-                let b = self.expr(b, locals)?;
-                Some(
-                    a.zip(b).and_then(|(a, b)| a.arithmetic(*op, b)).ok_or(
-                        "cannot prove public arithmetic is defined across the input domain",
-                    )?,
-                )
+                let hint = expected
+                    .or_else(|| self.hint(a, locals))
+                    .or_else(|| self.hint(b, locals));
+                let (fa, ra) = self
+                    .expr(a, locals, hint)?
+                    .ok_or("arithmetic requires whole-number operands")?;
+                let (fb, rb) = self
+                    .expr(b, locals, hint)?
+                    .ok_or("arithmetic requires whole-number operands")?;
+                if fa != fb {
+                    return Err("cannot mix natural and integer in arithmetic".into());
+                }
+                let res = ra
+                    .arithmetic(*op, rb, fa)
+                    .ok_or("cannot prove public arithmetic is defined across the input domain")?;
+                Some((fa, res))
             }
             Expr::Call(id, _, args) => {
-                // Type replay has already resolved the callee and checked arity.
                 let f = self.table[id];
-                for ((param, _), arg) in f.parameters.iter().zip(args) {
+                for ((param, sig), arg) in f.parameters.iter().zip(args) {
                     self.require(
                         *id,
                         ContractSite::Parameter(*param),
-                        self.expr(arg, locals)?,
+                        self.expr(arg, locals, sig.family())?,
                     )?;
                 }
-                (f.result.scalar() == Scalar::Word).then(|| {
-                    self.obligations
-                        .get(&(*id, ContractSite::Return))
-                        .map_or(WORD, |o| o.domain.range)
-                })
+                match f.result.family() {
+                    Some(family) => {
+                        let range = if let Some(b) = self.return_bounds.get(id) {
+                            Range::from_bounds(*b)
+                        } else if let Some(o) = self.obligations.get(&(*id, ContractSite::Return)) {
+                            o.domain.range
+                        } else {
+                            return Err("callee lacks established finite return bounds".into());
+                        };
+                        Some((family, range))
+                    }
+                    None => None,
+                }
             }
         })
     }
 
+    fn hint(&self, e: &Expr, locals: &HashMap<usize, (NumFamily, Range)>) -> Option<NumFamily> {
+        match e {
+            Expr::Constant(n) if *n < 0 => Some(NumFamily::Integer),
+            Expr::Constant(_) | Expr::Bool(_) | Expr::Compare(..) => None,
+            Expr::Negate(_) => Some(NumFamily::Integer),
+            Expr::Local(id) => locals.get(id).map(|(f, _)| *f),
+            Expr::Call(id, _, _) => self.table.get(id).and_then(|f| f.result.family()),
+            Expr::Binary(_, a, b) => self.hint(a, locals).or_else(|| self.hint(b, locals)),
+        }
+    }
+
     fn branches(
         &self,
-        (id, op, k): (usize, crate::check::native::Comparison, u64),
+        (id, op, k): (usize, Comparison, i128),
         arms: [&Block; 2],
         function: usize,
-        locals: &mut HashMap<usize, Range>,
+        ret_family: Option<NumFamily>,
+        locals: &mut HashMap<usize, (NumFamily, Range)>,
+        inferred_return: &mut Option<Range>,
     ) -> Result<()> {
-        let original = *locals
+        let (family, original) = *locals
             .get(&id)
             .ok_or("missing public word range for guard")?;
         for (arm, taken) in arms.into_iter().zip([true, false]) {
             if let Some(range) = original.branch(op, k, taken) {
-                locals.insert(id, range);
-                self.block(arm, function, locals)?;
+                locals.insert(id, (family, range));
+                self.block(arm, function, ret_family, locals, inferred_return)?;
             }
         }
-        locals.insert(id, original);
+        locals.insert(id, (family, original));
         Ok(())
     }
 
-    fn block(&self, b: &Block, function: usize, locals: &mut HashMap<usize, Range>) -> Result<()> {
+    fn block(
+        &self,
+        b: &Block,
+        function: usize,
+        ret_family: Option<NumFamily>,
+        locals: &mut HashMap<usize, (NumFamily, Range)>,
+        inferred_return: &mut Option<Range>,
+    ) -> Result<()> {
         for (id, expr) in &b.bindings {
-            if let Some(r) = self.expr(expr, locals)? {
+            if let Some(r) = self.expr(expr, locals, None)? {
                 locals.insert(*id, r);
             }
         }
         match &b.exit {
             Exit::Return(e) => {
-                self.require(function, ContractSite::Return, self.expr(e, locals)?)?
+                let res = self.expr(e, locals, ret_family)?;
+                self.require(function, ContractSite::Return, res)?;
+                if let Some((_, r)) = res {
+                    *inferred_return = Some(inferred_return.map_or(r, |prev| prev.join(r)));
+                }
             }
             Exit::If {
                 local,
@@ -121,42 +259,51 @@ impl Checker<'_> {
                 yes,
                 no,
             } => {
-                self.branches((*local, *comparison, *bound), [yes, no], function, locals)?;
+                self.branches(
+                    (*local, *comparison, *bound),
+                    [yes, no],
+                    function,
+                    ret_family,
+                    locals,
+                    inferred_return,
+                )?;
             }
             Exit::When { condition, yes, no } => {
-                self.expr(condition, locals)?;
+                self.expr(condition, locals, None)?;
                 if let Expr::Compare(op, a, b) = condition {
                     if let (Expr::Local(local), Expr::Constant(k)) = (&**a, &**b) {
-                        self.branches((*local, *op, (*k).into()), [yes, no], function, locals)?;
+                        self.branches(
+                            (*local, *op, *k),
+                            [yes, no],
+                            function,
+                            ret_family,
+                            locals,
+                            inferred_return,
+                        )?;
                     } else if let (Expr::Constant(k), Expr::Local(local)) = (&**a, &**b) {
                         let flipped = match op {
-                            crate::check::native::Comparison::Equal => {
-                                crate::check::native::Comparison::Equal
-                            }
-                            crate::check::native::Comparison::Unequal => {
-                                crate::check::native::Comparison::Unequal
-                            }
-                            crate::check::native::Comparison::Less => {
-                                crate::check::native::Comparison::Greater
-                            }
-                            crate::check::native::Comparison::LessEqual => {
-                                crate::check::native::Comparison::GreaterEqual
-                            }
-                            crate::check::native::Comparison::Greater => {
-                                crate::check::native::Comparison::Less
-                            }
-                            crate::check::native::Comparison::GreaterEqual => {
-                                crate::check::native::Comparison::LessEqual
-                            }
+                            Comparison::Equal => Comparison::Equal,
+                            Comparison::Unequal => Comparison::Unequal,
+                            Comparison::Less => Comparison::Greater,
+                            Comparison::LessEqual => Comparison::GreaterEqual,
+                            Comparison::Greater => Comparison::Less,
+                            Comparison::GreaterEqual => Comparison::LessEqual,
                         };
-                        self.branches((*local, flipped, (*k).into()), [yes, no], function, locals)?;
+                        self.branches(
+                            (*local, flipped, *k),
+                            [yes, no],
+                            function,
+                            ret_family,
+                            locals,
+                            inferred_return,
+                        )?;
                     } else {
-                        self.block(yes, function, locals)?;
-                        self.block(no, function, locals)?;
+                        self.block(yes, function, ret_family, locals, inferred_return)?;
+                        self.block(no, function, ret_family, locals, inferred_return)?;
                     }
                 } else {
-                    self.block(yes, function, locals)?;
-                    self.block(no, function, locals)?;
+                    self.block(yes, function, ret_family, locals, inferred_return)?;
+                    self.block(no, function, ret_family, locals, inferred_return)?;
                 }
             }
         }

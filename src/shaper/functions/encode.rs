@@ -1,14 +1,12 @@
 //! Compile each verified public function into its own ABI-compliant x86-64
-//! native function with real CALL/RET instructions and bounded stack frames.
+//! native function with real CALL/RET instructions, compact inferred 1/2/4/8-byte
+//! local storage, 64-bit intermediate widening, and Euclidean division/remainder.
 //!
 //! Supported targets:
-//! - Windows x64 (Microsoft x64 ABI): params in ECX, EDX, R8D, R9D, then stack
+//! - Windows x64 (Microsoft x64 ABI): params in RCX, RDX, R8, R9, then stack
 //!   above 32-byte shadow space; RSP 16-byte aligned before CALL.
-//! - Linux x86-64 (System V AMD64 ABI): params in EDI, ESI, EDX, ECX, R8D, R9D,
+//! - Linux x86-64 (System V AMD64 ABI): params in RDI, RSI, RDX, RCX, R8, R9,
 //!   then stack; RSP 16-byte aligned before CALL.
-//!
-//! No callee-saved registers are modified; live values reside in non-overlapping
-//! local stack slots inside each function's frame so they survive nested CALLs.
 use super::*;
 
 pub(crate) const MAX_CODE_SIZE: usize = 4096;
@@ -20,6 +18,8 @@ pub(crate) struct FunctionLayout {
     pub(crate) offset: u32,
     pub(crate) size: u32,
     pub(crate) frame_size: u32,
+    pub(crate) param_reps: Vec<Option<IntRep>>,
+    pub(crate) return_rep: Option<IntRep>,
 }
 
 pub(crate) struct CompiledModule {
@@ -30,6 +30,7 @@ pub(crate) struct CompiledModule {
 #[derive(Debug)]
 pub(crate) enum EncodeError {
     Capacity(String),
+    #[allow(dead_code)]
     Unsupported(&'static str),
     Invalid(String),
 }
@@ -44,42 +45,46 @@ impl EncodeError {
     }
 }
 
-/// Physical 32-bit parameter register encoding (ModRM reg bits + optional REX.R).
+/// Physical 64-bit register encoding (ModRM reg bits + optional REX.R).
 #[derive(Clone, Copy)]
 struct ParamReg {
     rex_r: bool,
     reg_bits: u8,
 }
 
-const REG_ECX: ParamReg = ParamReg {
+const REG_RAX: ParamReg = ParamReg {
+    rex_r: false,
+    reg_bits: 0,
+};
+const REG_RCX: ParamReg = ParamReg {
     rex_r: false,
     reg_bits: 1,
 };
-const REG_EDX: ParamReg = ParamReg {
+const REG_RDX: ParamReg = ParamReg {
     rex_r: false,
     reg_bits: 2,
 };
-const REG_ESI: ParamReg = ParamReg {
+const REG_RSI: ParamReg = ParamReg {
     rex_r: false,
     reg_bits: 6,
 };
-const REG_EDI: ParamReg = ParamReg {
+const REG_RDI: ParamReg = ParamReg {
     rex_r: false,
     reg_bits: 7,
 };
-const REG_R8D: ParamReg = ParamReg {
+const REG_R8: ParamReg = ParamReg {
     rex_r: true,
     reg_bits: 0,
 };
-const REG_R9D: ParamReg = ParamReg {
+const REG_R9: ParamReg = ParamReg {
     rex_r: true,
     reg_bits: 1,
 };
 
 fn abi_param_regs(abi: TargetAbi) -> &'static [ParamReg] {
     match abi {
-        TargetAbi::WindowsX64 => &[REG_ECX, REG_EDX, REG_R8D, REG_R9D],
-        TargetAbi::SystemVAmd64 => &[REG_EDI, REG_ESI, REG_EDX, REG_ECX, REG_R8D, REG_R9D],
+        TargetAbi::WindowsX64 => &[REG_RCX, REG_RDX, REG_R8, REG_R9],
+        TargetAbi::SystemVAmd64 => &[REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9],
     }
 }
 
@@ -117,8 +122,9 @@ impl Functions {
                 ));
             };
             let start = code.len();
-            let layout = FrameLayout::compute(abi, f.reg_info.len(), f.max_call_args())
+            let layout = FrameLayout::compute(abi, &f.reg_info, f.max_call_args())
                 .map_err(EncodeError::Capacity)?;
+            let frame_size = layout.frame_size;
             let mut emitter = FunctionEmitter {
                 code: &mut code,
                 layout,
@@ -137,7 +143,9 @@ impl Functions {
                 id,
                 offset: offset_u32,
                 size: size_u32,
-                frame_size: layout.frame_size,
+                frame_size,
+                param_reps: params.iter().map(|&(_, _, r)| r).collect(),
+                return_rep: f.result_rep,
             });
         }
 
@@ -176,25 +184,23 @@ struct FunctionEmitter<'a> {
 
 impl FunctionEmitter<'_> {
     fn emit_function(&mut self, f: &Function, param_count: usize) -> Result<(), EncodeError> {
-        // Prologue: allocate bounded stack frame if needed.
         if self.layout.frame_size > 0 {
             self.emit_sub_rsp(self.layout.frame_size);
-            // Touch the new frame bottom before any deeper stack access.
-            self.code.extend([0xc6, 0x04, 0x24, 0x00]);
+            self.code.extend([0xc6, 0x04, 0x24, 0x00]); // ProbeFrame
         }
-        // Save incoming ABI parameters into their local stack slots.
         let param_regs = abi_param_regs(self.layout.abi);
         for i in 0..param_count {
             let dst = self.local_offset(Reg(i))?;
+            let rep = self.local_rep(Reg(i))?;
             if let Some(&reg) = param_regs.get(i) {
-                self.emit_store_param_reg(reg, dst);
+                self.emit_store_rep(reg, rep, dst);
             } else {
                 let src = self
                     .layout
                     .stack_param_offset(i)
                     .ok_or_else(|| EncodeError::invalid("missing ABI stack parameter slot"))?;
-                self.emit_load_eax(src);
-                self.emit_store_eax(dst);
+                self.emit_load_rep(REG_RAX, IntRep::U64, src);
+                self.emit_store_rep(REG_RAX, rep, dst);
             }
         }
         // Emit CFG starting at entry block.
@@ -224,6 +230,12 @@ impl FunctionEmitter<'_> {
             .ok_or_else(|| EncodeError::invalid("missing validated machine local slot"))
     }
 
+    fn local_rep(&self, reg: Reg) -> Result<IntRep, EncodeError> {
+        self.layout
+            .local_rep(reg.0)
+            .ok_or_else(|| EncodeError::invalid("missing validated machine local representation"))
+    }
+
     fn emit_block(
         &mut self,
         f: &Function,
@@ -251,54 +263,100 @@ impl FunctionEmitter<'_> {
             }
             match op {
                 Op::Constant(imm) => {
-                    let val = u32::try_from(imm.value()).map_err(|_| {
-                        EncodeError::Unsupported(
-                            "public guard needs an immediate wider than 32 bits",
-                        )
-                    })?;
-                    self.code.push(0xb8); // MOV EAX, imm32
-                    self.code.extend(val.to_le_bytes());
+                    let v = imm.value();
+                    if v >= 0 && v <= i128::from(u32::MAX) {
+                        self.code.push(0xb8); // MOV EAX, imm32 (zero-extends to RAX)
+                        self.code.extend((v as u32).to_le_bytes());
+                    } else {
+                        let bits = if v < 0 { (v as i64) as u64 } else { v as u64 };
+                        self.code.extend([0x48, 0xb8]); // MOVABS RAX, imm64
+                        self.code.extend(bits.to_le_bytes());
+                    }
                 }
-                Op::Binary(ar, a, b) => {
-                    self.emit_load_eax(self.local_offset(*a)?);
-                    self.emit_load_ecx(self.local_offset(*b)?);
-                    self.code.extend_from_slice(match ar {
-                        Arithmetic::Add => &[0x01, 0xc8],
-                        Arithmetic::Subtract => &[0x29, 0xc8],
-                        Arithmetic::Multiply => &[0x0f, 0xaf, 0xc1],
-                        Arithmetic::Divide => &[0x31, 0xd2, 0xf7, 0xf1],
-                        Arithmetic::Remainder => &[0x31, 0xd2, 0xf7, 0xf1, 0x89, 0xd0],
-                    });
+                Op::Negate(a) => {
+                    self.emit_load_rep(REG_RAX, self.local_rep(*a)?, self.local_offset(*a)?);
+                    self.code.extend([0x48, 0xf7, 0xd8]); // NEG RAX
+                }
+                Op::Binary(ar, a, b, _) => {
+                    let ra = self.local_rep(*a)?;
+                    let rb = self.local_rep(*b)?;
+                    self.emit_load_rep(REG_RAX, ra, self.local_offset(*a)?);
+                    self.emit_load_rep(REG_RCX, rb, self.local_offset(*b)?);
+                    let signed_div = ra.signed() || rb.signed();
+                    match ar {
+                        Arithmetic::Add => self.code.extend([0x48, 0x01, 0xc8]),
+                        Arithmetic::Subtract => self.code.extend([0x48, 0x29, 0xc8]),
+                        Arithmetic::Multiply => self.code.extend([0x48, 0x0f, 0xaf, 0xc1]),
+                        Arithmetic::Divide if !signed_div => {
+                            // XOR EDX, EDX; DIV RCX
+                            self.code.extend([0x31, 0xd2, 0x48, 0xf7, 0xf1]);
+                        }
+                        Arithmetic::Remainder if !signed_div => {
+                            // XOR EDX, EDX; DIV RCX; MOV RAX, RDX
+                            self.code
+                                .extend([0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x48, 0x89, 0xd0]);
+                        }
+                        Arithmetic::Divide => {
+                            // Euclidean signed division:
+                            // cqo; idiv rcx; test rdx,rdx; jns +13; test rcx,rcx; js +5;
+                            // dec rax; jmp +3; inc rax
+                            self.code.extend([
+                                0x48, 0x99, 0x48, 0xf7, 0xf9, 0x48, 0x85, 0xd2, 0x79, 0x0d, 0x48,
+                                0x85, 0xc9, 0x78, 0x05, 0x48, 0xff, 0xc8, 0xeb, 0x03, 0x48, 0xff,
+                                0xc0,
+                            ]);
+                        }
+                        Arithmetic::Remainder => {
+                            // Euclidean signed remainder:
+                            // cqo; idiv rcx; test rdx,rdx; jns +13; test rcx,rcx; js +5;
+                            // add rdx,rcx; jmp +3; sub rdx,rcx; mov rax,rdx
+                            self.code.extend([
+                                0x48, 0x99, 0x48, 0xf7, 0xf9, 0x48, 0x85, 0xd2, 0x79, 0x0d, 0x48,
+                                0x85, 0xc9, 0x78, 0x05, 0x48, 0x01, 0xca, 0xeb, 0x03, 0x48, 0x29,
+                                0xca, 0x48, 0x89, 0xd0,
+                            ]);
+                        }
+                    }
                 }
                 Op::Compare(cmp, a, b) => {
-                    self.emit_load_eax(self.local_offset(*a)?);
-                    self.emit_load_ecx(self.local_offset(*b)?);
-                    let cc = match cmp {
-                        Comparison::Equal => 0x94,
-                        Comparison::Unequal => 0x95,
-                        Comparison::Less => 0x92,
-                        Comparison::LessEqual => 0x96,
-                        Comparison::Greater => 0x97,
-                        Comparison::GreaterEqual => 0x93,
+                    let ra = self.local_rep(*a)?;
+                    let rb = self.local_rep(*b)?;
+                    self.emit_load_rep(REG_RAX, ra, self.local_offset(*a)?);
+                    self.emit_load_rep(REG_RCX, rb, self.local_offset(*b)?);
+                    let signed = ra.signed() || rb.signed();
+                    let cc = match (cmp, signed) {
+                        (Comparison::Equal, _) => 0x94,
+                        (Comparison::Unequal, _) => 0x95,
+                        (Comparison::Less, false) => 0x92,
+                        (Comparison::LessEqual, false) => 0x96,
+                        (Comparison::Greater, false) => 0x97,
+                        (Comparison::GreaterEqual, false) => 0x93,
+                        (Comparison::Less, true) => 0x9c,
+                        (Comparison::LessEqual, true) => 0x9e,
+                        (Comparison::Greater, true) => 0x9f,
+                        (Comparison::GreaterEqual, true) => 0x9d,
                     };
+                    // CMP RAX, RCX; SETcc AL; MOVZX EAX, AL
                     self.code
-                        .extend([0x39, 0xc8, 0x0f, cc, 0xc0, 0x0f, 0xb6, 0xc0]);
+                        .extend([0x48, 0x39, 0xc8, 0x0f, cc, 0xc0, 0x0f, 0xb6, 0xc0]);
                 }
                 Op::Call(callee_id, args) => {
                     let param_regs = abi_param_regs(self.layout.abi);
                     // First store stack arguments (using EAX as scratch before loading reg args).
                     for (i, arg) in args.iter().enumerate().skip(param_regs.len()) {
                         let src = self.local_offset(*arg)?;
+                        let rep = self.local_rep(*arg)?;
                         let dst = self.layout.outgoing_arg_offset(i).ok_or_else(|| {
                             EncodeError::invalid("missing validated outgoing call slot")
                         })?;
-                        self.emit_load_eax(src);
-                        self.emit_store_rax_64(dst);
+                        self.emit_load_rep(REG_RAX, rep, src);
+                        self.emit_store_rep(REG_RAX, IntRep::U64, dst);
                     }
                     // Then load register arguments directly from local slots.
                     for (i, arg) in args.iter().enumerate().take(param_regs.len()) {
                         let src = self.local_offset(*arg)?;
-                        self.emit_load_param_reg(param_regs[i], src);
+                        let rep = self.local_rep(*arg)?;
+                        self.emit_load_rep(param_regs[i], rep, src);
                     }
                     // Emit CALL rel32 and record patch site.
                     self.code.push(0xe8);
@@ -308,7 +366,8 @@ impl FunctionEmitter<'_> {
                 }
             }
             let dst = self.local_offset(*dest)?;
-            self.emit_store_eax(dst);
+            let rep = self.local_rep(*dest)?;
+            self.emit_store_rep(REG_RAX, rep, dst);
         }
         match b.end {
             End::DestroyInputAndReturn(_) => {
@@ -317,14 +376,14 @@ impl FunctionEmitter<'_> {
                 ))
             }
             End::Return(r) => {
-                self.emit_load_eax(self.local_offset(r)?);
-                self.code.push(0xe9); // JMP rel32 to shared epilogue
+                self.emit_load_rep(REG_RAX, self.local_rep(r)?, self.local_offset(r)?);
+                self.code.push(0xe9);
                 let at = self.code.len();
                 self.code.extend([0; 4]);
                 self.epilogue_jumps.push(at);
             }
             End::Branch(cond, yes, no) => {
-                self.emit_load_eax(self.local_offset(cond)?);
+                self.emit_load_rep(REG_RAX, self.local_rep(cond)?, self.local_offset(cond)?);
                 self.code.extend([0x85, 0xc0, 0x0f, 0x84]); // TEST EAX, EAX; JZ rel32
                 let no_patch = self.code.len();
                 self.code.extend([0; 4]);
@@ -359,11 +418,7 @@ impl FunctionEmitter<'_> {
         }
     }
 
-    fn emit_rsp_mem(&mut self, rex: Option<u8>, opcode: u8, reg_bits: u8, disp: u32) {
-        if let Some(r) = rex {
-            self.code.push(r);
-        }
-        self.code.push(opcode);
+    fn emit_rsp_modrm(&mut self, reg_bits: u8, disp: u32) {
         if disp <= 127 {
             self.code.push(0x44 | (reg_bits << 3));
             self.code.push(0x24);
@@ -375,27 +430,77 @@ impl FunctionEmitter<'_> {
         }
     }
 
-    fn emit_load_eax(&mut self, disp: u32) {
-        self.emit_rsp_mem(None, 0x8b, 0, disp);
+    /// Load a compact local slot into a 64-bit register with exact zero/sign extension.
+    fn emit_load_rep(&mut self, reg: ParamReg, rep: IntRep, disp: u32) {
+        let rex_r = if reg.rex_r { 0x04 } else { 0x00 };
+        match rep {
+            IntRep::U8 => {
+                if rex_r != 0 {
+                    self.code.push(0x40 | rex_r);
+                }
+                self.code.extend([0x0f, 0xb6]);
+            }
+            IntRep::I8 => {
+                self.code.push(0x48 | rex_r);
+                self.code.extend([0x0f, 0xbe]);
+            }
+            IntRep::U16 => {
+                if rex_r != 0 {
+                    self.code.push(0x40 | rex_r);
+                }
+                self.code.extend([0x0f, 0xb7]);
+            }
+            IntRep::I16 => {
+                self.code.push(0x48 | rex_r);
+                self.code.extend([0x0f, 0xbf]);
+            }
+            IntRep::U32 => {
+                if rex_r != 0 {
+                    self.code.push(0x40 | rex_r);
+                }
+                self.code.push(0x8b);
+            }
+            IntRep::I32 => {
+                self.code.push(0x48 | rex_r);
+                self.code.push(0x63);
+            }
+            IntRep::U64 | IntRep::I64 => {
+                self.code.push(0x48 | rex_r);
+                self.code.push(0x8b);
+            }
+        }
+        self.emit_rsp_modrm(reg.reg_bits, disp);
     }
 
-    fn emit_load_ecx(&mut self, disp: u32) {
-        self.emit_rsp_mem(None, 0x8b, 1, disp);
-    }
-
-    fn emit_store_eax(&mut self, disp: u32) {
-        self.emit_rsp_mem(None, 0x89, 0, disp);
-    }
-
-    fn emit_store_rax_64(&mut self, disp: u32) {
-        self.emit_rsp_mem(Some(0x48), 0x89, 0, disp);
-    }
-
-    fn emit_store_param_reg(&mut self, reg: ParamReg, disp: u32) {
-        self.emit_rsp_mem(reg.rex_r.then_some(0x44), 0x89, reg.reg_bits, disp);
-    }
-
-    fn emit_load_param_reg(&mut self, reg: ParamReg, disp: u32) {
-        self.emit_rsp_mem(reg.rex_r.then_some(0x44), 0x8b, reg.reg_bits, disp);
+    /// Store a 64-bit register into a compact 1/2/4/8-byte local slot.
+    fn emit_store_rep(&mut self, reg: ParamReg, rep: IntRep, disp: u32) {
+        let rex_r = if reg.rex_r { 0x04 } else { 0x00 };
+        match rep {
+            IntRep::U8 | IntRep::I8 => {
+                // SIL (6) and DIL (7) require a REX prefix (0x40) in x86-64.
+                if rex_r != 0 || reg.reg_bits >= 4 {
+                    self.code.push(0x40 | rex_r);
+                }
+                self.code.push(0x88);
+            }
+            IntRep::U16 | IntRep::I16 => {
+                self.code.push(0x66);
+                if rex_r != 0 {
+                    self.code.push(0x40 | rex_r);
+                }
+                self.code.push(0x89);
+            }
+            IntRep::U32 | IntRep::I32 => {
+                if rex_r != 0 {
+                    self.code.push(0x40 | rex_r);
+                }
+                self.code.push(0x89);
+            }
+            IntRep::U64 | IntRep::I64 => {
+                self.code.push(0x48 | rex_r);
+                self.code.push(0x89);
+            }
+        }
+        self.emit_rsp_modrm(reg.reg_bits, disp);
     }
 }

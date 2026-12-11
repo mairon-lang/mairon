@@ -1,4 +1,4 @@
-//! Recognize the complete fixed loader surface shared by both entry rules.
+//! Recognize the complete fixed loader surface shared by public and hosted entry rules.
 use sha2::{Digest, Sha256};
 pub(crate) struct Layout {
     pub start: usize,
@@ -11,22 +11,22 @@ pub(crate) fn check(image: &[u8], windows: bool, hosted: bool) -> Result<Layout,
             2048,
             512,
             1024,
-            131,
-            "de941d66241527a84a54ef13051d9d3584815be854b579945eb44918c63b75ff",
+            176,
+            "d359aceed877ddc33f0c96d62f68bf340b45e9e89b54cd66b07fd8d5f3cd7e8c",
         )
     } else {
         (
             8198,
             4096,
             8192,
-            89,
-            "37514423db5f018ae9b64d7378d18024ecdac40d4915d4492830856daf8172ae",
+            128,
+            "67f59e50726461033890e2eff1422eb942181237205687186a10109cd198ddbe",
         )
     };
     if image.len() != length {
         return Err("unsupported native image extent".into());
     }
-    check_loader(image, windows)?;
+    check_loader(image, windows, size)?;
     let mut metadata = image.to_vec();
     if windows && hosted {
         // Only the 17-byte OS denial stub has a stack allocation. The
@@ -34,7 +34,7 @@ pub(crate) fn check(image: &[u8], windows: bool, hosted: bool) -> Result<Layout,
         if metadata[0x714..0x718] != 0x1011_u32.to_le_bytes() {
             return Err("invalid hosted unwind extent".into());
         }
-        metadata[0x714..0x718].copy_from_slice(&0x1083_u32.to_le_bytes());
+        metadata[0x714..0x718].copy_from_slice(&(0x1000u32 + size as u32).to_le_bytes());
     }
     metadata[start..start + size].fill(0);
     metadata[leaf..leaf + 6].fill(0);
@@ -43,13 +43,11 @@ pub(crate) fn check(image: &[u8], windows: bool, hosted: bool) -> Result<Layout,
     }
     Ok(Layout { start, size, leaf })
 }
-// The layout digest closes the set of tolerated headers, auxiliary directories,
-// reserved fields and padding. Decode the fields that establish execution and
-// call destinations explicitly, independently of that identity check.
-fn check_loader(image: &[u8], windows: bool) -> Result<(), String> {
+// Decode the fields that establish execution and call destinations explicitly,
+// independently of the canonical layout check.
+fn check_loader(image: &[u8], windows: bool, entry_size: usize) -> Result<(), String> {
     let d = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
     let q = |at: usize| u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
-    // Caller has established the exact format-specific extent.
     if windows {
         let optional = 0x98;
         if d(60) != 0x80
@@ -58,15 +56,14 @@ fn check_loader(image: &[u8], windows: bool) -> Result<(), String> {
             || d(optional + 32) != 4096
             || d(optional + 36) != 512
             || d(optional + 56) != 0x4000
+            || q(optional + 72) != 0x100000
+            || q(optional + 80) != 0x1000
         {
             return Err("unsupported PE entry or mapping".into());
         }
-        if q(optional + 72) != 0x10_0000 || q(optional + 80) != 0x1000 {
-            return Err("unsupported PE stack reserve or commit".into());
-        }
         let sections = optional + 240;
         for (i, (rva, raw, size, permissions)) in [
-            (0x1000, 512, 131, 0x60000020),
+            (0x1000, 512, entry_size as u32, 0x60000020),
             (0x2000, 1024, 6, 0x60000020),
             (0x3000, 1536, 332, 0x40000040),
         ]
@@ -109,7 +106,7 @@ fn check_loader(image: &[u8], windows: bool) -> Result<(), String> {
         }
         for (i, (kind, flags, offset, size)) in [
             (1, 4, 0, 768),
-            (1, 5, 4096, 89),
+            (1, 5, 4096, entry_size as u64),
             (1, 5, 8192, 6),
             (0x6474e551, 6, 0, 0),
         ]

@@ -35,10 +35,10 @@ impl<'a> Token<'a> {
             },
         )
     }
-    pub fn integer(self) -> Result<u64, Diagnostic> {
+    pub fn integer(self) -> Result<i128, Diagnostic> {
         self.text
             .parse()
-            .map_err(|_| self.error("expected a decimal integer in the u64 literal range"))
+            .map_err(|_| self.error("expected a whole-number decimal literal"))
     }
 }
 

@@ -1,15 +1,67 @@
-// Fixed-size, little-endian v1 envelope. The final SHA-256 covers every
-// preceding byte, including the version, claim, public literal and padding.
-// The literal-identity rule has no premises. Its conclusion is checked by
-// decoding the named leaf in the bound PE/ELF image, independently of Shaper.
+// Fixed-size, little-endian v8 public envelope (32-byte header + 32-byte SHA-256).
+// Hosted Rule 4 retains its 24-byte header + 32-byte SHA-256 envelope.
+use crate::check::native::IntRep;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 const MAGIC: &[u8; 8] = b"MAIINSCR";
-const HEADER: usize = 24;
+const HEADER: usize = 32;
 const FOOTER: usize = HEADER + 32;
+const HOSTED_FOOTER: usize = 24 + 32;
 const MAX_SIZE: usize = 1 << 20;
 const PAGE: usize = 4096;
+
+fn encode_rep(rep: IntRep) -> u8 {
+    match rep {
+        IntRep::U8 => 0,
+        IntRep::U16 => 1,
+        IntRep::U32 => 2,
+        IntRep::U64 => 3,
+        IntRep::I8 => 4,
+        IntRep::I16 => 5,
+        IntRep::I32 => 6,
+        IntRep::I64 => 7,
+    }
+}
+
+fn decode_rep(code: u8) -> Result<IntRep, String> {
+    match code {
+        0 => Ok(IntRep::U8),
+        1 => Ok(IntRep::U16),
+        2 => Ok(IntRep::U32),
+        3 => Ok(IntRep::U64),
+        4 => Ok(IntRep::I8),
+        5 => Ok(IntRep::I16),
+        6 => Ok(IntRep::I32),
+        7 => Ok(IntRep::I64),
+        _ => Err("unsupported Inscription representation code".into()),
+    }
+}
+
+fn encode_result_bits(value: i128, rep: IntRep) -> Result<[u8; 8], String> {
+    if !rep.contains(crate::check::native::Bounds::singleton(value)) {
+        return Err("result value outside declared Inscription representation".into());
+    }
+    let bits: u64 = if rep.signed() {
+        (value as i64) as u64
+    } else {
+        value as u64
+    };
+    Ok(bits.to_le_bytes())
+}
+
+fn decode_result_bits(raw: [u8; 8], rep: IntRep) -> Result<i128, String> {
+    let bits = u64::from_le_bytes(raw);
+    let value = if rep.signed() {
+        i128::from(bits as i64)
+    } else {
+        i128::from(bits)
+    };
+    if !rep.contains(crate::check::native::Bounds::singleton(value)) {
+        return Err("Inscription result falls outside declared representation".into());
+    }
+    Ok(value)
+}
 
 pub fn read(reader: impl Read) -> Result<Vec<u8>, String> {
     let mut image = Vec::new();
@@ -34,18 +86,14 @@ pub fn append(
     if base + FOOTER + proof.len() > MAX_SIZE {
         return Err("inscribed image exceeds validation limit".into());
     }
-    rule.check_image(&image, cfg!(windows), word.value(), proof)?;
+    rule.check_image(&image, cfg!(windows), word.value(), word.rep(), proof)?;
     let mut header = [0; HEADER];
     header[..8].copy_from_slice(MAGIC);
-    header[8..14].copy_from_slice(&[1, 1, 1, 1, if cfg!(windows) { 1 } else { 2 }, 2]);
-    if rule == Rule::PublicProgram {
-        header[8] = 6;
-    } else if rule == Rule::Machine {
-        header[8] = 7;
-    }
-    header[11] = rule as u8;
-    header[14..16].copy_from_slice(&word.value().to_le_bytes());
-    header[16..].copy_from_slice(&(image.len() as u64).to_le_bytes());
+    header[8..14].copy_from_slice(&[8, 2, 2, rule as u8, if cfg!(windows) { 1 } else { 2 }, 2]);
+    header[14] = u8::from(word.rep().signed());
+    header[15] = encode_rep(word.rep());
+    header[16..24].copy_from_slice(&encode_result_bits(word.value(), word.rep())?);
+    header[24..32].copy_from_slice(&(image.len() as u64).to_le_bytes());
     let padding = &[0; PAGE][..base - image.len()];
     let mut hash = Sha256::new();
     hash.update(&image);
@@ -123,13 +171,17 @@ impl Rule {
         self,
         image: &[u8],
         windows: bool,
-        value: u16,
+        value: i128,
+        rep: IntRep,
         proof: &[u8],
     ) -> Result<(), String> {
         if self == Self::Machine {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            if verified.result() != value || verified.semantic_digest() != parsed.semantic_digest {
+            if verified.result() != value
+                || verified.result_rep() != rep
+                || verified.semantic_digest() != parsed.semantic_digest
+            {
                 return Err("machine Inscription semantic binding mismatch".into());
             }
             let (leaf, field) = if windows { (1024, 0x1b8) } else { (8192, 208) };
@@ -151,10 +203,19 @@ impl Rule {
                 &verified,
                 &parsed.layouts,
             )?;
-            return Self::check_extended_layout(image, windows, leaf, size, value);
+            return Self::check_extended_layout(image, windows, leaf, size, rep.signed());
         }
         if self != Self::NativeAdd {
-            return super::literal::check(image, windows, value);
+            let leaf = if windows { 1024 } else { 8192 };
+            let expected_code = crate::shaper::load_public_result(value, rep);
+            let size = expected_code.len() + 1;
+            if image.len() != (if windows { 2048 } else { leaf + size })
+                || &image[leaf..leaf + expected_code.len()] != expected_code.as_slice()
+                || image[leaf + expected_code.len()] != 0xc3
+            {
+                return Err("literal leaf disagrees with Inscription".into());
+            }
+            return Self::check_extended_layout(image, windows, leaf, size, rep.signed());
         }
         let [0, lo, hi, tail @ ..] = proof else {
             return Err("invalid addition prefix".into());
@@ -185,20 +246,18 @@ impl Rule {
                 .checked_add(u16::from_le_bytes([a, b]))
                 .ok_or("addition overflows u16")?;
         }
-        if result != value {
+        if i128::from(result) != value {
             return Err("invalid addition result".into());
         }
-        Self::check_extended_layout(image, windows, leaf, size, value)
+        Self::check_extended_layout(image, windows, leaf, size, false)
     }
     fn check_extended_layout(
         image: &[u8],
         windows: bool,
         leaf: usize,
         size: usize,
-        value: u16,
+        signed: bool,
     ) -> Result<(), String> {
-        // Check the extended mapping before reducing it to the independently
-        // recognized literal layout. All other loader and startup bytes survive.
         let mut layout = image.to_vec();
         if windows {
             let raw_size = size.next_multiple_of(512);
@@ -238,9 +297,8 @@ impl Rule {
             }
             layout.truncate(leaf + 6);
         }
-        let [lo, hi] = value.to_le_bytes();
-        layout[leaf..leaf + 6].copy_from_slice(&[0xb8, lo, hi, 0, 0, 0xc3]);
-        super::literal::check(&layout, windows, value)
+        layout[leaf..leaf + 6].copy_from_slice(&[0xb8, 0, 0, 0, 0, 0xc3]);
+        super::literal::check(&layout, windows, 0, signed)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -256,7 +314,8 @@ impl Rule {
 pub struct Claim<'a> {
     pub rule: Rule,
     pub proof: &'a [u8],
-    pub value: u16,
+    pub value: i128,
+    pub rep: IntRep,
     pub windows: bool,
 }
 
@@ -269,12 +328,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         .checked_sub(FOOTER)
         .ok_or("missing Inscription")?;
     let footer = &bytes[base..];
-    let version = match footer[11] {
-        3 => 6,
-        6 => 7,
-        _ => 1,
-    };
-    if &footer[..8] != MAGIC || footer[8..11] != [version, 1, 1] || footer[13] != 2 {
+    if &footer[..8] != MAGIC || footer[8..11] != [8, 2, 2] || footer[13] != 2 {
         return Err("missing or unsupported public-entry Inscription".into());
     }
     let windows = match footer[12] {
@@ -282,8 +336,12 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         2 => false,
         _ => return Err("unsupported Inscription target".into()),
     };
-    let value = u16::from_le_bytes(footer[14..16].try_into().unwrap());
-    let len = usize::try_from(u64::from_le_bytes(footer[16..24].try_into().unwrap()))
+    let rep = decode_rep(footer[15])?;
+    if footer[14] != u8::from(rep.signed()) {
+        return Err("Inscription signedness disagrees with representation".into());
+    }
+    let value = decode_result_bits(footer[16..24].try_into().unwrap(), rep)?;
+    let len = usize::try_from(u64::from_le_bytes(footer[24..32].try_into().unwrap()))
         .map_err(|_| "invalid Inscription image size")?;
     if len > base {
         return Err("invalid Inscription image size".into());
@@ -295,17 +353,27 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     let proof = &bytes[aligned..base];
     let rule = match footer[11] {
         1 if proof.is_empty() => Rule::Literal,
-        2 if !proof.is_empty() && replay_expression(proof)? == value => Rule::Arithmetic,
+        2 if !proof.is_empty() && i128::from(replay_expression(proof)?) == value => {
+            Rule::Arithmetic
+        }
         6 => {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            if verified.result() != value || verified.semantic_digest() != parsed.semantic_digest {
+            if verified.result() != value
+                || verified.result_rep() != rep
+                || verified.semantic_digest() != parsed.semantic_digest
+            {
                 return Err("public derivation disagrees with Inscription".into());
             }
             Rule::Machine
         }
-        5 if replay_expression(proof)? == value => Rule::NativeAdd,
-        3 if super::public::replay(proof.get(32..).ok_or("missing source binding")?)? == value => {
+        5 if i128::from(replay_expression(proof)?) == value => Rule::NativeAdd,
+        3 => {
+            let verified =
+                super::public::replay_program(proof.get(32..).ok_or("missing source binding")?)?;
+            if verified.result() != value || verified.result_rep() != rep {
+                return Err("public derivation disagrees with Inscription".into());
+            }
             Rule::PublicProgram
         }
         _ => return Err("public derivation disagrees with Inscription".into()),
@@ -316,10 +384,11 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     if Sha256::digest(&bytes[..base + HEADER])[..] != footer[HEADER..] {
         return Err("Inscription digest mismatch".into());
     }
-    rule.check_image(&bytes[..len], windows, value, proof)?;
+    rule.check_image(&bytes[..len], windows, value, rep, proof)?;
     Ok(Claim {
         rule,
         value,
+        rep,
         windows,
         proof,
     })
@@ -340,7 +409,10 @@ pub fn verify(
         return Err("verification requires a regular executable file".into());
     }
     let bytes = read(file)?;
-    if bytes.len() >= FOOTER && bytes[bytes.len() - FOOTER + 11] == 4 {
+    if bytes.len() >= HOSTED_FOOTER
+        && &bytes[bytes.len() - HOSTED_FOOTER..bytes.len() - HOSTED_FOOTER + 8] == MAGIC
+        && bytes[bytes.len() - HOSTED_FOOTER + 11] == 4
+    {
         let (claim, steps) = super::credential::replay_read_discard(&bytes)?;
         let mut record = serde_json::json!({
             "outcome": "hosted-read-discard-verified",
@@ -368,7 +440,13 @@ pub fn verify(
         return Ok(record);
     }
     let claim = replay(&bytes)?;
-    let mut record = serde_json::json!({"outcome":format!("{}-verified",claim.rule.name()),"target":if claim.windows {"windows-x64"} else {"linux-x86-64"},"result":claim.value,"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))});
+    let mut record = serde_json::json!({
+        "outcome": format!("{}-verified", claim.rule.name()),
+        "target": if claim.windows { "windows-x64" } else { "linux-x86-64" },
+        "result": claim.value,
+        "representation": claim.rep.name(),
+        "artifact_sha256": format!("{:x}", Sha256::digest(&bytes))
+    });
     record["effect_scope"] = "closed-public-computation".into();
     if claim.rule == Rule::Machine {
         let parsed = parse_machine_proof(claim.proof)?;
@@ -430,7 +508,7 @@ pub fn verify(
             return Err("expression replay requires one source module".into());
         };
         match_source(program, &claim)?;
-        record["source_correspondence"] = "closed-u16-expression-v1".into();
+        record["source_correspondence"] = "closed-numeric-expression-v2".into();
     }
     Ok(record)
 }
@@ -446,7 +524,7 @@ fn match_source(program: &crate::parser::Program, claim: &Claim) -> Result<(), S
         || main.name.text != "main"
         || main.public
         || !main.parameters.is_empty()
-        || main.result.name.text != "u16"
+        || !matches!(main.result.name.text, "natural" | "integer")
         || main.result.borrow.is_some()
         || main.result.inner.is_some()
         || !main.effects.is_empty()
@@ -457,6 +535,24 @@ fn match_source(program: &crate::parser::Program, claim: &Claim) -> Result<(), S
     let Exit::Return(expr) = &main.body.exit else {
         return Err("source replay requires a public return expression".into());
     };
+    if claim.rule == Rule::Literal {
+        let val = match expr {
+            Expression::Atom(t) if t.kind == "number" => t.integer().map_err(|e| e.2.text)?,
+            Expression::Negate(_, inner) => match &**inner {
+                Expression::Atom(t) if t.kind == "number" => t
+                    .integer()
+                    .ok()
+                    .and_then(i128::checked_neg)
+                    .ok_or("invalid negative literal")?,
+                _ => return Err("source expression disagrees with literal evidence".into()),
+            },
+            _ => return Err("source expression disagrees with literal evidence".into()),
+        };
+        if val != claim.value {
+            return Err("source expression disagrees with executable evidence".into());
+        }
+        return Ok(());
+    }
     fn derive(expr: &Expression, out: &mut Vec<u8>) -> Result<(), String> {
         match expr {
             Expression::Atom(t) if t.kind == "number" => {
@@ -487,11 +583,11 @@ fn match_source(program: &crate::parser::Program, claim: &Claim) -> Result<(), S
     let mut tape = Vec::new();
     derive(expr, &mut tape)?;
     let matches = match claim.rule {
-        Rule::Literal => tape.len() == 3,
+        Rule::Literal => false,
         Rule::NativeAdd | Rule::Arithmetic => tape == claim.proof,
         Rule::PublicProgram | Rule::Machine => false,
     };
-    if !matches || replay_expression(&tape)? != claim.value {
+    if !matches || i128::from(replay_expression(&tape)?) != claim.value {
         return Err("source expression disagrees with executable evidence".into());
     }
     Ok(())
@@ -507,7 +603,7 @@ pub(crate) fn match_expression(
                 let [0, lo, hi, rest @ ..] = *tape else {
                     return Err("missing literal derivation".into());
                 };
-                if u16::from_le_bytes([*lo, *hi]) != *v {
+                if i128::from(u16::from_le_bytes([*lo, *hi])) != *v {
                     return Err("derivation literal differs from source".into());
                 }
                 *tape = rest;
@@ -576,7 +672,7 @@ pub(crate) fn replay_expression(mut proof: &[u8]) -> Result<u16, String> {
 
 #[cfg(test)]
 mod addition_tests {
-    use super::Rule;
+    use super::{IntRep, Rule};
 
     #[test]
     fn replay_checks_each_operand_and_section_capacity() {
@@ -588,19 +684,19 @@ mod addition_tests {
                 proof.extend([0, 1, 0, 1]);
             }
             assert!(Rule::NativeAdd
-                .check_image(&image, windows, 103, &proof)
+                .check_image(&image, windows, 103, IntRep::U8, &proof)
                 .is_ok());
             // Same sum and extent, different first two ADD operands.
             proof[4] = 0;
             proof[8] = 2;
             assert!(Rule::NativeAdd
-                .check_image(&image, windows, 103, &proof)
+                .check_image(&image, windows, 103, IntRep::U8, &proof)
                 .is_err());
             proof[4] = 1;
             proof[8] = 1;
             proof.extend([0, 0, 0, 1]);
             assert!(Rule::NativeAdd
-                .check_image(&image, windows, 103, &proof)
+                .check_image(&image, windows, 103, IntRep::U8, &proof)
                 .is_err());
         }
     }

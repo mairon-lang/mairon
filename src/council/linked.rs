@@ -160,7 +160,7 @@ fn elf_leaf(img: &Image) -> Result<usize> {
     Ok(offset)
 }
 
-pub(crate) fn inspect(image: &[u8], pe: bool, expected: u16) -> Result<usize> {
+pub(crate) fn inspect(image: &[u8], pe: bool, expected: i128) -> Result<usize> {
     let img = Image(image);
     let at = if pe { pe_leaf(&img)? } else { elf_leaf(&img)? };
     let body = img.bytes(at, 6)?;

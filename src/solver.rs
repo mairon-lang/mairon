@@ -1,4 +1,4 @@
-use crate::parser::Refinement;
+use crate::{check::native::NumFamily, parser::Refinement};
 use std::{
     env,
     io::Write,
@@ -6,8 +6,19 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub fn domain(ty: Option<&Refinement<'_>>, var: &str) -> String {
-    let mut formula = format!("(and (<= 0 {var}) (<= {var} 65535)");
+pub fn smt_int(value: i128) -> String {
+    if value < 0 {
+        format!("(- {})", value.unsigned_abs())
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn domain(family: NumFamily, ty: Option<&Refinement<'_>>, var: &str) -> String {
+    let mut formula = match family {
+        NumFamily::Natural => format!("(and (<= 0 {var})"),
+        NumFamily::Integer => String::from("(and true"),
+    };
     if let Some(ty) = ty {
         for (op, bound) in &ty.conditions {
             let symbol = match op.text {
@@ -19,7 +30,7 @@ pub fn domain(ty: Option<&Refinement<'_>>, var: &str) -> String {
                 ">=" => ">=",
                 _ => unreachable!("parser validates comparisons"),
             };
-            formula.push_str(&format!(" ({symbol} {var} {bound})"));
+            formula.push_str(&format!(" ({symbol} {var} {})", smt_int(*bound)));
         }
     }
     formula.push(')');
@@ -220,7 +231,7 @@ pub fn model(
     budget: &crate::budget::Verification,
     assertions: &str,
     names: &[&str],
-) -> Result<Option<Vec<u64>>, String> {
+) -> Result<Option<Vec<i128>>, String> {
     let mut script = crate::budget::smt(format_args!(
         "(set-logic QF_NIA)\n{assertions}\n(check-sat)\n"
     ))?;
@@ -244,12 +255,24 @@ pub fn model(
         if words.next() != Some("(") || words.next() != Some(*name) {
             return Err(invalid());
         }
-        values.push(
-            words
-                .next()
-                .and_then(|n| n.parse().ok())
-                .ok_or_else(invalid)?,
-        );
+        let val = match words.next() {
+            Some("(") => {
+                if words.next() != Some("-") {
+                    return Err(invalid());
+                }
+                let mag: i128 = words
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(invalid)?;
+                if words.next() != Some(")") {
+                    return Err(invalid());
+                }
+                mag.checked_neg().ok_or_else(invalid)?
+            }
+            Some(tok) => tok.parse().map_err(|_| invalid())?,
+            None => return Err(invalid()),
+        };
+        values.push(val);
         if words.next() != Some(")") {
             return Err(invalid());
         }

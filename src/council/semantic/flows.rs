@@ -135,7 +135,8 @@ fn trace(
             }
         };
         match &term.kind {
-            TermKind::Word(_) | TermKind::Bool(_) => (),
+            TermKind::Literal(_) | TermKind::Bool(_) => (),
+            TermKind::Negate(arg) | TermKind::Wrap(arg) => work.push(Dependency::Expression(arg)),
             TermKind::Read(local) | TermKind::Borrow(local, _) => {
                 work.push(Dependency::Local(local.declaration.name.offset))
             }
@@ -143,7 +144,6 @@ fn trace(
                 origins.external = true;
                 work.push(Dependency::Expression(arg));
             }
-            TermKind::Wrap(arg) => work.push(Dependency::Expression(arg)),
             TermKind::Compare(_, left, right) | TermKind::Arithmetic(_, left, right) => {
                 work.extend([Dependency::Expression(left), Dependency::Expression(right)]);
             }
@@ -176,18 +176,19 @@ mod tests {
     #[test]
     fn checks_argument_and_external_origins_through_calls_and_guards() {
         let text = "
-            function choose(s:UnseenSource<u16>, flag:bool) -> Unseen<u16> {
+            type SecretWord = natural where itself <= 65535
+            function choose(s:UnseenSource<SecretWord>, flag:bool) -> Unseen<natural> {
                 bind credential to UnseenSource.read(s)
                 if flag { return credential } else { return Unseen(0) }
             }
-            function ignore(s:UnseenSource<u16>) -> u16 {
+            function ignore(s:UnseenSource<SecretWord>) -> natural {
                 bind ignored to choose(s, true)
                 return 7
             }
-            function relay(s:UnseenSource<u16>) -> Unseen<u16> {
+            function relay(s:UnseenSource<SecretWord>) -> Unseen<natural> {
                 return choose(s, true)
             }
-            function probe(permit:show FileRead) -> u16 ! {Disk} {
+            function probe(permit:show FileRead) -> natural ! {Disk} {
                 if bind handle to Disk.open(permit) {
                     Disk.close(handle)
                     return 7
@@ -230,9 +231,10 @@ mod tests {
         // This fixture tests the provenance relation. Normal admission checks
         // the trusted source snapshot before using the replay.
         let text = "
-            type Positive = u16 where itself > 0
-            function assume(x:u16) -> Positive ! {Shadow} { shadow { return x } }
-            function relay() -> u16 ! {Shadow} { return assume(1) }";
+            type Word = natural where itself <= 65535
+            type Positive = natural where itself > 0 && itself <= 65535
+            function assume(x:Word) -> Positive ! {Shadow} { shadow { return x } }
+            function relay() -> natural ! {Shadow} { return assume(1) }";
         let parsed = [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
         let imports = [HashMap::new()];
         let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();

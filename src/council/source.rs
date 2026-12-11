@@ -1,24 +1,28 @@
 //! Reconstruct a project's public semantic program directly from parsed
 //! source. Declaration offsets bind each use to its lexical declaration.
 use crate::check::native::{
-    Arithmetic, Block, CallKind, Comparison, Exit, Expr, Function, Module, Scalar, Signature,
-    WordRefinement,
+    Arithmetic, Block, CallKind, Comparison, Exit, Expr, Function, Module, NumFamily,
+    NumRefinement, Scalar, Signature,
 };
 use crate::parser;
 use std::collections::{HashMap, HashSet};
 type Result<T> = std::result::Result<T, String>;
 
-fn signature(ty: &parser::SignatureType, refinements: &HashMap<&str, usize>) -> Result<Signature> {
+fn signature(
+    ty: &parser::SignatureType,
+    refinements: &HashMap<&str, (NumFamily, usize)>,
+) -> Result<Signature> {
     if ty.inner.is_some() || ty.borrow.is_some() {
         return Err("unsupported source parameter or return type".into());
     }
     match ty.name.text {
         "bool" => Ok(Signature::Bool),
-        "u16" => Ok(Signature::Word),
+        "natural" => Ok(Signature::Num(NumFamily::Natural)),
+        "integer" => Ok(Signature::Num(NumFamily::Integer)),
         name => refinements
             .get(name)
             .copied()
-            .map(Signature::RefinedWord)
+            .map(|(f, id)| Signature::Refined(f, id))
             .ok_or_else(|| "unsupported public source type".into()),
     }
 }
@@ -42,12 +46,18 @@ impl<'a> Names<'a, '_> {
     fn expr(&self, e: &parser::Expression<'a>) -> Result<Expr> {
         use parser::Expression::*;
         Ok(match e {
-            Atom(t) if t.kind == "number" => Expr::Constant(
-                t.integer()
-                    .ok()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .ok_or("invalid source word")?,
-            ),
+            Atom(t) if t.kind == "number" => {
+                Expr::Constant(t.integer().map_err(|_| "invalid source literal")?)
+            }
+            Negate(_, inner) => match &**inner {
+                Atom(t) if t.kind == "number" => Expr::Constant(
+                    t.integer()
+                        .ok()
+                        .and_then(i128::checked_neg)
+                        .ok_or("invalid negative source literal")?,
+                ),
+                _ => Expr::Negate(Box::new(self.expr(inner)?)),
+            },
             Atom(t) if t.boolean() => Expr::Bool(t.text == "true"),
             Atom(t) => Expr::Local(*self.locals.get(t.text).ok_or("unresolved source local")?),
             Binary(op, a, b) => {
@@ -170,8 +180,12 @@ pub(super) fn check(
         let refinements = p
             .types
             .iter()
-            .map(|t| (t.name.text, t.name.offset))
-            .collect::<HashMap<_, _>>();
+            .map(|t| {
+                let f = NumFamily::from_name(t.base.text)
+                    .ok_or_else(|| "unsupported source refinement base".to_owned())?;
+                Ok((t.name.text, (f, t.name.offset)))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
         let mut names = Names {
             imports: aliases,
             exports: &exports,
@@ -208,7 +222,7 @@ pub(super) fn check(
     let refinements = programs
         .iter()
         .enumerate()
-        .flat_map(|(i, p)| p.types.iter().map(move |ty| WordRefinement::lower(i, ty)))
+        .flat_map(|(i, p)| p.types.iter().map(move |ty| NumRefinement::lower(i, ty)))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| e.2.text)?;
     let modules = imports.iter().map(Module::resolved).collect::<Vec<_>>();
@@ -233,15 +247,27 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
     let [(input, ty)] = main.parameters.as_slice() else {
         return Err("hosted source replay requires one credential capability".into());
     };
+    let inner_name = ty
+        .inner
+        .map(|t| t.text)
+        .ok_or("hosted source requires bounded UnseenSource refinement")?;
+    let source_refinement = module
+        .types
+        .iter()
+        .find(|t| t.name.text == inner_name)
+        .ok_or("hosted source UnseenSource refinement not found")?;
+    let source_domain = super::interval::domain(source_refinement)
+        .ok_or("hosted source UnseenSource refinement must be finite and inhabited")?;
     if !module.imports.is_empty()
         || !module.resources.is_empty()
-        || !module.types.is_empty()
+        || module.types.len() != 1
+        || source_domain.family != NumFamily::Natural
+        || !source_domain.range.bounds().fits_u16()
         || main.name.text != "main"
         || !main.effects.is_empty()
         || ty.name.text != "UnseenSource"
-        || ty.inner.is_none_or(|t| t.text != "u16")
         || ty.borrow.is_some()
-        || main.result.name.text != "u16"
+        || main.result.name.text != "natural"
         || main.result.borrow.is_some()
         || main.result.inner.is_some()
     {
@@ -260,7 +286,7 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
         return Err("hosted source acquisition must consume the entry capability".into());
     }
     if !matches!(&main.body.exit, parser::Exit::Return(Expression::Atom(t)) if
-        t.kind == "number" && t.integer().ok() == Some(u64::from(result)))
+        t.kind == "number" && t.integer().ok() == Some(i128::from(result)))
     {
         return Err("hosted source disagrees with the public result".into());
     }
@@ -271,7 +297,7 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
                 if t.kind == "number"
                     && t.integer().ok().is_some_and(|n| u16::try_from(n).is_ok()) =>
             {
-                Some(Scalar::Word)
+                Some(Scalar::Num(NumFamily::Natural))
             }
             Expression::Atom(t) if t.boolean() => Some(Scalar::Bool),
             _ => None,
@@ -319,7 +345,7 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
     if !declared.insert(live) {
         return Err("duplicate hosted source binding".into());
     }
-    let mut ty = Scalar::Word;
+    let mut ty = Scalar::Num(NumFamily::Natural);
     let mut evidence = steps.iter();
     for stmt in rest {
         let Statement::Bind { name, value, .. } = stmt else {
@@ -347,8 +373,8 @@ mod tests {
         let parse =
             |text| crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap();
         let mut programs = [
-            parse("import helper function main()->u16{return helper.value()}"),
-            parse("function value()->u16{return 7}"),
+            parse("import helper function main()->natural{return helper.value()}"),
+            parse("function value()->natural{return 7}"),
         ];
         let imports = [
             std::collections::HashMap::from([("helper".into(), 1)]),

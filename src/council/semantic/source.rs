@@ -16,7 +16,8 @@ use std::collections::HashSet;
 pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<()> {
     for source in programs {
         let mut names = HashSet::from([
-            "u16",
+            "natural",
+            "integer",
             "bool",
             "Unseen",
             "UnseenSource",
@@ -116,13 +117,15 @@ fn project_error(message: &str) -> Diagnostic {
 fn type_matches(ty: Type<'_>, source: SignatureType<'_>) -> bool {
     let name = source.name.text;
     match (ty, source.borrow, source.inner.map(|inner| inner.text)) {
-        (Type::Integer(None), None, None) => name == "u16",
-        (Type::Integer(Some(r)), None, None) => r.name.text == name,
+        (Type::Num(family, None), None, None) => name == family.name(),
+        (Type::Num(_, Some(r)), None, None) => r.name.text == name,
         (Type::Bool, None, None) => name == "bool",
-        (Type::Secret, None, Some("u16")) | (Type::SecretBool, None, Some("bool")) => {
-            name == "Unseen"
+        (Type::Secret(family, None), None, Some(inner)) => {
+            name == "Unseen" && inner == family.name()
         }
-        (Type::Resource(r), None, Some("u16")) => name == "UnseenSource" && r == UNSEEN_WORD_SOURCE,
+        (Type::Secret(_, Some(r)), None, Some(inner)) => name == "Unseen" && inner == r.name.text,
+        (Type::SecretBool, None, Some("bool")) => name == "Unseen",
+        (Type::Resource(r), None, Some(_)) => name == "UnseenSource" && r == UNSEEN_WORD_SOURCE,
         (Type::Resource(r), None, None) => r != UNSEEN_WORD_SOURCE && r.name == name,
         (Type::Reference(r, actual), Some(expected), None) => actual == expected && r.name == name,
         _ => false,
@@ -259,8 +262,13 @@ impl SourceMatch<'_, '_> {
             "expression location differs from admitted source",
         )?;
         match (&ir.kind, source) {
-            (TermKind::Word(value), Expression::Atom(word))
-                if word.kind == "number" && word.integer()? == u64::from(*value) => {}
+            (TermKind::Literal(value), Expression::Atom(word))
+                if word.kind == "number" && word.integer()? == *value => {}
+            (TermKind::Literal(value), Expression::Negate(_, inner)) if matches!(&**inner, Expression::Atom(word) if word.kind == "number" && word.integer().ok().and_then(i128::checked_neg) == Some(*value)) =>
+                {}
+            (TermKind::Negate(inner), Expression::Negate(_, operand)) => {
+                self.term(inner, operand, module, function)?
+            }
             (TermKind::Bool(value), Expression::Atom(flag))
                 if flag.boolean() && (flag.text == "true") == *value => {}
             (TermKind::Read(local), Expression::Atom(name))

@@ -447,16 +447,21 @@ fn build_machine(
     use crate::council::inscription::Rule;
     let admitted = crate::council::public::admit(native)?;
     let result = admitted.result();
+    let result_rep = admitted.result_rep();
     let ir = shaper::Functions::lower(&admitted)?;
     let computed = ir.closed_result()?;
     if let Some(expr) = native.entry_expression() {
         if let check::native::Expr::Constant(n) = expr {
-            let word = crate::council::check_word(*n, &shaper::load_public_result(computed))?;
+            let word = crate::council::check_word_with_rep(
+                *n,
+                result_rep,
+                &shaper::load_public_result(computed, result_rep),
+            )?;
             return publish_public(
                 &word,
                 &[],
                 Rule::Literal,
-                &shaper::image::literal(computed, cfg!(windows)),
+                &shaper::image::literal(computed, result_rep, cfg!(windows)),
                 output,
             );
         }
@@ -469,8 +474,12 @@ fn build_machine(
                 proof.push(1);
             }
             crate::council::inscription::match_expression(expr, &proof)?;
-            let expected = crate::council::inscription::replay_expression(&proof)?;
-            let word = crate::council::check_word(expected, &shaper::load_public_result(computed))?;
+            let expected = i128::from(crate::council::inscription::replay_expression(&proof)?);
+            let word = crate::council::check_word_with_rep(
+                expected,
+                result_rep,
+                &shaper::load_public_result(computed, result_rep),
+            )?;
             return publish_public(
                 &word,
                 &proof,
@@ -480,11 +489,15 @@ fn build_machine(
             );
         }
     }
-    let word = crate::council::check_word(result, &shaper::load_public_result(computed))?;
+    let word = crate::council::check_word_with_rep(
+        result,
+        result_rep,
+        &shaper::load_public_result(computed, result_rep),
+    )?;
     let (rule, image, proof, fallback) = match ir.compile(cfg!(windows)) {
         Ok(compiled) => (
             Rule::Machine,
-            shaper::image::public_leaf(&compiled.code, cfg!(windows)),
+            shaper::image::public_leaf(&compiled.code, result_rep.signed(), cfg!(windows)),
             crate::council::inscription::encode_machine_proof(
                 native.source_digest(),
                 admitted.semantic_digest(),
@@ -503,7 +516,7 @@ fn build_machine(
             // pure closed program. The literal is Council's result.
             (
                 Rule::PublicProgram,
-                shaper::image::literal(result, cfg!(windows)),
+                shaper::image::literal(result, result_rep, cfg!(windows)),
                 [native.source_digest().as_slice(), admitted.subject()].concat(),
                 Some(serde_json::json!({"category":category,"reason":reason})),
             )
@@ -650,14 +663,14 @@ mod tests {
             std::env::temp_dir().join(format!("forge-source-snapshot-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("main.mai");
-        fs::write(&path, "function main() -> u16 { return 7 }").unwrap();
+        fs::write(&path, "function main() -> natural { return 7 }").unwrap();
         let source = Source::read(path.canonicalize().unwrap(), 0).unwrap();
         let programs = [source.parse().unwrap_or_else(|e| panic!("{e}"))];
         let imports = [HashMap::new()];
         let digest = project_digest(std::slice::from_ref(&source), &imports);
         let admitted = AdmittedProject::new(&programs, &imports, &[false], digest).unwrap();
         let verified = check::check(&admitted).unwrap();
-        fs::write(&path, "function main() -> u16 { return 19 }").unwrap();
+        fs::write(&path, "function main() -> natural { return 19 }").unwrap();
         let output = dir.join(format!("snapshot{}", std::env::consts::EXE_SUFFIX));
         let native = verified.native().unwrap();
         assert_eq!(native.source_digest(), &digest);
@@ -667,23 +680,26 @@ mod tests {
             any(windows, target_os = "linux")
         )) {
             assert_eq!(record["validation_boundary"], "x86-64-literal-program");
-            let word = crate::council::check_literal_entry(&native, &shaper::load_public_result(7))
-                .unwrap();
+            let word = crate::council::check_literal_entry(
+                &native,
+                &shaper::load_public_result(7, check::native::IntRep::U8),
+            )
+            .unwrap();
             let mut image = fs::read(&output).unwrap();
             let at = crate::council::linked::check(&image, &word).unwrap();
             let claim = crate::council::inscription::replay(&image).unwrap();
             assert_eq!(claim.value, 7);
             assert_eq!(claim.windows, cfg!(windows));
             let end = image.len();
-            assert!(crate::council::inscription::replay(&image[..end - 56]).is_err());
-            for index in [0, at, at + 5, end - 56, end - 1] {
+            assert!(crate::council::inscription::replay(&image[..end - 64]).is_err());
+            for index in [0, at, at + 5, end - 64, end - 1] {
                 image[index] ^= 1;
                 assert!(crate::council::inscription::replay(&image).is_err());
                 image[index] ^= 1;
             }
             // Even with a fresh digest, the literal claim must match the leaf.
             let mut altered = image.clone();
-            altered[end - 42] ^= 1;
+            altered[end - 48] ^= 1;
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(&altered[..end - 32]);
             altered[end - 32..].copy_from_slice(&digest);
@@ -702,13 +718,13 @@ mod tests {
         {
             // Rule 6 carries the digest. Replacing the source path after checking
             // must change neither the embedded identity nor the lowered value.
-            fs::write(&path, "function main() -> u16 { bind x to 7 return 7 }").unwrap();
+            fs::write(&path, "function main() -> natural { bind x to 7 return 7 }").unwrap();
             let source = Source::read(path.canonicalize().unwrap(), 0).unwrap();
             let programs = [source.parse().unwrap_or_else(|e| panic!("{e}"))];
             let digest = project_digest(std::slice::from_ref(&source), &imports);
             let admitted = AdmittedProject::new(&programs, &imports, &[false], digest).unwrap();
             let verified = check::check(&admitted).unwrap();
-            fs::write(&path, "function main() -> u16 { bind x to 8 return 8 }").unwrap();
+            fs::write(&path, "function main() -> natural { bind x to 8 return 8 }").unwrap();
             let distinct = dir.join(format!("bound{}", std::env::consts::EXE_SUFFIX));
             build_native(&verified.native().unwrap(), &distinct).unwrap();
             let bytes = fs::read(&distinct).unwrap();

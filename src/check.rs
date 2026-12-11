@@ -8,10 +8,10 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
-// A missing refinement represents the complete primitive u16 domain.
+// A missing refinement represents the complete primitive natural or integer family.
 type Domain<'a> = Option<&'a Refinement<'a>>;
 pub(crate) const UNSEEN_WORD_SOURCE: Resource<'static> = Resource {
-    name: "UnseenSource<u16>",
+    name: "UnseenSource",
     declaration: None,
 };
 pub(crate) const FILE_READ: Resource<'static> = Resource {
@@ -31,18 +31,23 @@ pub(crate) struct Resource<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Type<'a> {
-    Integer(Domain<'a>),
+    Num(native::NumFamily, Domain<'a>),
     Bool,
     SecretBool,
-    Secret,
+    Secret(native::NumFamily, Domain<'a>),
 
     Resource(Resource<'a>),
     Reference(Resource<'a>, BorrowKind),
 }
 
-fn failure(domain: Domain<'_>, value: u64) -> Option<String> {
-    if value > u16::MAX.into() {
-        return Some(format!("{value} is outside u16 (0..=65535)"));
+fn failure(family: native::NumFamily, domain: Domain<'_>, value: i128) -> Option<String> {
+    if family == native::NumFamily::Natural && value < 0 {
+        return Some(format!("{value} is negative and outside natural"));
+    }
+    if native::IntRep::for_bounds(native::Bounds::singleton(value)).is_none() {
+        return Some(format!(
+            "{value} exceeds supported 64-bit native integer representation"
+        ));
     }
     for (op, bound) in &domain?.conditions {
         let holds = match op.text {
@@ -61,21 +66,35 @@ fn failure(domain: Domain<'_>, value: u64) -> Option<String> {
     None
 }
 
-// A conjunction of comparisons against constants defines an interval minus holes.
-fn inhabited(ty: &Refinement<'_>) -> bool {
-    let mut lower = 0u128;
-    let mut end = u128::from(u16::MAX) + 1;
+// A conjunction of comparisons against constants defines an interval (possibly
+// half-bounded or unbounded) minus finitely many excluded holes.
+fn inhabited(family: native::NumFamily, ty: &Refinement<'_>) -> bool {
+    let mut lower: Option<i128> = match family {
+        native::NumFamily::Natural => Some(0),
+        native::NumFamily::Integer => None,
+    };
+    let mut upper: Option<i128> = None;
     let mut excluded = HashSet::new();
     for (op, bound) in &ty.conditions {
-        let n = u128::from(*bound);
+        let n = *bound;
         match op.text {
-            ">=" => lower = lower.max(n),
-            ">" => lower = lower.max(n + 1),
-            "<" => end = end.min(n),
-            "<=" => end = end.min(n + 1),
+            ">=" => lower = Some(lower.map_or(n, |l| l.max(n))),
+            ">" => {
+                let Some(n1) = n.checked_add(1) else {
+                    return false;
+                };
+                lower = Some(lower.map_or(n1, |l| l.max(n1)));
+            }
+            "<=" => upper = Some(upper.map_or(n, |u| u.min(n))),
+            "<" => {
+                let Some(n1) = n.checked_sub(1) else {
+                    return false;
+                };
+                upper = Some(upper.map_or(n1, |u| u.min(n1)));
+            }
             "==" => {
-                lower = lower.max(n);
-                end = end.min(n + 1);
+                lower = Some(lower.map_or(n, |l| l.max(n)));
+                upper = Some(upper.map_or(n, |u| u.min(n)));
             }
             "!=" => {
                 excluded.insert(n);
@@ -83,12 +102,20 @@ fn inhabited(ty: &Refinement<'_>) -> bool {
             _ => unreachable!("parser validates comparisons"),
         }
     }
-    lower < end
-        && end - lower
-            > excluded
+    match (lower, upper) {
+        (Some(lo), Some(hi)) => {
+            if lo > hi {
+                return false;
+            }
+            let count = excluded
                 .into_iter()
-                .filter(|n| (lower..end).contains(n))
-                .count() as u128
+                .filter(|n| (lo..=hi).contains(n))
+                .count() as u128;
+            let span = (hi - lo) as u128;
+            span >= count
+        }
+        _ => true, // Unbounded above or below with finitely many exclusions is inhabited.
+    }
 }
 mod evidence;
 pub(crate) use evidence::verify_call_record;
@@ -189,21 +216,38 @@ pub fn check<'a>(
         }
     }
     let typed = typed::TypedProject::resolve(programs, imports, project.source_digest())?;
+    let numeric = crate::council::semantic::numeric::check(&typed)?;
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
-    let checker = Checker { typed: &typed };
-    for function in &typed.functions {
+    let checker = Checker {
+        typed: &typed,
+        inferred_returns: numeric.inferred_returns(),
+    };
+    let mut order: Vec<_> = typed.functions.iter().collect();
+    order.sort_unstable_by_key(|f| std::cmp::Reverse(typed.bounds[&f.contract.name.offset].0));
+    for function in order {
         let mut state = State {
             budget: budget.clone(),
             ..State::default()
         };
         for &(declaration, _) in &function.contract.parameters {
-            let value = state.fresh(declaration.name, declaration.ty);
+            if let Type::Num(_, domain) | Type::Secret(_, domain) = declaration.ty {
+                if domain.and_then(crate::council::interval::domain).is_none() {
+                    return Err(declaration.name.property(
+                        "F1105",
+                        "bounds",
+                        format!(
+                            "parameter '{}' requires finite mathematical bounds within supported 64-bit representation",
+                            declaration.name.text
+                        ),
+                    ));
+                }
+            }
+            let value = state.fresh(declaration.name, declaration.ty, None);
             state.bind(declaration, value)?;
         }
         checker.block(&function.contract, &function.body, state)?;
     }
     crate::council::semantic::replay(&typed, project, &trusted)?;
-    let numeric = crate::council::semantic::numeric::check(&typed)?;
     let flows = flow::summaries(&typed);
     crate::council::semantic::verify_flows(&typed, &flows)?;
     Ok(VerifiedProject {
@@ -373,7 +417,8 @@ fn collect<'a>(
     imports: &'a HashMap<String, usize>,
 ) -> Result<Module<'a>, Diagnostic> {
     let mut types = HashMap::from([
-        ("u16", Type::Integer(None)),
+        ("natural", Type::Num(native::NumFamily::Natural, None)),
+        ("integer", Type::Num(native::NumFamily::Integer, None)),
         ("bool", Type::Bool),
         (FILE_HANDLE.name, Type::Resource(FILE_HANDLE)),
         (FILE_READ.name, Type::Resource(FILE_READ)),
@@ -399,18 +444,23 @@ fn collect<'a>(
         if matches!(ty.name.text, "Unseen" | "UnseenSource") {
             return Err(ty.name.error("reserved secret type name"));
         }
-        if ty.base.text != "u16" {
-            return Err(ty.base.error("only u16 refinement bases are supported"));
-        }
-        if !inhabited(ty) {
+        let Some(family) = native::NumFamily::from_name(ty.base.text) else {
+            return Err(ty
+                .base
+                .error("refinement base must be 'natural' or 'integer'"));
+        };
+        if !inhabited(family, ty) {
             return Err(ty.name.property(
                 "F1101",
                 "refinement",
-                "empty refinement: no u16 satisfies these conditions",
+                format!(
+                    "empty refinement: no {} satisfies these conditions",
+                    family.name()
+                ),
             ));
         }
         if types
-            .insert(ty.name.text, Type::Integer(Some(ty)))
+            .insert(ty.name.text, Type::Num(family, Some(ty)))
             .is_some()
         {
             return Err(ty.name.error("duplicate type"));
@@ -437,10 +487,10 @@ fn collect<'a>(
 
 #[derive(Clone)]
 enum Value<'a> {
-    Integer(String),
+    Num(native::NumFamily, String),
     Bool(String),
     SecretBool,
-    Secret,
+    Secret(native::NumFamily),
     Resource(Resource<'a>),
     Reference(Resource<'a>, BorrowKind),
 }
@@ -454,15 +504,20 @@ enum Ownership {
 
 impl Type<'_> {
     fn protected(self) -> bool {
-        matches!(self, Self::Secret | Self::SecretBool)
+        matches!(self, Self::Secret(..) | Self::SecretBool)
+    }
+
+    fn num_family(self) -> Option<native::NumFamily> {
+        match self {
+            Self::Num(f, _) | Self::Secret(f, _) => Some(f),
+            _ => None,
+        }
     }
 
     fn ownership(self) -> Ownership {
         match self {
-            Self::Integer(_) | Self::Bool | Self::Reference(_, BorrowKind::Shared) => {
-                Ownership::Copy
-            }
-            Self::Reference(_, BorrowKind::Exclusive) | Self::Secret | Self::SecretBool => {
+            Self::Num(..) | Self::Bool | Self::Reference(_, BorrowKind::Shared) => Ownership::Copy,
+            Self::Reference(_, BorrowKind::Exclusive) | Self::Secret(..) | Self::SecretBool => {
                 Ownership::Affine
             }
             Self::Resource(_) => Ownership::Linear,
@@ -476,15 +531,16 @@ impl Type<'_> {
         spelling: SignatureType<'_>,
     ) -> Diagnostic {
         let (code, category) = match (self, expected) {
-            (Self::Integer(_), Type::Integer(_)) => ("F1104", "refinement"),
-            (Self::Secret | Self::SecretBool, _) | (_, Type::Secret | Type::SecretBool) => {
+            (Self::Num(a, _), Type::Num(b, _)) if *a == b => ("F1104", "refinement"),
+            (Self::Num(..), Type::Num(..)) => ("F1104", "type"),
+            (Self::Secret(..) | Self::SecretBool, _) | (_, Type::Secret(..) | Type::SecretBool) => {
                 ("F1302", "confidentiality")
             }
             _ => ("F1203", "ownership"),
         };
         let actual = match self {
-            Self::Integer(_) => "u16".into(),
-            Self::Secret => "Unseen<u16>".into(),
+            Self::Num(f, _) => f.name().into(),
+            Self::Secret(f, _) => format!("Unseen<{}>", f.name()),
             Self::Bool => "bool".into(),
             Self::SecretBool => "Unseen<bool>".into(),
             Self::Resource(r) => r.name.into(),
@@ -496,16 +552,20 @@ impl Type<'_> {
     }
     fn base_mismatch(self, ty: Type<'_>) -> Option<String> {
         match (self, ty) {
-            (Type::Secret, Type::Secret)
-            | (Type::Bool, Type::Bool)
-            | (Type::SecretBool, Type::SecretBool) => None,
-            (Type::SecretBool, Type::Secret) | (Type::Secret, Type::SecretBool) => {
+            (Type::Secret(a, _), Type::Secret(b, _)) if a == b => None,
+            (Type::Secret(a, _), Type::Secret(b, _)) => Some(format!(
+                "protected '{}' cannot be used as protected '{}'",
+                a.name(),
+                b.name()
+            )),
+            (Type::Bool, Type::Bool) | (Type::SecretBool, Type::SecretBool) => None,
+            (Type::SecretBool, Type::Secret(..)) | (Type::Secret(..), Type::SecretBool) => {
                 Some("protected scalar types differ".into())
             }
-            (Type::Secret | Type::SecretBool, _) => {
+            (Type::Secret(..) | Type::SecretBool, _) => {
                 Some("secret value cannot become a public value".into())
             }
-            (_, Type::Secret | Type::SecretBool) => Some(
+            (_, Type::Secret(..) | Type::SecretBool) => Some(
                 "expected a secret value, use Unseen(value) with the matching public scalar type"
                     .into(),
             ),
@@ -517,7 +577,7 @@ impl Type<'_> {
                 Some(format!("expected an exclusive reference to '{}'", b.name))
             }
             (Type::Reference(a, _), _) => Some(format!(
-                "a reference to '{}' cannot transfer ownership or produce an integer",
+                "a reference to '{}' cannot transfer ownership or produce a number",
                 a.name
             )),
             (Type::Resource(a), Type::Resource(b)) if a == b => None,
@@ -525,14 +585,18 @@ impl Type<'_> {
                 "resource type '{}' differs from '{}'",
                 a.name, b.name
             )),
-            (Type::Resource(a), Type::Integer(_)) => Some(format!(
-                "resource '{}' cannot be used as an integer",
-                a.name
-            )),
-            (Type::Integer(_), Type::Resource(b)) => {
-                Some(format!("an integer cannot produce resource '{}'", b.name))
+            (Type::Resource(a), Type::Num(..)) => {
+                Some(format!("resource '{}' cannot be used as a number", a.name))
             }
-            (Type::Integer(_), Type::Integer(_)) => None,
+            (Type::Num(..), Type::Resource(b)) => {
+                Some(format!("a number cannot produce resource '{}'", b.name))
+            }
+            (Type::Num(a, _), Type::Num(b, _)) if a == b => None,
+            (Type::Num(a, _), Type::Num(b, _)) => Some(format!(
+                "cannot mix '{}' and '{}' without explicit conversion",
+                a.name(),
+                b.name()
+            )),
             (Type::Bool, _) | (_, Type::Bool) => Some(
                 "bool requires a Boolean value; implicit scalar conversions are unsupported".into(),
             ),
@@ -542,23 +606,23 @@ impl Type<'_> {
 impl<'a> Value<'a> {
     fn base_type(&self) -> Type<'a> {
         match self {
-            Self::Integer(_) => Type::Integer(None),
+            Self::Num(f, _) => Type::Num(*f, None),
             Self::Resource(r) => Type::Resource(*r),
             Self::Reference(r, k) => Type::Reference(*r, *k),
-            Self::Secret => Type::Secret,
+            Self::Secret(f) => Type::Secret(*f, None),
             Self::Bool(_) => Type::Bool,
             Self::SecretBool => Type::SecretBool,
         }
     }
-    fn integer(&self, t: Token<'_>) -> Result<&str, Diagnostic> {
+    fn number(&self, t: Token<'_>) -> Result<(native::NumFamily, &str), Diagnostic> {
         match self {
-            Self::Integer(term) => Ok(term),
-            Self::Secret => Err(t.property(
+            Self::Num(f, term) => Ok((*f, term)),
+            Self::Secret(..) => Err(t.property(
                 "F1301",
                 "confidentiality",
                 "secret values cannot be used in arithmetic",
             )),
-            _ => Err(t.error("arithmetic requires an integer")),
+            _ => Err(t.error("arithmetic requires a whole number")),
         }
     }
 }
@@ -581,10 +645,15 @@ struct State<'a> {
 }
 
 impl<'a> State<'a> {
-    fn fresh(&mut self, site: Token<'_>, ty: Type<'a>) -> Value<'a> {
+    fn fresh(
+        &mut self,
+        site: Token<'_>,
+        ty: Type<'a>,
+        inferred: Option<native::Bounds>,
+    ) -> Value<'a> {
         match ty {
             Type::Resource(name) => Value::Resource(name),
-            Type::Secret => Value::Secret,
+            Type::Secret(family, _) => Value::Secret(family),
             Type::SecretBool => Value::SecretBool,
             Type::Bool => {
                 let var = format!("v{}", site.offset);
@@ -593,13 +662,35 @@ impl<'a> State<'a> {
                 Value::Bool(var)
             }
             Type::Reference(name, kind) => Value::Reference(name, kind),
-            Type::Integer(domain) => {
+            Type::Num(family, domain) => {
                 let var = format!("v{}", site.offset);
                 self.facts.push_str(&format!(
                     "(declare-const {var} Int)\n(assert {})\n",
-                    solver::domain(domain, &var)
+                    solver::domain(family, domain, &var)
                 ));
-                Value::Integer(var)
+                if let Some(b) = inferred {
+                    self.facts.push_str(&format!(
+                        "(assert (and (<= {} {var}) (<= {var} {})))\n",
+                        solver::smt_int(b.lo),
+                        solver::smt_int(b.hi)
+                    ));
+                } else if domain.is_none() {
+                    // Callee already verified its return fits supported 64-bit representation.
+                    match family {
+                        native::NumFamily::Natural => {
+                            self.facts
+                                .push_str(&format!("(assert (<= {var} {}))\n", u64::MAX));
+                        }
+                        native::NumFamily::Integer => {
+                            self.facts.push_str(&format!(
+                                "(assert (and (<= {} {var}) (<= {var} {})))\n",
+                                solver::smt_int(i128::from(i64::MIN)),
+                                u64::MAX
+                            ));
+                        }
+                    }
+                }
+                Value::Num(family, var)
             }
         }
     }
@@ -677,10 +768,10 @@ impl<'a> State<'a> {
             Type::Reference(_, BorrowKind::Shared) => {
                 return Err(site.error("a shared reference cannot grant exclusive access"))
             }
-            Type::Integer(_) | Type::Bool => {
+            Type::Num(..) | Type::Bool => {
                 return Err(site.error("borrowing currently requires a linear resource"))
             }
-            Type::Secret | Type::SecretBool => {
+            Type::Secret(..) | Type::SecretBool => {
                 return Err(site.error("secret values cannot be borrowed in this prototype"))
             }
         };
@@ -712,15 +803,28 @@ impl<'a> State<'a> {
             return Ok(Some(reason));
         }
         match (value, ty) {
-            (Value::Integer(term), Type::Integer(domain)) => {
+            (Value::Num(actual_family, term), Type::Num(expected_family, domain))
+                if *actual_family == expected_family =>
+            {
                 if t.kind == "number" && self.facts.is_empty() {
                     // With no path assumptions, the singleton literal domain is exact.
-                    return Ok(failure(domain, t.integer()?));
+                    return Ok(failure(expected_family, domain, t.integer()?));
                 }
+                let domain_formula = solver::domain(expected_family, domain, "x");
+                let rep_bounds = match expected_family {
+                    native::NumFamily::Natural => {
+                        format!("(and (<= 0 x) (<= x {}))", u64::MAX)
+                    }
+                    native::NumFamily::Integer => format!(
+                        "(or (and (<= {} x) (<= x {})) (and (<= 0 x) (<= x {})))",
+                        solver::smt_int(i128::from(i64::MIN)),
+                        i64::MAX,
+                        u64::MAX
+                    ),
+                };
                 let query = crate::budget::smt(format_args!(
-                    "{}(define-fun x () Int {term})\n(assert (not {}))",
+                    "{}(define-fun x () Int {term})\n(assert (not (and {domain_formula} {rep_bounds})))",
                     self.facts,
-                    solver::domain(domain, "x")
                 ))
                 .map_err(|e| t.property("F1502", "resource-limit", e))?;
                 let Some(model) = solver::model(&self.budget, &query, &["x"])
@@ -729,7 +833,7 @@ impl<'a> State<'a> {
                     return Ok(None);
                 };
                 let n = model[0];
-                let reason = failure(domain, n)
+                let reason = failure(expected_family, domain, n)
                     .ok_or_else(|| t.error("Z3 returned an inconsistent counterexample"))?;
                 Ok(Some(if t.kind == "number" {
                     reason
@@ -746,6 +850,7 @@ impl<'a> Expression<'a> {
     pub(crate) fn site(&self) -> Token<'a> {
         match self {
             Self::Atom(t)
+            | Self::Negate(t, _)
             | Self::Borrow(t, _)
             | Self::Binary(t, ..)
             | Self::Acquire(t, _)
@@ -766,8 +871,21 @@ impl<'a> Module<'a> {
             if ty.borrow.is_some() {
                 return Err(ty.name.error("UnseenSource must be owned"));
             }
-            if !ty.inner.is_some_and(|t| t.text == "u16") {
-                return Err(ty.name.error("UnseenSource currently supports only u16"));
+            let inner = ty.inner.ok_or_else(|| {
+                ty.name
+                    .error("UnseenSource requires a bounded type parameter")
+            })?;
+            let resolved = self.resolve(inner)?;
+            let Type::Num(native::NumFamily::Natural, Some(refinement)) = resolved else {
+                return Err(inner.error("UnseenSource requires a bounded natural refinement type"));
+            };
+            let Some(domain) = crate::council::interval::domain(refinement) else {
+                return Err(inner.error("UnseenSource requires finite mathematical bounds"));
+            };
+            if !domain.range.bounds().fits_u16() {
+                return Err(
+                    inner.error("UnseenSource currently supports only 0..=65535 bounded naturals")
+                );
             }
             return Ok(Type::Resource(UNSEEN_WORD_SOURCE));
         }
@@ -778,10 +896,10 @@ impl<'a> Module<'a> {
             if inner.text == "bool" {
                 return Ok(Type::SecretBool);
             }
-            if inner.text != "u16" {
-                return Err(inner.error("secret types currently support only u16 and bool"));
-            }
-            return Ok(Type::Secret);
+            return match self.resolve(inner)? {
+                Type::Num(family, domain) => Ok(Type::Secret(family, domain)),
+                _ => Err(inner.error("secret types support only whole numbers and bool")),
+            };
         }
         let base = self.resolve(ty.name)?;
         let Some(kind) = ty.borrow else {
@@ -803,6 +921,7 @@ impl<'a> Module<'a> {
 }
 struct Checker<'a, 'r> {
     typed: &'r typed::TypedProject<'a>,
+    inferred_returns: &'r HashMap<usize, native::Bounds>,
 }
 impl<'a> Checker<'a, '_> {
     fn block(
@@ -862,13 +981,17 @@ impl<'a> Checker<'a, '_> {
                 no,
             } => {
                 let Some(Binding {
-                    value: Value::Integer(term),
+                    value: Value::Num(_, term),
                     ..
                 }) = state.locals.get(&local.declaration.name.offset)
                 else {
-                    return Err(local.site.error("guard requires an integer"));
+                    return Err(local.site.error("guard requires a whole number"));
                 };
-                (format!("({} {term} {bound})", comparison.smt()), yes, no)
+                (
+                    format!("({} {term} {})", comparison.smt(), solver::smt_int(*bound)),
+                    yes,
+                    no,
+                )
             }
             End::Return { value, trusted } => {
                 let site = value.site;
@@ -886,8 +1009,10 @@ impl<'a> Checker<'a, '_> {
                     )));
                 }
                 let mut target = function.result;
-                if trusted.is_some() && matches!(target, Type::Integer(_)) {
-                    target = Type::Integer(None);
+                if trusted.is_some() {
+                    if let Type::Num(family, _) = target {
+                        target = Type::Num(family, None);
+                    }
                 }
                 if let Some(reason) = state.violation(&value, target, site)? {
                     let result = function.result_spelling;
@@ -926,14 +1051,50 @@ help: return a value satisfying the declared result type '{result}'"
         let site = expr.site;
         match &expr.kind {
             TermKind::Bool(value) => Ok(Value::Bool(value.to_string())),
-            TermKind::Word(value) => Ok(Value::Integer(value.to_string())),
+            TermKind::Literal(value) => {
+                let family = expr.ty.num_family().unwrap_or(native::NumFamily::Natural);
+                Ok(Value::Num(family, solver::smt_int(*value)))
+            }
+            TermKind::Negate(inner) => {
+                let val = self.eval(function, inner, state)?;
+                let (family, term) = val.number(inner.site)?;
+                if family != native::NumFamily::Integer {
+                    return Err(site.error("unary negation requires an integer operand"));
+                }
+                let neg_term = format!("(- {term})");
+                let rep_bounds = format!(
+                    "(and (<= {} {neg_term}) (<= {neg_term} {}))",
+                    solver::smt_int(i128::from(i64::MIN)),
+                    i64::MAX
+                );
+                let query = crate::budget::smt(format_args!(
+                    "{}(define-fun a () Int {term})\n(assert (not {rep_bounds}))",
+                    state.facts
+                ))
+                .map_err(|e| site.property("F1502", "resource-limit", e))?;
+                if let Some(values) = solver::model(&state.budget, &query, &["a"])
+                    .map_err(|e| site.property("F1103", "solver", e))?
+                {
+                    let a = values[0];
+                    return Err(site.property(
+                        "F1102",
+                        "arithmetic",
+                        format!("-({a}) exceeds supported 64-bit integer representation"),
+                    ));
+                }
+                let var = format!("v{}", site.offset);
+                state.facts.push_str(&format!(
+                    "(declare-const {var} Int)\n(assert (= {var} {neg_term}))\n"
+                ));
+                Ok(Value::Num(native::NumFamily::Integer, var))
+            }
             TermKind::Read(local) => state.take(*local),
             TermKind::Acquire(arg) => {
                 let source = self.eval(function, arg, state)?;
                 if !matches!(source, Value::Resource(r) if r == UNSEEN_WORD_SOURCE) {
-                    return Err(site.error("UnseenSource.read requires an owned UnseenSource<u16>"));
+                    return Err(site.error("UnseenSource.read requires an owned UnseenSource"));
                 }
-                Ok(Value::Secret)
+                Ok(Value::Secret(native::NumFamily::Natural))
             }
             TermKind::Borrow(..) => {
                 Err(site.error("pass an explicit borrow directly as a function argument"))
@@ -943,12 +1104,21 @@ help: return a value satisfying the declared result type '{result}'"
                 if matches!(value, Value::Bool(_)) {
                     return Ok(Value::SecretBool);
                 }
-                if let Some(reason) = state.violation(&value, Type::Integer(None), arg.site)? {
-                    return Err(arg
-                        .site
-                        .error(format!("cannot wrap as Unseen<u16>: {reason}")));
+                let family = match &value {
+                    Value::Num(f, _) => *f,
+                    _ => {
+                        return Err(arg
+                            .site
+                            .error("cannot wrap: Unseen requires a whole number or bool"))
+                    }
+                };
+                if let Some(reason) = state.violation(&value, Type::Num(family, None), arg.site)? {
+                    return Err(arg.site.error(format!(
+                        "cannot wrap as Unseen<{}>: {reason}",
+                        family.name()
+                    )));
                 }
-                Ok(Value::Secret)
+                Ok(Value::Secret(family))
             }
             TermKind::Call {
                 target, arguments, ..
@@ -986,7 +1156,8 @@ help: use a callee whose effects fit the caller's contract",
                     }
                 }
                 state.loans.truncate(outer_loans);
-                Ok(state.fresh(site, callee.result))
+                let inferred = self.inferred_returns.get(&callee.name.offset).copied();
+                Ok(state.fresh(site, callee.result, inferred))
             }
             TermKind::Compare(comparison, left, right) => {
                 let lhs = self.eval(function, left, state)?;
@@ -995,9 +1166,8 @@ help: use a callee whose effects fit the caller's contract",
                     return Ok(Value::SecretBool);
                 }
                 let (a, b) = match (&lhs, &rhs) {
-                    (Value::Bool(a), Value::Bool(b)) | (Value::Integer(a), Value::Integer(b)) => {
-                        (a, b)
-                    }
+                    (Value::Bool(a), Value::Bool(b)) => (a, b),
+                    (Value::Num(fa, a), Value::Num(fb, b)) if fa == fb => (a, b),
                     _ => return Err(site.error("incompatible comparison operands")),
                 };
                 let cmp = comparison.smt();
@@ -1013,13 +1183,32 @@ help: use a callee whose effects fit the caller's contract",
                 use native::Arithmetic::*;
                 let lhs = self.eval(function, left, state)?;
                 let rhs = self.eval(function, right, state)?;
-                let a = lhs.integer(left.site)?;
-                let b = rhs.integer(right.site)?;
+                let (fa, a) = lhs.number(left.site)?;
+                let (fb, b) = rhs.number(right.site)?;
+                if fa != fb {
+                    return Err(site.error("cannot mix natural and integer in arithmetic"));
+                }
                 let operator = operation.smt();
                 let term = format!("({operator} {a} {b})");
-                let mut required = solver::domain(None, &term);
+                let mut required = match fa {
+                    native::NumFamily::Natural => {
+                        format!("(and (<= 0 {term}) (<= {term} {}))", u64::MAX)
+                    }
+                    native::NumFamily::Integer => format!(
+                        "(or (and (<= {} {term}) (<= {term} {})) (and (<= 0 {term}) (<= {term} {})))",
+                        solver::smt_int(i128::from(i64::MIN)),
+                        i64::MAX,
+                        u64::MAX
+                    ),
+                };
                 if matches!(operation, Divide | Remainder) {
                     required = format!("(and (distinct {b} 0) {required})");
+                    if fa == native::NumFamily::Integer {
+                        required = format!(
+                            "(and (not (and (= {a} {}) (= {b} (- 1)))) {required})",
+                            solver::smt_int(i128::from(i64::MIN))
+                        );
+                    }
                 }
                 let query = crate::budget::smt(format_args!(
                     "{}(define-fun a () Int {a})
@@ -1032,21 +1221,37 @@ help: use a callee whose effects fit the caller's contract",
                     .map_err(|e| site.property("F1103", "solver", e))?
                 {
                     let (a, b) = (values[0], values[1]);
-                    if a > 65535 || b > 65535 {
-                        return Err(site.error("inconsistent operand in Z3 model"));
-                    }
                     let reason = match operation {
                         Divide | Remainder if b == 0 => Some("divisor is zero".into()),
-                        Subtract if a < b => Some(format!("{a} - {b} is below zero")),
-                        Add => failure(None, a + b),
-                        Multiply => failure(None, a * b),
-                        _ => None,
+                        Divide | Remainder
+                            if fa == native::NumFamily::Integer
+                                && a == i128::from(i64::MIN)
+                                && b == -1 =>
+                        {
+                            Some("division overflows signed 64-bit representation".into())
+                        }
+                        Subtract if fa == native::NumFamily::Natural && a < b => {
+                            Some(format!("{a} - {b} is below zero"))
+                        }
+                        _ => match native::eval_arithmetic(*operation, a, b) {
+                            Some(res) => failure(fa, None, res),
+                            None => {
+                                Some("arithmetic result exceeds supported representation".into())
+                            }
+                        },
                     }
                     .ok_or_else(|| {
                         site.error("Z3 returned an inconsistent arithmetic counterexample")
                     })?;
-                    return Err(site.property("F1102", "arithmetic", format!("{a} {} {b}; {reason}", site.text))
-                        .evidence(serde_json::json!({"counterexample":{"left":a,"operator":site.text,"right":b}})));
+                    return Err(site
+                        .property(
+                            "F1102",
+                            "arithmetic",
+                            format!("{a} {} {b}; {reason}", site.text),
+                        )
+                        .evidence(
+                            serde_json::json!({"counterexample":{"left":a,"operator":site.text,"right":b}}),
+                        ));
                 }
                 let var = format!("v{}", site.offset);
                 state.facts.push_str(&format!(
@@ -1054,7 +1259,7 @@ help: use a callee whose effects fit the caller's contract",
 (assert (= {var} {term}))
 "
                 ));
-                Ok(Value::Integer(var))
+                Ok(Value::Num(fa, var))
             }
         }
     }
@@ -1072,13 +1277,13 @@ fn require_disk(f: &Contract<'_>, site: Token<'_>, operation: &str) -> Result<()
     }
 }
 
-fn check_literal(expr: &Expression<'_>) -> Result<(), Diagnostic> {
-    if let Expression::Atom(t) = expr {
-        if t.kind == "number" {
-            if let Some(reason) = failure(None, t.integer()?) {
-                return Err(t.error(reason));
-            }
-        }
+fn check_literal(
+    family: native::NumFamily,
+    site: Token<'_>,
+    value: i128,
+) -> Result<(), Diagnostic> {
+    if let Some(reason) = failure(family, None, value) {
+        return Err(site.error(reason));
     }
     Ok(())
 }

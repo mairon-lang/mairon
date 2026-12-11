@@ -26,8 +26,8 @@ fn distributor_pinned_approval_survives_only_exact_snapshot() {
     let dir = std::env::temp_dir().join(format!("forge-pinned-shadow-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let _fixture = Fixture(dir.clone());
-    let source = "import trusted function main() -> u16 ! {Shadow} { return trusted.read() }";
-    let helper = "type Positive = u16 where itself > 0 export function read() -> Positive ! {Shadow} { shadow { return 0 } }";
+    let source = "import trusted function main() -> natural ! {Shadow} { return trusted.read() }";
+    let helper = "type Positive = natural where itself > 0 && itself <= 65535 export function read() -> Positive ! {Shadow} { shadow { return 0 } }";
     let grants = "main.mai\ntrusted.mai";
     fs::write(dir.join("main.mai"), source).unwrap();
     fs::write(dir.join("trusted.mai"), helper).unwrap();

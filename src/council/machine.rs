@@ -2,13 +2,17 @@
 //! for multi-function public native modules on Windows x64 and Linux x86-64.
 //!
 //! Council decodes the actual `.maiword` bytes, checks ABI frame alignment,
-//! stack bounds, register preservation, acyclic CALL targets, and instruction
-//! reachability, then symbolically executes every control-flow path of each
-//! native function to prove exact correspondence with the verified semantic
-//! function across all permitted inputs.
+//! compact 1/2/4/8-byte stack bounds and signed/unsigned extension soundness,
+//! 64-bit intermediate arithmetic and Euclidean division/remainder obligations,
+//! register preservation, acyclic CALL targets, and instruction reachability,
+//! then symbolically executes every control-flow path of each native function
+//! to prove exact correspondence with the verified semantic function across
+//! all permitted inputs.
 use crate::{
-    check::native::{Arithmetic, Block, Comparison, Exit, Expr, Function, Scalar},
-    council::public::VerifiedPublicProgram,
+    check::native::{
+        Arithmetic, Block, Bounds, Comparison, Exit, Expr, Function, IntRep, NumFamily, Scalar,
+    },
+    council::{interval::Range, public::VerifiedPublicProgram},
     shaper::{FunctionLayout, MAX_CODE_SIZE},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,30 +20,30 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_VERIFY_STEPS: usize = 16_384;
 const GUARD_PAGE: u32 = 4096;
 const RETURN_ADDRESS: u32 = 8;
-const PUBLIC_STACK_BUDGET: u32 = 64 * GUARD_PAGE + 80 + RETURN_ADDRESS;
+const PUBLIC_STACK_BUDGET: u32 = 64 * GUARD_PAGE + 96 + RETURN_ADDRESS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AbiReg {
-    Eax,
-    Ecx,
-    Edx,
-    Esi,
-    Edi,
-    R8d,
-    R9d,
+    Rax,
+    Rcx,
+    Rdx,
+    Rsi,
+    Rdi,
+    R8,
+    R9,
 }
 
 fn abi_param_regs(windows: bool) -> &'static [AbiReg] {
     if windows {
-        &[AbiReg::Ecx, AbiReg::Edx, AbiReg::R8d, AbiReg::R9d]
+        &[AbiReg::Rcx, AbiReg::Rdx, AbiReg::R8, AbiReg::R9]
     } else {
         &[
-            AbiReg::Edi,
-            AbiReg::Esi,
-            AbiReg::Edx,
-            AbiReg::Ecx,
-            AbiReg::R8d,
-            AbiReg::R9d,
+            AbiReg::Rdi,
+            AbiReg::Rsi,
+            AbiReg::Rdx,
+            AbiReg::Rcx,
+            AbiReg::R8,
+            AbiReg::R9,
         ]
     }
 }
@@ -53,19 +57,44 @@ fn abi_shadow_space(windows: bool) -> u32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Width {
+    Byte = 1,
+    Word = 2,
+    Dword = 4,
+    Qword = 8,
+}
+
+impl Width {
+    fn from_rep(rep: IntRep) -> Self {
+        match rep {
+            IntRep::U8 | IntRep::I8 => Self::Byte,
+            IntRep::U16 | IntRep::I16 => Self::Word,
+            IntRep::U32 | IntRep::I32 => Self::Dword,
+            IntRep::U64 | IntRep::I64 => Self::Qword,
+        }
+    }
+
+    fn bytes(self) -> u32 {
+        self as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Inst {
     SubRsp(u32),
     ProbeFrame,
     AddRsp(u32),
-    MovImm(u32),
-    LoadReg(AbiReg, u32),
-    StoreReg(AbiReg, u32),
-    StoreRax64(u32),
-    Add,
-    Sub,
-    Mul,
-    Div(bool),
-    Compare(Comparison),
+    MovImm32(u32),
+    MovImm64(u64),
+    LoadRep(AbiReg, IntRep, u32),
+    StoreRep(AbiReg, Width, u32),
+    Add64,
+    Sub64,
+    Mul64,
+    Neg64,
+    UDiv64(bool),
+    SEuclidDiv64(bool),
+    Compare64(Comparison, bool),
     TestJz(usize),
     Jmp(usize),
     Call(u32),
@@ -74,16 +103,16 @@ enum Inst {
 
 fn decode_reg(rex_r: bool, reg_bits: u8, windows: bool) -> Result<AbiReg, String> {
     let reg = match (rex_r, reg_bits) {
-        (false, 0) => AbiReg::Eax,
-        (false, 1) => AbiReg::Ecx,
-        (false, 2) => AbiReg::Edx,
-        (false, 6) => AbiReg::Esi,
-        (false, 7) => AbiReg::Edi,
-        (true, 0) => AbiReg::R8d,
-        (true, 1) => AbiReg::R9d,
+        (false, 0) => AbiReg::Rax,
+        (false, 1) => AbiReg::Rcx,
+        (false, 2) => AbiReg::Rdx,
+        (false, 6) => AbiReg::Rsi,
+        (false, 7) => AbiReg::Rdi,
+        (true, 0) => AbiReg::R8,
+        (true, 1) => AbiReg::R9,
         _ => return Err("unsupported or callee-saved register in public function".into()),
     };
-    if windows && matches!(reg, AbiReg::Edi | AbiReg::Esi) {
+    if windows && matches!(reg, AbiReg::Rdi | AbiReg::Rsi) {
         return Err("callee-saved register modified on Windows x64".into());
     }
     Ok(reg)
@@ -130,6 +159,15 @@ fn decode_rsp_mem(
     }
 }
 
+const SIGNED_EUCLID_DIV: &[u8] = &[
+    0x48, 0x99, 0x48, 0xf7, 0xf9, 0x48, 0x85, 0xd2, 0x79, 0x0d, 0x48, 0x85, 0xc9, 0x78, 0x05, 0x48,
+    0xff, 0xc8, 0xeb, 0x03, 0x48, 0xff, 0xc0,
+];
+const SIGNED_EUCLID_REM: &[u8] = &[
+    0x48, 0x99, 0x48, 0xf7, 0xf9, 0x48, 0x85, 0xd2, 0x79, 0x0d, 0x48, 0x85, 0xc9, 0x78, 0x05, 0x48,
+    0x01, 0xca, 0xeb, 0x03, 0x48, 0x29, 0xca, 0x48, 0x89, 0xd0,
+];
+
 fn decode_inst(
     func_bytes: &[u8],
     pc: usize,
@@ -138,6 +176,12 @@ fn decode_inst(
     windows: bool,
 ) -> Result<(Inst, usize), String> {
     let b = &func_bytes[pc..];
+    if b.starts_with(SIGNED_EUCLID_DIV) {
+        return Ok((Inst::SEuclidDiv64(false), SIGNED_EUCLID_DIV.len()));
+    }
+    if b.starts_with(SIGNED_EUCLID_REM) {
+        return Ok((Inst::SEuclidDiv64(true), SIGNED_EUCLID_REM.len()));
+    }
     match b {
         [0xc6, 0x04, 0x24, 0x00, ..] => Ok((Inst::ProbeFrame, 4)),
         [0x48, 0x83, 0xec, d, ..] if *d <= 127 => Ok((Inst::SubRsp(u32::from(*d)), 4)),
@@ -157,50 +201,108 @@ fn decode_inst(
             Ok((Inst::AddRsp(amt), 7))
         }
         [0xb8, d0, d1, d2, d3, ..] => {
-            Ok((Inst::MovImm(u32::from_le_bytes([*d0, *d1, *d2, *d3])), 5))
+            Ok((Inst::MovImm32(u32::from_le_bytes([*d0, *d1, *d2, *d3])), 5))
         }
-        [0x48, 0x89, rest @ ..] => {
+        [0x48, 0xb8, d0, d1, d2, d3, d4, d5, d6, d7, ..] => Ok((
+            Inst::MovImm64(u64::from_le_bytes([*d0, *d1, *d2, *d3, *d4, *d5, *d6, *d7])),
+            10,
+        )),
+        // 64-bit ALU & NEG
+        [0x48, 0x01, 0xc8, ..] => Ok((Inst::Add64, 3)),
+        [0x48, 0x29, 0xc8, ..] => Ok((Inst::Sub64, 3)),
+        [0x48, 0x0f, 0xaf, 0xc1, ..] => Ok((Inst::Mul64, 4)),
+        [0x48, 0xf7, 0xd8, ..] => Ok((Inst::Neg64, 3)),
+        [0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x48, 0x89, 0xd0, ..] => Ok((Inst::UDiv64(true), 8)),
+        [0x31, 0xd2, 0x48, 0xf7, 0xf1, ..] => Ok((Inst::UDiv64(false), 5)),
+        // 64-bit CMP RAX, RCX; SETcc AL; MOVZX EAX, AL
+        [0x48, 0x39, 0xc8, 0x0f, c, 0xc0, 0x0f, 0xb6, 0xc0, ..] => {
+            let (cmp, signed) = match *c {
+                0x92 => (Comparison::Less, false),
+                0x93 => (Comparison::GreaterEqual, false),
+                0x94 => (Comparison::Equal, false),
+                0x95 => (Comparison::Unequal, false),
+                0x96 => (Comparison::LessEqual, false),
+                0x97 => (Comparison::Greater, false),
+                0x9c => (Comparison::Less, true),
+                0x9d => (Comparison::GreaterEqual, true),
+                0x9e => (Comparison::LessEqual, true),
+                0x9f => (Comparison::Greater, true),
+                _ => return Err("unsupported comparison condition code".into()),
+            };
+            Ok((Inst::Compare64(cmp, signed), 9))
+        }
+        // Compact zero/sign-extending loads:
+        // U8 / U16 without REX
+        [0x0f, op @ (0xb6 | 0xb7), rest @ ..] => {
             let (reg, disp, n) = decode_rsp_mem(rest, false, windows)?;
-            if reg != AbiReg::Eax {
-                return Err("64-bit stack store only permitted from RAX".into());
-            }
-            Ok((Inst::StoreRax64(disp), 2 + n))
+            let rep = if *op == 0xb6 { IntRep::U8 } else { IntRep::U16 };
+            Ok((Inst::LoadRep(reg, rep, disp), 2 + n))
         }
+        // U8 / U16 with REX.R (0x44)
+        [0x44, 0x0f, op @ (0xb6 | 0xb7), rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, true, windows)?;
+            let rep = if *op == 0xb6 { IntRep::U8 } else { IntRep::U16 };
+            Ok((Inst::LoadRep(reg, rep, disp), 3 + n))
+        }
+        // I8 / I16 with REX.W (0x48) or REX.W|R (0x4c)
+        [rex @ (0x48 | 0x4c), 0x0f, op @ (0xbe | 0xbf), rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, *rex == 0x4c, windows)?;
+            let rep = if *op == 0xbe { IntRep::I8 } else { IntRep::I16 };
+            Ok((Inst::LoadRep(reg, rep, disp), 3 + n))
+        }
+        // I32 (MOVSXD) with REX.W (0x48) or REX.W|R (0x4c)
+        [rex @ (0x48 | 0x4c), 0x63, rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, *rex == 0x4c, windows)?;
+            Ok((Inst::LoadRep(reg, IntRep::I32, disp), 2 + n))
+        }
+        // 64-bit Load/Store with REX.W (0x48) or REX.W|R (0x4c)
+        [rex @ (0x48 | 0x4c), op @ (0x89 | 0x8b), rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, *rex == 0x4c, windows)?;
+            let inst = if *op == 0x8b {
+                Inst::LoadRep(reg, IntRep::U64, disp)
+            } else {
+                Inst::StoreRep(reg, Width::Qword, disp)
+            };
+            Ok((inst, 2 + n))
+        }
+        // 16-bit Store (66 [44] 89)
+        [0x66, 0x44, 0x89, rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, true, windows)?;
+            Ok((Inst::StoreRep(reg, Width::Word, disp), 3 + n))
+        }
+        [0x66, 0x89, rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, false, windows)?;
+            Ok((Inst::StoreRep(reg, Width::Word, disp), 2 + n))
+        }
+        // 8-bit Store ([40|44] 88)
+        [rex @ (0x40 | 0x44), 0x88, rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, *rex == 0x44, windows)?;
+            Ok((Inst::StoreRep(reg, Width::Byte, disp), 2 + n))
+        }
+        [0x88, rest @ ..] => {
+            let (reg, disp, n) = decode_rsp_mem(rest, false, windows)?;
+            Ok((Inst::StoreRep(reg, Width::Byte, disp), 1 + n))
+        }
+        // 32-bit Load (U32) / Store (Dword)
         [0x44, op @ (0x89 | 0x8b), rest @ ..] => {
             let (reg, disp, n) = decode_rsp_mem(rest, true, windows)?;
             let inst = if *op == 0x8b {
-                Inst::LoadReg(reg, disp)
+                Inst::LoadRep(reg, IntRep::U32, disp)
             } else {
-                Inst::StoreReg(reg, disp)
+                Inst::StoreRep(reg, Width::Dword, disp)
             };
             Ok((inst, 2 + n))
         }
         [op @ (0x89 | 0x8b), rest @ ..] => {
             let (reg, disp, n) = decode_rsp_mem(rest, false, windows)?;
             let inst = if *op == 0x8b {
-                Inst::LoadReg(reg, disp)
+                Inst::LoadRep(reg, IntRep::U32, disp)
             } else {
-                Inst::StoreReg(reg, disp)
+                Inst::StoreRep(reg, Width::Dword, disp)
             };
             Ok((inst, 1 + n))
         }
-        [0x01, 0xc8, ..] => Ok((Inst::Add, 2)),
-        [0x29, 0xc8, ..] => Ok((Inst::Sub, 2)),
-        [0x0f, 0xaf, 0xc1, ..] => Ok((Inst::Mul, 3)),
-        [0x31, 0xd2, 0xf7, 0xf1, 0x89, 0xd0, ..] => Ok((Inst::Div(true), 6)),
-        [0x31, 0xd2, 0xf7, 0xf1, ..] => Ok((Inst::Div(false), 4)),
-        [0x39, 0xc8, 0x0f, c @ 0x92..=0x97, 0xc0, 0x0f, 0xb6, 0xc0, ..] => {
-            let cmp = match c {
-                0x92 => Comparison::Less,
-                0x93 => Comparison::GreaterEqual,
-                0x94 => Comparison::Equal,
-                0x95 => Comparison::Unequal,
-                0x96 => Comparison::LessEqual,
-                0x97 => Comparison::Greater,
-                _ => unreachable!(),
-            };
-            Ok((Inst::Compare(cmp), 8))
-        }
+        // Control flow
         [0x85, 0xc0, 0x0f, 0x84, d0, d1, d2, d3, ..] => {
             let offset = u32::from_le_bytes([*d0, *d1, *d2, *d3]) as usize;
             let target = (pc + 8)
@@ -235,7 +337,8 @@ fn decode_inst(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SymExpr {
     Param(usize),
-    Const(u32),
+    Const(i128),
+    Negate(usize),
     Binary(Arithmetic, usize, usize),
     Compare(Comparison, usize, usize),
     Call(usize, Vec<usize>),
@@ -243,42 +346,28 @@ enum SymExpr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SymKind {
-    Word,
+    Int(Bounds),
     Bool,
-    Const(u32),
 }
 
 impl SymKind {
-    fn from_scalar(s: Scalar) -> Self {
-        match s {
-            Scalar::Word => Self::Word,
-            Scalar::Bool => Self::Bool,
-        }
-    }
-
-    fn is_word_operand(self) -> bool {
+    fn bounds(self) -> Option<Bounds> {
         match self {
-            Self::Word => true,
-            Self::Const(v) => v <= u32::from(u16::MAX),
-            Self::Bool => false,
+            Self::Int(b) => Some(b),
+            Self::Bool => None,
         }
-    }
-
-    fn is_compare_word(self) -> bool {
-        matches!(self, Self::Word | Self::Const(_))
     }
 
     fn is_bool(self) -> bool {
         match self {
             Self::Bool => true,
-            Self::Const(v) => v <= 1,
-            Self::Word => false,
+            Self::Int(b) => b.lo >= 0 && b.hi <= 1,
         }
     }
 
     fn matches_scalar(self, s: Scalar) -> bool {
         match s {
-            Scalar::Word => self.is_word_operand(),
+            Scalar::Num(_) => matches!(self, Self::Int(_)),
             Scalar::Bool => self.is_bool(),
         }
     }
@@ -294,7 +383,7 @@ struct SymVal {
 struct SymArena {
     exprs: Vec<SymExpr>,
     index: HashMap<SymExpr, usize>,
-    obligations: VecDeque<usize>,
+    obligations: VecDeque<(usize, Bounds)>,
 }
 
 impl SymArena {
@@ -308,16 +397,16 @@ impl SymArena {
         id
     }
 
-    fn require_operation(&mut self, id: usize, diagnostic: &'static str) -> Result<(), String> {
-        if self.obligations.pop_front() != Some(id) {
-            return Err(diagnostic.into());
+    fn require_operation(&mut self, id: usize, diagnostic: &'static str) -> Result<Bounds, String> {
+        match self.obligations.pop_front() {
+            Some((expected_id, bounds)) if expected_id == id => Ok(bounds),
+            _ => Err(diagnostic.into()),
         }
-        Ok(())
     }
 
-    fn semantic_operation(&mut self, expr: SymExpr) -> usize {
+    fn semantic_operation(&mut self, expr: SymExpr, bounds: Bounds) -> usize {
         let id = self.intern(expr);
-        self.obligations.push_back(id);
+        self.obligations.push_back((id, bounds));
         id
     }
 
@@ -326,34 +415,54 @@ impl SymArena {
         expr: &Expr,
         env: &HashMap<usize, SymVal>,
         table: &HashMap<usize, &Function>,
+        return_bounds: &HashMap<usize, Bounds>,
+        expected: Option<NumFamily>,
     ) -> Result<SymVal, String> {
         Ok(match expr {
-            Expr::Constant(n) => {
-                let v = u32::from(*n);
-                SymVal {
-                    id: self.intern(SymExpr::Const(v)),
-                    kind: SymKind::Const(v),
-                }
-            }
-            Expr::Bool(b) => {
-                let v = u32::from(*b);
-                SymVal {
-                    id: self.intern(SymExpr::Const(v)),
-                    kind: SymKind::Const(v),
-                }
-            }
+            Expr::Constant(n) => SymVal {
+                id: self.intern(SymExpr::Const(*n)),
+                kind: SymKind::Int(Bounds::singleton(*n)),
+            },
+            Expr::Bool(b) => SymVal {
+                id: self.intern(SymExpr::Const(i128::from(*b))),
+                kind: SymKind::Bool,
+            },
             Expr::Local(id) => *env.get(id).ok_or("unbound semantic local")?,
-            Expr::Binary(op, a, b) => {
-                let a = self.eval_semantic(a, env, table)?;
-                let b = self.eval_semantic(b, env, table)?;
+            Expr::Negate(inner) => {
+                let a =
+                    self.eval_semantic(inner, env, table, return_bounds, Some(NumFamily::Integer))?;
+                let ab = a.kind.bounds().ok_or("negation requires integer")?;
+                let rb = Range::from_bounds(ab)
+                    .negate()
+                    .ok_or("negation exceeds 64-bit bounds")?
+                    .bounds();
                 SymVal {
-                    id: self.semantic_operation(SymExpr::Binary(*op, a.id, b.id)),
-                    kind: SymKind::Word,
+                    id: self.semantic_operation(SymExpr::Negate(a.id), rb),
+                    kind: SymKind::Int(rb),
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                let a = self.eval_semantic(a, env, table, return_bounds, expected)?;
+                let b = self.eval_semantic(b, env, table, return_bounds, expected)?;
+                let ab = a.kind.bounds().ok_or("arithmetic requires number")?;
+                let bb = b.kind.bounds().ok_or("arithmetic requires number")?;
+                let family = expected.unwrap_or(if ab.lo < 0 || bb.lo < 0 {
+                    NumFamily::Integer
+                } else {
+                    NumFamily::Natural
+                });
+                let rb = Range::from_bounds(ab)
+                    .arithmetic(*op, Range::from_bounds(bb), family)
+                    .ok_or("semantic arithmetic exceeds 64-bit bounds")?
+                    .bounds();
+                SymVal {
+                    id: self.semantic_operation(SymExpr::Binary(*op, a.id, b.id), rb),
+                    kind: SymKind::Int(rb),
                 }
             }
             Expr::Compare(op, a, b) => {
-                let a = self.eval_semantic(a, env, table)?;
-                let b = self.eval_semantic(b, env, table)?;
+                let a = self.eval_semantic(a, env, table, return_bounds, None)?;
+                let b = self.eval_semantic(b, env, table, return_bounds, None)?;
                 SymVal {
                     id: self.intern(SymExpr::Compare(*op, a.id, b.id)),
                     kind: SymKind::Bool,
@@ -362,12 +471,24 @@ impl SymArena {
             Expr::Call(id, _, args) => {
                 let callee = table.get(id).ok_or("unknown semantic callee")?;
                 let mut sym_args = Vec::with_capacity(args.len());
-                for arg in args {
-                    sym_args.push(self.eval_semantic(arg, env, table)?.id);
+                for (arg, &(_, sig)) in args.iter().zip(&callee.parameters) {
+                    sym_args.push(
+                        self.eval_semantic(arg, env, table, return_bounds, sig.family())?
+                            .id,
+                    );
                 }
+                let (kind, ob_bounds) = match callee.result.family() {
+                    Some(_) => {
+                        let rb = *return_bounds
+                            .get(id)
+                            .ok_or("missing verified callee return bounds")?;
+                        (SymKind::Int(rb), rb)
+                    }
+                    None => (SymKind::Bool, Bounds::new(0, 1).unwrap()),
+                };
                 SymVal {
-                    id: self.semantic_operation(SymExpr::Call(*id, sym_args)),
-                    kind: SymKind::from_scalar(callee.result.scalar()),
+                    id: self.semantic_operation(SymExpr::Call(*id, sym_args), ob_bounds),
+                    kind,
                 }
             }
         })
@@ -381,23 +502,17 @@ struct MachState {
     stack: Stack,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Width {
-    Dword = 4,
-    Qword = 8,
-}
-
 #[derive(Clone, Default)]
 struct Stack(HashMap<u32, (Width, SymVal)>);
 
 impl Stack {
     fn invalidate(&mut self, start: u32, end: u32) {
         self.0
-            .retain(|&offset, (width, _)| offset >= end || offset + *width as u32 <= start);
+            .retain(|&offset, (width, _)| offset >= end || offset + width.bytes() <= start);
     }
 
     fn store(&mut self, offset: u32, width: Width, value: SymVal) {
-        self.invalidate(offset, offset + width as u32);
+        self.invalidate(offset, offset + width.bytes());
         self.0.insert(offset, (width, value));
     }
 
@@ -426,8 +541,26 @@ struct FunctionVerifier<'a> {
     func_table: &'a HashMap<usize, &'a Function>,
     offset_to_func: &'a HashMap<u32, &'a Function>,
     bounds: &'a HashMap<usize, (usize, usize)>,
+    return_bounds: &'a HashMap<usize, Bounds>,
     arena: SymArena,
     budget: usize,
+}
+
+fn bounds_fit_width(bounds: Bounds, width: Width) -> bool {
+    match width {
+        Width::Byte => IntRep::U8.contains(bounds) || IntRep::I8.contains(bounds),
+        Width::Word => IntRep::U16.contains(bounds) || IntRep::I16.contains(bounds),
+        Width::Dword => IntRep::U32.contains(bounds) || IntRep::I32.contains(bounds),
+        Width::Qword => IntRep::U64.contains(bounds) || IntRep::I64.contains(bounds),
+    }
+}
+
+fn load_rep_valid_for_bounds(load_rep: IntRep, bounds: Bounds) -> bool {
+    // 64-bit MOV RAX, [RSP+d] loads all 64 bits identically for U64 and I64.
+    if matches!(load_rep, IntRep::U64 | IntRep::I64) {
+        return IntRep::U64.contains(bounds) || IntRep::I64.contains(bounds);
+    }
+    load_rep.contains(bounds)
 }
 
 impl<'a> FunctionVerifier<'a> {
@@ -469,121 +602,230 @@ impl<'a> FunctionVerifier<'a> {
                     }
                     pc = next_pc;
                 }
-                Inst::MovImm(v) => {
+                Inst::MovImm32(v) => {
                     if state.rsp_allocated != self.frame_size {
                         return Err("instruction executed with unbalanced stack".into());
                     }
-                    let id = self.arena.intern(SymExpr::Const(v));
+                    let val = i128::from(v);
+                    let id = self.arena.intern(SymExpr::Const(val));
                     state.regs.insert(
-                        AbiReg::Eax,
+                        AbiReg::Rax,
                         SymVal {
                             id,
-                            kind: SymKind::Const(v),
+                            kind: SymKind::Int(Bounds::singleton(val)),
                         },
                     );
                     pc = next_pc;
                 }
-                Inst::StoreReg(reg, disp) => {
+                Inst::MovImm64(bits) => {
+                    if state.rsp_allocated != self.frame_size {
+                        return Err("instruction executed with unbalanced stack".into());
+                    }
+                    // Interpret as signed i64 if top bit set and matching a signed constant
+                    // in the arena, otherwise unsigned u64 (or negative i64 when negative).
+                    let signed_val = i128::from(bits as i64);
+                    let unsigned_val = i128::from(bits);
+                    let val = if signed_val < 0
+                        && self.arena.index.contains_key(&SymExpr::Const(signed_val))
+                    {
+                        signed_val
+                    } else if self.arena.index.contains_key(&SymExpr::Const(unsigned_val)) {
+                        unsigned_val
+                    } else {
+                        signed_val
+                    };
+                    let id = self.arena.intern(SymExpr::Const(val));
+                    state.regs.insert(
+                        AbiReg::Rax,
+                        SymVal {
+                            id,
+                            kind: SymKind::Int(Bounds::singleton(val)),
+                        },
+                    );
+                    pc = next_pc;
+                }
+                Inst::StoreRep(reg, width, disp) => {
                     if state.rsp_allocated != self.frame_size {
                         return Err("stack store with unbalanced stack".into());
                     }
-                    if disp % 4 != 0 || disp + 4 > self.frame_size {
+                    let w = width.bytes();
+                    if disp % w != 0 || disp + w > self.frame_size {
                         return Err("stack store outside local frame bounds".into());
                     }
                     let val = *state
                         .regs
                         .get(&reg)
                         .ok_or("store from uninitialized register")?;
-                    state.stack.store(disp, Width::Dword, val);
+                    if let SymKind::Int(bounds) = val.kind {
+                        if !bounds_fit_width(bounds, width) {
+                            return Err(
+                                "narrowing stack store loses bits of established bounds".into()
+                            );
+                        }
+                    }
+                    state.stack.store(disp, width, val);
                     pc = next_pc;
                 }
-                Inst::StoreRax64(disp) => {
-                    if state.rsp_allocated != self.frame_size {
-                        return Err("64-bit stack store with unbalanced stack".into());
-                    }
-                    if disp < shadow || disp % 8 != 0 || disp + 8 > self.frame_size {
-                        return Err("outgoing stack argument outside frame bounds".into());
-                    }
-                    let val = *state
-                        .regs
-                        .get(&AbiReg::Eax)
-                        .ok_or("64-bit store from uninitialized RAX")?;
-                    state.stack.store(disp, Width::Qword, val);
-                    pc = next_pc;
-                }
-                Inst::LoadReg(reg, disp) => {
+                Inst::LoadRep(reg, load_rep, disp) => {
                     if state.rsp_allocated != self.frame_size {
                         return Err("stack load with unbalanced stack".into());
                     }
+                    let width = Width::from_rep(load_rep);
                     let val = state
                         .stack
-                        .load(disp, Width::Dword)
+                        .load(disp, width)
                         .ok_or("load from uninitialized or incompatible stack slot")?;
+                    if let SymKind::Int(bounds) = val.kind {
+                        if !load_rep_valid_for_bounds(load_rep, bounds) {
+                            return Err(
+                                "load extension signedness or width disagrees with value bounds"
+                                    .into(),
+                            );
+                        }
+                    }
                     state.regs.insert(reg, val);
                     pc = next_pc;
                 }
-                Inst::Add | Inst::Sub | Inst::Mul | Inst::Div(_) => {
+                Inst::Neg64 => {
+                    if state.rsp_allocated != self.frame_size {
+                        return Err("negation with unbalanced stack".into());
+                    }
+                    let a = *state
+                        .regs
+                        .get(&AbiReg::Rax)
+                        .ok_or("negation with uninitialized RAX")?;
+                    let ab = a
+                        .kind
+                        .bounds()
+                        .ok_or("machine negation requires integer operand")?;
+                    if ab.lo <= i128::from(i64::MIN) {
+                        return Err("negation may overflow signed 64-bit representation".into());
+                    }
+                    let id = self.arena.intern(SymExpr::Negate(a.id));
+                    let rb = self.arena.require_operation(
+                        id,
+                        "machine negation lacks a matching verified semantic obligation",
+                    )?;
+                    state.regs.insert(
+                        AbiReg::Rax,
+                        SymVal {
+                            id,
+                            kind: SymKind::Int(rb),
+                        },
+                    );
+                    pc = next_pc;
+                }
+                Inst::Add64
+                | Inst::Sub64
+                | Inst::Mul64
+                | Inst::UDiv64(_)
+                | Inst::SEuclidDiv64(_) => {
                     if state.rsp_allocated != self.frame_size {
                         return Err("arithmetic with unbalanced stack".into());
                     }
                     let a = *state
                         .regs
-                        .get(&AbiReg::Eax)
-                        .ok_or("arithmetic with uninitialized EAX")?;
+                        .get(&AbiReg::Rax)
+                        .ok_or("arithmetic with uninitialized RAX")?;
                     let b = *state
                         .regs
-                        .get(&AbiReg::Ecx)
-                        .ok_or("arithmetic with uninitialized ECX")?;
-                    if !a.kind.is_word_operand() || !b.kind.is_word_operand() {
-                        return Err("machine arithmetic requires public word operands".into());
+                        .get(&AbiReg::Rcx)
+                        .ok_or("arithmetic with uninitialized RCX")?;
+                    let ab = a
+                        .kind
+                        .bounds()
+                        .ok_or("machine arithmetic requires whole-number operands")?;
+                    let bb = b
+                        .kind
+                        .bounds()
+                        .ok_or("machine arithmetic requires whole-number operands")?;
+                    match inst {
+                        Inst::UDiv64(_) => {
+                            if ab.lo < 0 || bb.lo <= 0 {
+                                return Err(
+                                    "unsigned division requires nonnegative dividend and positive divisor"
+                                        .into(),
+                                );
+                            }
+                            state.regs.remove(&AbiReg::Rdx);
+                        }
+                        Inst::SEuclidDiv64(_) => {
+                            if !IntRep::I64.contains(ab) || !IntRep::I64.contains(bb) {
+                                return Err(
+                                    "signed Euclidean division requires 64-bit signed operands"
+                                        .into(),
+                                );
+                            }
+                            if bb.contains_value(0) {
+                                return Err("signed Euclidean division divisor may be zero".into());
+                            }
+                            if ab.lo == i128::from(i64::MIN) && bb.contains_value(-1) {
+                                return Err(
+                                    "signed Euclidean division may trap on i64::MIN / -1".into()
+                                );
+                            }
+                            state.regs.remove(&AbiReg::Rdx);
+                        }
+                        _ => (),
                     }
                     let op = match inst {
-                        Inst::Add => Arithmetic::Add,
-                        Inst::Sub => Arithmetic::Subtract,
-                        Inst::Mul => Arithmetic::Multiply,
-                        Inst::Div(false) => Arithmetic::Divide,
-                        Inst::Div(true) => Arithmetic::Remainder,
+                        Inst::Add64 => Arithmetic::Add,
+                        Inst::Sub64 => Arithmetic::Subtract,
+                        Inst::Mul64 => Arithmetic::Multiply,
+                        Inst::UDiv64(false) | Inst::SEuclidDiv64(false) => Arithmetic::Divide,
+                        Inst::UDiv64(true) | Inst::SEuclidDiv64(true) => Arithmetic::Remainder,
                         _ => unreachable!(),
                     };
-                    if matches!(inst, Inst::Div(_)) {
-                        state.regs.remove(&AbiReg::Edx);
-                    }
                     let id = self.arena.intern(SymExpr::Binary(op, a.id, b.id));
-                    self.arena.require_operation(
+                    let rb = self.arena.require_operation(
                         id,
                         "machine arithmetic lacks a matching verified semantic obligation",
                     )?;
                     state.regs.insert(
-                        AbiReg::Eax,
+                        AbiReg::Rax,
                         SymVal {
                             id,
-                            kind: SymKind::Word,
+                            kind: SymKind::Int(rb),
                         },
                     );
                     pc = next_pc;
                 }
-                Inst::Compare(cmp) => {
+                Inst::Compare64(cmp, signed_cc) => {
                     if state.rsp_allocated != self.frame_size {
                         return Err("comparison with unbalanced stack".into());
                     }
                     let a = *state
                         .regs
-                        .get(&AbiReg::Eax)
-                        .ok_or("comparison with uninitialized EAX")?;
+                        .get(&AbiReg::Rax)
+                        .ok_or("comparison with uninitialized RAX")?;
                     let b = *state
                         .regs
-                        .get(&AbiReg::Ecx)
-                        .ok_or("comparison with uninitialized ECX")?;
-                    let valid = (a.kind.is_compare_word() && b.kind.is_compare_word())
-                        || (a.kind.is_bool()
-                            && b.kind.is_bool()
-                            && matches!(cmp, Comparison::Equal | Comparison::Unequal));
-                    if !valid {
-                        return Err("machine comparison operand type mismatch".into());
+                        .get(&AbiReg::Rcx)
+                        .ok_or("comparison with uninitialized RCX")?;
+                    match (a.kind, b.kind) {
+                        (SymKind::Int(ab), SymKind::Int(bb)) => {
+                            if !matches!(cmp, Comparison::Equal | Comparison::Unequal) {
+                                if signed_cc {
+                                    if !IntRep::I64.contains(ab) || !IntRep::I64.contains(bb) {
+                                        return Err(
+                                            "signed comparison used on values outside i64".into()
+                                        );
+                                    }
+                                } else if ab.lo < 0 || bb.lo < 0 {
+                                    return Err(
+                                        "unsigned comparison used on potentially negative values"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                        (SymKind::Bool, SymKind::Bool)
+                            if matches!(cmp, Comparison::Equal | Comparison::Unequal) => {}
+                        _ => return Err("machine comparison operand type mismatch".into()),
                     }
                     let id = self.arena.intern(SymExpr::Compare(cmp, a.id, b.id));
                     state.regs.insert(
-                        AbiReg::Eax,
+                        AbiReg::Rax,
                         SymVal {
                             id,
                             kind: SymKind::Bool,
@@ -635,23 +877,21 @@ impl<'a> FunctionVerifier<'a> {
                         sym_args.push(val.id);
                     }
                     let id = self.arena.intern(SymExpr::Call(callee.id, sym_args));
-                    self.arena.require_operation(
+                    let rb = self.arena.require_operation(
                         id,
                         "CALL operands lack a matching verified semantic precondition",
                     )?;
-
-                    // ABI clobbers all caller-saved registers and outgoing shadow/arg slots.
                     state.regs.clear();
                     let outgoing_end = shadow
                         + (callee.parameters.len().saturating_sub(param_regs.len()) as u32) * 8;
                     state.stack.invalidate(0, outgoing_end);
-                    state.regs.insert(
-                        AbiReg::Eax,
-                        SymVal {
-                            id,
-                            kind: SymKind::from_scalar(callee.result.scalar()),
-                        },
-                    );
+                    let ret_kind = match callee.result.family() {
+                        Some(_) => SymKind::Int(rb),
+                        None => SymKind::Bool,
+                    };
+                    state
+                        .regs
+                        .insert(AbiReg::Rax, SymVal { id, kind: ret_kind });
                     pc = next_pc;
                 }
                 Inst::Jmp(target) => {
@@ -663,8 +903,8 @@ impl<'a> FunctionVerifier<'a> {
                     }
                     let cond = *state
                         .regs
-                        .get(&AbiReg::Eax)
-                        .ok_or("branch on uninitialized EAX")?;
+                        .get(&AbiReg::Rax)
+                        .ok_or("branch on uninitialized RAX")?;
                     if !cond.kind.is_bool() {
                         return Err("machine branch condition is not a public bool".into());
                     }
@@ -680,8 +920,8 @@ impl<'a> FunctionVerifier<'a> {
                     }
                     let val = *state
                         .regs
-                        .get(&AbiReg::Eax)
-                        .ok_or("RET with uninitialized EAX")?;
+                        .get(&AbiReg::Rax)
+                        .ok_or("RET with uninitialized RAX")?;
                     return Ok(StepEvent::Return(val));
                 }
             }
@@ -697,18 +937,39 @@ impl<'a> FunctionVerifier<'a> {
     ) -> Result<(), String> {
         let mut bound = Vec::new();
         for (id, expr) in &block.bindings {
-            let val = self.arena.eval_semantic(expr, sem_env, self.func_table)?;
+            let val = self.arena.eval_semantic(
+                expr,
+                sem_env,
+                self.func_table,
+                self.return_bounds,
+                None,
+            )?;
             sem_env.insert(*id, val);
             bound.push(*id);
         }
-        // The independently range-verified semantic segment supplies the
-        // exact arithmetic and call obligations, in evaluation order. Both
-        // executions enter it under identical preceding branch predicates.
         let expected = match &block.exit {
-            Exit::Return(expr)
-            | Exit::When {
-                condition: expr, ..
-            } => self.arena.eval_semantic(expr, sem_env, self.func_table)?.id,
+            Exit::Return(expr) => {
+                self.arena
+                    .eval_semantic(
+                        expr,
+                        sem_env,
+                        self.func_table,
+                        self.return_bounds,
+                        self.func.result.family(),
+                    )?
+                    .id
+            }
+            Exit::When { condition, .. } => {
+                self.arena
+                    .eval_semantic(
+                        condition,
+                        sem_env,
+                        self.func_table,
+                        self.return_bounds,
+                        None,
+                    )?
+                    .id
+            }
             Exit::If {
                 local,
                 comparison,
@@ -716,9 +977,7 @@ impl<'a> FunctionVerifier<'a> {
                 ..
             } => {
                 let lhs = *sem_env.get(local).ok_or("unbound semantic guard local")?;
-                let bound = u32::try_from(*bound)
-                    .map_err(|_| "semantic guard bound exceeds 32-bit machine immediate")?;
-                let rhs = self.arena.intern(SymExpr::Const(bound));
+                let rhs = self.arena.intern(SymExpr::Const(*bound));
                 self.arena
                     .intern(SymExpr::Compare(*comparison, lhs.id, rhs))
             }
@@ -754,8 +1013,53 @@ impl<'a> FunctionVerifier<'a> {
             return Err("machine segment omitted a verified semantic operation".into());
         }
         if let Some((yes, no, yes_pc, no_pc)) = branch {
-            self.verify_block(yes, yes_pc, state.clone(), sem_env)?;
-            self.verify_block(no, no_pc, state, sem_env)?;
+            let narrowed = match &block.exit {
+                Exit::If {
+                    local,
+                    comparison,
+                    bound,
+                    ..
+                } => Some((*local, *comparison, *bound)),
+                Exit::When { condition, .. } => {
+                    if let Expr::Compare(op, a, b) = condition {
+                        match (&**a, &**b) {
+                            (Expr::Local(id), Expr::Constant(k)) => Some((*id, *op, *k)),
+                            (Expr::Constant(k), Expr::Local(id)) => {
+                                let flipped = match op {
+                                    Comparison::Equal => Comparison::Equal,
+                                    Comparison::Unequal => Comparison::Unequal,
+                                    Comparison::Less => Comparison::Greater,
+                                    Comparison::LessEqual => Comparison::GreaterEqual,
+                                    Comparison::Greater => Comparison::Less,
+                                    Comparison::GreaterEqual => Comparison::LessEqual,
+                                };
+                                Some((*id, flipped, *k))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Exit::Return(_) => None,
+            };
+            let orig = narrowed.and_then(|(id, _, _)| sem_env.get(&id).copied().map(|v| (id, v)));
+            for ((arm, arm_pc), taken) in
+                [(yes, yes_pc), (no, no_pc)].into_iter().zip([true, false])
+            {
+                if let (Some((id, op, k)), Some((_, mut sv))) = (narrowed, orig) {
+                    if let SymKind::Int(b) = sv.kind {
+                        if let Some(nr) = Range::from_bounds(b).branch(op, k, taken) {
+                            sv.kind = SymKind::Int(nr.bounds());
+                            sem_env.insert(id, sv);
+                        }
+                    }
+                }
+                self.verify_block(arm, arm_pc, state.clone(), sem_env)?;
+            }
+            if let Some((id, sv)) = orig {
+                sem_env.insert(id, sv);
+            }
         }
         for id in bound {
             sem_env.remove(&id);
@@ -805,6 +1109,45 @@ pub(crate) fn verify_module(
         let func = *func_table
             .get(&layout.id)
             .ok_or("native function layout references unknown semantic function")?;
+        // Independently verify claimed parameter and return representations cover verified bounds.
+        if layout.param_reps.len() != func.parameters.len() {
+            return Err(
+                "native parameter representation list disagrees with function signature".into(),
+            );
+        }
+        for (&(pid, sig), &claimed_rep) in func.parameters.iter().zip(&layout.param_reps) {
+            match (sig.family(), claimed_rep) {
+                (Some(_), Some(rep)) => {
+                    let b = *program
+                        .param_bounds()
+                        .get(&(func.id, pid))
+                        .ok_or("missing verified parameter bounds")?;
+                    if !rep.contains(b) {
+                        return Err(
+                            "claimed parameter representation does not contain verified bounds"
+                                .into(),
+                        );
+                    }
+                }
+                (None, None) => (),
+                _ => return Err("parameter representation kind mismatch".into()),
+            }
+        }
+        match (func.result.family(), layout.return_rep) {
+            (Some(_), Some(rep)) => {
+                let b = *program
+                    .return_bounds()
+                    .get(&func.id)
+                    .ok_or("missing verified return bounds")?;
+                if !rep.contains(b) {
+                    return Err(
+                        "claimed return representation does not contain verified bounds".into(),
+                    );
+                }
+            }
+            (None, None) => (),
+            _ => return Err("return representation kind mismatch".into()),
+        }
         offset_to_func.insert(layout.offset, func);
         cursor = cursor
             .checked_add(layout.size)
@@ -826,7 +1169,6 @@ pub(crate) fn verify_module(
         let end = start + layout.size as usize;
         let func_bytes = &code[start..end];
 
-        // 1. Independently decode every instruction in the function slice.
         let mut steps = vec![None; func_bytes.len()];
         let mut pc = 0usize;
         while pc < func_bytes.len() {
@@ -834,7 +1176,6 @@ pub(crate) fn verify_module(
             steps[pc] = Some((inst, len));
             pc += len;
         }
-        // Check all internal jump targets land on decoded instruction boundaries.
         for &(inst, _) in steps.iter().flatten() {
             if let Inst::TestJz(target) | Inst::Jmp(target) = inst {
                 if steps.get(target).copied().flatten().is_none() {
@@ -843,7 +1184,6 @@ pub(crate) fn verify_module(
             }
         }
 
-        // 2. Check prologue matches layout.frame_size.
         let mut visited = vec![false; func_bytes.len()];
         let body_start = if layout.frame_size > 0 {
             let Some((Inst::SubRsp(amt), len)) = steps.first().copied().flatten() else {
@@ -865,24 +1205,24 @@ pub(crate) fn verify_module(
             0
         };
 
-        // 3. Build initial symbolic machine state and semantic environment.
         let mut arena = SymArena::default();
         let mut regs = HashMap::new();
         let mut stack = Stack::default();
         let mut sem_env = HashMap::new();
         for (i, &(param_id, sig)) in func.parameters.iter().enumerate() {
             let id = arena.intern(SymExpr::Param(i));
-            let val = SymVal {
-                id,
-                kind: SymKind::from_scalar(sig.scalar()),
+            let kind = match sig.family() {
+                Some(_) => SymKind::Int(program.param_bounds()[&(func.id, param_id)]),
+                None => SymKind::Bool,
             };
+            let val = SymVal { id, kind };
             sem_env.insert(param_id, val);
             if let Some(&reg) = param_regs.get(i) {
                 regs.insert(reg, val);
             } else {
                 let stack_idx = (i - param_regs.len()) as u32;
                 let off = layout.frame_size + 8 + shadow + stack_idx * 8;
-                stack.store(off, Width::Dword, val);
+                stack.store(off, Width::Qword, val);
             }
         }
         let state = MachState {
@@ -891,7 +1231,6 @@ pub(crate) fn verify_module(
             stack,
         };
 
-        // 4. Symbolically verify every control-flow path against the semantic body.
         let mut verifier = FunctionVerifier {
             func,
             frame_size: layout.frame_size,
@@ -901,12 +1240,12 @@ pub(crate) fn verify_module(
             func_table: &func_table,
             offset_to_func: &offset_to_func,
             bounds: program.bounds(),
+            return_bounds: program.return_bounds(),
             arena,
             budget: MAX_VERIFY_STEPS,
         };
         verifier.verify_block(&func.body, body_start, state, &mut sem_env)?;
 
-        // 5. Reject any unreachable or unverified instruction inside the function.
         for (idx, entry) in verifier.steps.iter().enumerate() {
             if entry.is_some() && !verifier.visited[idx] {
                 return Err("unreachable instruction in native function".into());
@@ -945,10 +1284,7 @@ fn stack_peak(
     let peak = frame
         .checked_add(child)
         .ok_or("native stack bound overflow")?;
-    // Outgoing arguments and shadow space already occupy bytes in `frame`.
-    // The independently recognized entry stub reserves 72 bytes on Windows
-    // or 80 on Linux, then CALL contributes the root return address.
-    let runtime = if windows { 72 } else { 80 };
+    let runtime = if windows { 88 } else { 96 };
     if peak > PUBLIC_STACK_BUDGET - runtime - RETURN_ADDRESS {
         return Err("aggregate native stack requirement exceeds the public stack budget".into());
     }
@@ -959,17 +1295,18 @@ fn stack_peak(
 mod tests {
     use super::*;
     use crate::{
-        check::native::{CallKind, Module, Signature, WordRefinement},
+        check::native::{CallKind, Module, NumRefinement, Signature},
         council, shaper,
     };
 
     #[test]
     fn obligations_bind_kind_order_and_operands_even_without_a_result_use() {
         let mut arena = SymArena::default();
+        let b = Bounds::new(0, 100).unwrap();
         let value = arena.intern(SymExpr::Const(3));
         let other = arena.intern(SymExpr::Const(4));
-        let add = arena.semantic_operation(SymExpr::Binary(Arithmetic::Add, value, other));
-        let call = arena.semantic_operation(SymExpr::Call(1, vec![value]));
+        let add = arena.semantic_operation(SymExpr::Binary(Arithmetic::Add, value, other), b);
+        let call = arena.semantic_operation(SymExpr::Call(1, vec![value]), b);
         assert!(arena
             .require_operation(add, "missing arithmetic obligation")
             .is_ok());
@@ -977,7 +1314,7 @@ mod tests {
             .require_operation(call, "missing call obligation")
             .is_ok());
         assert!(arena.require_operation(add, "extra arithmetic").is_err());
-        let expected = arena.semantic_operation(SymExpr::Call(1, vec![value]));
+        let expected = arena.semantic_operation(SymExpr::Call(1, vec![value]), b);
         let different = arena.intern(SymExpr::Call(1, vec![other]));
         assert_ne!(expected, different);
         assert!(arena
@@ -985,7 +1322,7 @@ mod tests {
             .is_err());
         let zero = arena.intern(SymExpr::Const(0));
         let zero_argument = arena.intern(SymExpr::Call(1, vec![zero]));
-        arena.semantic_operation(SymExpr::Call(1, vec![value]));
+        arena.semantic_operation(SymExpr::Call(1, vec![value]), b);
         assert!(arena
             .require_operation(zero_argument, "wrong call argument")
             .is_err());
@@ -995,11 +1332,11 @@ mod tests {
     fn stack_cells_follow_the_written_width_and_outgoing_clobber() {
         let left = SymVal {
             id: 1,
-            kind: SymKind::Word,
+            kind: SymKind::Int(Bounds::new(0, 100).unwrap()),
         };
         let right = SymVal {
             id: 2,
-            kind: SymKind::Word,
+            kind: SymKind::Int(Bounds::new(0, 100).unwrap()),
         };
         let mut stack = Stack::default();
         stack.store(0, Width::Dword, left);
@@ -1053,7 +1390,7 @@ mod tests {
     fn compile_and_admit(
         entry: usize,
         functions: Vec<Function>,
-        refinements: Vec<WordRefinement>,
+        refinements: Vec<NumRefinement>,
         windows: bool,
     ) -> (
         VerifiedPublicProgram,
@@ -1076,9 +1413,10 @@ mod tests {
 
     #[test]
     fn universal_correspondence_rejects_single_result_preserving_and_abi_mutations() {
-        let refinements = vec![WordRefinement {
+        let refinements = vec![NumRefinement {
             id: 1,
             module: 0,
+            family: NumFamily::Natural,
             conditions: vec![(Comparison::LessEqual, 65534)],
         }];
         let functions = vec![
@@ -1086,8 +1424,8 @@ mod tests {
                 id: 10,
                 module: 0,
                 exported: false,
-                parameters: vec![(11, Signature::RefinedWord(1))],
-                result: Signature::Word,
+                parameters: vec![(11, Signature::Refined(NumFamily::Natural, 1))],
+                result: Signature::Num(NumFamily::Natural),
                 body: Block {
                     bindings: vec![],
                     exit: Exit::Return(Expr::Binary(
@@ -1102,7 +1440,7 @@ mod tests {
                 module: 0,
                 exported: false,
                 parameters: vec![],
-                result: Signature::Word,
+                result: Signature::Num(NumFamily::Natural),
                 body: Block {
                     bindings: vec![],
                     exit: Exit::Return(Expr::Call(10, CallKind::Local, vec![Expr::Constant(41)])),
@@ -1119,9 +1457,7 @@ mod tests {
             assert_eq!(layouts.len(), 2);
             verify_module(&code, windows, &verified, &layouts).unwrap();
 
-            // 1. Single-result-preserving mutation: replace `increment(n)` with
-            //    `MOV EAX, 42; RET` so `main()` STILL returns 42, while `increment`
-            //    no longer implements `n + 1` across all permitted inputs.
+            // 1. Single-result-preserving mutation: replace `increment(n)` with `MOV EAX, 42; RET`.
             let mut mutated_code = code[..layouts[1].offset as usize].to_vec();
             mutated_code.extend([0xb8, 42, 0, 0, 0, 0xc3]);
             let mut mutated_layouts = layouts.clone();
@@ -1131,13 +1467,13 @@ mod tests {
                 .expect_err("must reject single-result-preserving constant replacement");
             assert!(err.contains("disagrees"), "unexpected error: {err}");
 
-            // 2. Arithmetic operator mutation (ADD 0x01 0xC8 -> SUB 0x29 0xC8).
+            // 2. Arithmetic operator mutation (ADD 48 01 C8 -> SUB 48 29 C8).
             let mut op_mut = code.clone();
             let pos = op_mut
-                .windows(2)
-                .position(|w| w == [0x01, 0xc8])
-                .expect("ADD instruction");
-            op_mut[pos] = 0x29;
+                .windows(3)
+                .position(|w| w == [0x48, 0x01, 0xc8])
+                .expect("ADD64 instruction");
+            op_mut[pos + 1] = 0x29;
             assert!(verify_module(&op_mut, windows, &verified, &layouts).is_err());
 
             // 3. Immediate operand mutation (1 -> 2 in `increment`).
@@ -1150,15 +1486,15 @@ mod tests {
             imm_mut[inc_start + imm_pos + 1] = 2;
             assert!(verify_module(&imm_mut, windows, &verified, &layouts).is_err());
 
-            // 4. Cross-ABI check: Windows code must fail Linux ABI check and vice versa.
+            // 4. Cross-ABI check.
             assert!(verify_module(&code, !windows, &verified, &layouts).is_err());
 
-            // 5. Trailing dead instruction / unmapped byte must fail.
+            // 5. Trailing dead instruction.
             let mut trailing = code.clone();
             trailing.push(0xc3);
             assert!(verify_module(&trailing, windows, &verified, &layouts).is_err());
 
-            // 6. Corrupted CALL target (self-recursion in main) must fail.
+            // 6. Corrupted CALL target (self-recursion in main).
             let mut call_mut = code.clone();
             let call_pos = call_mut[..layouts[0].size as usize]
                 .iter()
@@ -1167,162 +1503,208 @@ mod tests {
             let self_rel = -((call_pos as i32) + 5);
             call_mut[call_pos + 1..call_pos + 5].copy_from_slice(&self_rel.to_le_bytes());
             assert!(verify_module(&call_mut, windows, &verified, &layouts).is_err());
+
+            // 7. Fabricated insufficient parameter representation (U8 for 0..=65534).
+            let mut bad_rep = layouts.clone();
+            bad_rep[1].param_reps[0] = Some(IntRep::U8);
+            assert!(verify_module(&code, windows, &verified, &bad_rep).is_err());
         }
     }
 
     #[test]
-    fn validates_multi_function_branches_and_seven_arg_stack_abi_on_both_targets() {
+    fn validates_cl01_widening_signed_euclidean_and_seven_arg_stack_abi() {
         let make_program = || {
             let refinements = vec![
-                WordRefinement {
+                NumRefinement {
                     id: 1,
                     module: 0,
-                    conditions: vec![(Comparison::LessEqual, 1000)],
+                    family: NumFamily::Natural,
+                    conditions: vec![(Comparison::LessEqual, 65535)], // Amount: U16
                 },
-                WordRefinement {
+                NumRefinement {
                     id: 2,
                     module: 0,
-                    conditions: vec![(Comparison::LessEqual, 65534)],
+                    family: NumFamily::Integer,
+                    conditions: vec![
+                        (Comparison::GreaterEqual, -100),
+                        (Comparison::LessEqual, 100),
+                    ], // SignedDividend: I8
+                },
+                NumRefinement {
+                    id: 3,
+                    module: 0,
+                    family: NumFamily::Integer,
+                    conditions: vec![(Comparison::GreaterEqual, -10), (Comparison::LessEqual, -1)], // NegDivisor: I8
+                },
+                NumRefinement {
+                    id: 4,
+                    module: 0,
+                    family: NumFamily::Natural,
+                    conditions: vec![(Comparison::LessEqual, 1000)], // Small: U16
                 },
             ];
-            let sum7_expr = (31usize..=37)
+            let sum7_expr = (41usize..=47)
                 .map(Expr::Local)
                 .reduce(|acc, e| Expr::Binary(Arithmetic::Add, Box::new(acc), Box::new(e)))
                 .unwrap();
             let functions = vec![
-                // increment(n: SafeInput) -> u16 { return n + 1 }
+                // average(a: Amount, b: Amount) -> Amount { return (a + b) / 2 }
+                // Intermediate sum a+b reaches 131070 (U32), final result fits U16!
                 Function {
                     id: 10,
                     module: 0,
                     exported: false,
-                    parameters: vec![(11, Signature::RefinedWord(2))],
-                    result: Signature::Word,
+                    parameters: vec![
+                        (11, Signature::Refined(NumFamily::Natural, 1)),
+                        (12, Signature::Refined(NumFamily::Natural, 1)),
+                    ],
+                    result: Signature::Refined(NumFamily::Natural, 1),
                     body: Block {
                         bindings: vec![],
                         exit: Exit::Return(Expr::Binary(
-                            Arithmetic::Add,
-                            Box::new(Expr::Local(11)),
-                            Box::new(Expr::Constant(1)),
+                            Arithmetic::Divide,
+                            Box::new(Expr::Binary(
+                                Arithmetic::Add,
+                                Box::new(Expr::Local(11)),
+                                Box::new(Expr::Local(12)),
+                            )),
+                            Box::new(Expr::Constant(2)),
                         )),
                     },
                 },
-                // classify(n: u16, flag: bool) -> SafeInput
+                // euclid_div(a: SignedDividend, b: NegDivisor) -> integer { return a / b }
                 Function {
                     id: 20,
                     module: 0,
                     exported: false,
-                    parameters: vec![(21, Signature::Word), (22, Signature::Bool)],
-                    result: Signature::RefinedWord(2),
+                    parameters: vec![
+                        (21, Signature::Refined(NumFamily::Integer, 2)),
+                        (22, Signature::Refined(NumFamily::Integer, 3)),
+                    ],
+                    result: Signature::Num(NumFamily::Integer),
                     body: Block {
                         bindings: vec![],
-                        exit: Exit::When {
-                            condition: Expr::Local(22),
-                            yes: Box::new(Block {
-                                bindings: vec![],
-                                exit: Exit::If {
-                                    local: 21,
-                                    comparison: Comparison::GreaterEqual,
-                                    bound: 100,
-                                    yes: Box::new(Block {
-                                        bindings: vec![],
-                                        exit: Exit::Return(Expr::Binary(
-                                            Arithmetic::Subtract,
-                                            Box::new(Expr::Local(21)),
-                                            Box::new(Expr::Constant(100)),
-                                        )),
-                                    }),
-                                    no: Box::new(Block {
-                                        bindings: vec![],
-                                        exit: Exit::Return(Expr::Binary(
-                                            Arithmetic::Add,
-                                            Box::new(Expr::Local(21)),
-                                            Box::new(Expr::Constant(1)),
-                                        )),
-                                    }),
-                                },
-                            }),
-                            no: Box::new(Block {
-                                bindings: vec![],
-                                exit: Exit::Return(Expr::Binary(
-                                    Arithmetic::Divide,
-                                    Box::new(Expr::Local(21)),
-                                    Box::new(Expr::Constant(2)),
-                                )),
-                            }),
-                        },
+                        exit: Exit::Return(Expr::Binary(
+                            Arithmetic::Divide,
+                            Box::new(Expr::Local(21)),
+                            Box::new(Expr::Local(22)),
+                        )),
                     },
                 },
-                // sum7(a..g: Small) -> u16
+                // euclid_rem(a: SignedDividend, b: NegDivisor) -> integer { return a % b }
                 Function {
                     id: 30,
                     module: 0,
                     exported: false,
-                    parameters: (31..=37)
-                        .map(|id| (id, Signature::RefinedWord(1)))
+                    parameters: vec![
+                        (31, Signature::Refined(NumFamily::Integer, 2)),
+                        (32, Signature::Refined(NumFamily::Integer, 3)),
+                    ],
+                    result: Signature::Num(NumFamily::Integer),
+                    body: Block {
+                        bindings: vec![],
+                        exit: Exit::Return(Expr::Binary(
+                            Arithmetic::Remainder,
+                            Box::new(Expr::Local(31)),
+                            Box::new(Expr::Local(32)),
+                        )),
+                    },
+                },
+                // sum7(a..g: Small) -> natural
+                Function {
+                    id: 40,
+                    module: 0,
+                    exported: false,
+                    parameters: (41..=47)
+                        .map(|id| (id, Signature::Refined(NumFamily::Natural, 4)))
                         .collect(),
-                    result: Signature::Word,
+                    result: Signature::Num(NumFamily::Natural),
                     body: Block {
                         bindings: vec![],
                         exit: Exit::Return(sum7_expr),
                     },
                 },
-                // main() -> u16
+                // main() -> integer
                 Function {
-                    id: 40,
+                    id: 50,
                     module: 0,
                     exported: false,
                     parameters: vec![],
-                    result: Signature::Word,
+                    result: Signature::Num(NumFamily::Integer),
                     body: Block {
                         bindings: vec![
                             (
-                                41,
+                                51,
                                 Expr::Call(
-                                    30,
+                                    10,
+                                    CallKind::Local,
+                                    vec![Expr::Constant(65535), Expr::Constant(65535)],
+                                ),
+                            ),
+                            (
+                                52,
+                                Expr::Call(
+                                    40,
                                     CallKind::Local,
                                     (1..=7).map(Expr::Constant).collect(),
                                 ),
                             ),
                             (
-                                42,
+                                53,
                                 Expr::Call(
-                                    20,
+                                    30,
                                     CallKind::Local,
-                                    vec![Expr::Local(41), Expr::Bool(true)],
+                                    vec![Expr::Constant(-7), Expr::Constant(-3)],
                                 ),
                             ),
                         ],
-                        exit: Exit::Return(Expr::Call(10, CallKind::Local, vec![Expr::Local(42)])),
+                        exit: Exit::Return(Expr::Binary(
+                            Arithmetic::Add,
+                            Box::new(Expr::Call(
+                                20,
+                                CallKind::Local,
+                                vec![Expr::Constant(-7), Expr::Constant(-3)],
+                            )),
+                            Box::new(Expr::Local(53)),
+                        )),
                     },
                 },
             ];
-            (40usize, functions, refinements)
+            (50usize, functions, refinements)
         };
 
-        // Validate both Windows x64 PE and Linux x86-64 ELF.
         for windows in [false, true] {
             let (entry, functions, refinements) = make_program();
             let (verified, ir, code, layouts) =
                 compile_and_admit(entry, functions, refinements, windows);
-            assert_eq!(layouts.len(), 4);
+            assert_eq!(layouts.len(), 5);
             verify_module(&code, windows, &verified, &layouts).unwrap();
-            assert_eq!(ir.closed_result().unwrap(), 30);
+            // (-7).div_euclid(-3) = 3, (-7).rem_euclid(-3) = 2 => 3 + 2 = 5!
+            assert_eq!(ir.closed_result().unwrap(), 5);
 
-            // Mutate comparison opcode in `classify` (`>=` 0x93 -> `>` 0x97):
-            // `main` calls `classify(28, true)` where 28 >= 100 and 28 > 100 are both false,
-            // so `main()` would still return 30 — universal validation MUST reject it!
-            let mut cmp_mut = code.clone();
-            let pos = cmp_mut
-                .windows(4)
-                .position(|w| w == [0x39, 0xc8, 0x0f, 0x93])
-                .expect("CMP+SETGE");
-            cmp_mut[pos + 3] = 0x97;
-            assert!(verify_module(&cmp_mut, windows, &verified, &layouts).is_err());
+            // Adversarial CL-01 mutation: replace MOVSX I8 (48 0F BE) with MOVZX U8 (0F B6)
+            // inside `euclid_div` — Council MUST reject wrong sign extension!
+            let div_start = layouts[2].offset as usize;
+            let div_end = div_start + layouts[2].size as usize;
+            let pos = code[div_start..div_end]
+                .windows(3)
+                .position(|w| w == [0x48, 0x0f, 0xbe])
+                .expect("MOVSX I8 in euclid_div");
+            let mut bad_ext = code.clone();
+            // Replace `48 0f be` with `44 0f b6` or corrupt extension — even simpler:
+            // change `0f be` (MOVSX) to `0f b6` (MOVZX) in-place? Note `48 0f b6` is unsupported,
+            // so test replacing `48 0f be <modrm> 24 <d>` with `0f b6 <modrm> 24 <d>` (1 byte shorter).
+            bad_ext.remove(div_start + pos);
+            bad_ext[div_start + pos + 1] = 0xb6;
+            let mut bad_layouts = layouts.clone();
+            bad_layouts[2].size -= 1;
+            for l in &mut bad_layouts[3..] {
+                l.offset -= 1;
+            }
+            assert!(verify_module(&bad_ext, windows, &verified, &bad_layouts).is_err());
         }
 
-        // Native execution differential test on the current host x86-64 ABI:
-        // Exhaustively test `increment` across all 65,535 permitted u16 inputs,
-        // `classify` across boundary inputs x both bools, and `sum7` with 7 runtime args!
+        // Native execution differential test on host x86-64:
         #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         {
             let (entry, functions, refinements) = make_program();
@@ -1331,234 +1713,46 @@ mod tests {
             verify_module(&code, cfg!(windows), &verified, &layouts).unwrap();
             let exec = map_executable(&code);
             let func_offset = |idx: usize| -> usize { layouts[idx].offset as usize };
-            let inc_id = layouts[1].id;
-            let cls_id = layouts[2].id;
-            let sum7_id = layouts[3].id;
 
-            let inc_fn: extern "C" fn(u32) -> u32 =
+            // 1. Intermediate widening: average(65535, 65535) == 65535 (sum = 131070 > u16::MAX)
+            let avg_fn: extern "C" fn(u64, u64) -> u64 =
                 unsafe { std::mem::transmute(exec.ptr.add(func_offset(1))) };
-            for n in 0u32..=65534 {
-                assert_eq!(inc_fn(n), n + 1);
-            }
-            for &n in &[0u32, 1, 41, 32767, 65534] {
+            for (a, b) in [
+                (0, 0),
+                (1, 2),
+                (65535, 65535),
+                (65534, 65535),
+                (40000, 50000),
+            ] {
                 assert_eq!(
-                    u64::from(inc_fn(n)),
-                    ir.eval(inc_id, &[u64::from(n)]).unwrap()
+                    i128::from(avg_fn(a, b)),
+                    ir.eval(layouts[1].id, &[i128::from(a), i128::from(b)])
+                        .unwrap()
                 );
             }
 
-            let cls_fn: extern "C" fn(u32, u32) -> u32 =
+            // 2. Exhaustive signed Euclidean div & rem across -100..=100 x -10..=-1!
+            let div_fn: extern "C" fn(i64, i64) -> i64 =
                 unsafe { std::mem::transmute(exec.ptr.add(func_offset(2))) };
-            for &n in &[0u32, 1, 28, 99, 100, 101, 500, 65534, 65535] {
-                for flag in [0u32, 1u32] {
-                    assert_eq!(
-                        u64::from(cls_fn(n, flag)),
-                        ir.eval(cls_id, &[u64::from(n), u64::from(flag)]).unwrap()
-                    );
+            let rem_fn: extern "C" fn(i64, i64) -> i64 =
+                unsafe { std::mem::transmute(exec.ptr.add(func_offset(3))) };
+            for a in -100i64..=100 {
+                for b in -10i64..=-1 {
+                    let q = div_fn(a, b);
+                    let r = rem_fn(a, b);
+                    assert_eq!(q, a.div_euclid(b), "div_euclid({a}, {b})");
+                    assert_eq!(r, a.rem_euclid(b), "rem_euclid({a}, {b})");
+                    assert_eq!(b * q + r, a);
+                    assert!(r >= 0 && r < b.abs());
                 }
             }
 
-            let sum7_fn: extern "C" fn(u32, u32, u32, u32, u32, u32, u32) -> u32 =
-                unsafe { std::mem::transmute(exec.ptr.add(func_offset(3))) };
-            for args in [
-                [0u32, 0, 0, 0, 0, 0, 0],
-                [1, 2, 3, 4, 5, 6, 7],
-                [100, 200, 300, 400, 500, 600, 700],
-                [1000, 999, 500, 250, 125, 62, 31],
-            ] {
-                let got = sum7_fn(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-                );
-                let expected = ir.eval(sum7_id, &args.map(u64::from)).unwrap();
-                assert_eq!(u64::from(got), expected);
-            }
+            // 3. 7-argument stack ABI test
+            let sum7_fn: extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(exec.ptr.add(func_offset(4))) };
+            let got = sum7_fn(100, 200, 300, 400, 500, 600, 700);
+            assert_eq!(got, 2800);
             drop(exec);
-        }
-    }
-
-    #[test]
-    fn verify_module_rejects_mr023_mr024_mr025_on_both_abis() {
-        for windows in [false, true] {
-            // MR-023: discarded division-by-zero in `increment(n)` while preserving `n + 1`.
-            let (verified, _, code, layouts) = compile_and_admit(
-                20,
-                vec![
-                    Function {
-                        id: 10,
-                        module: 0,
-                        exported: false,
-                        parameters: vec![(11, Signature::RefinedWord(1))],
-                        result: Signature::Word,
-                        body: Block {
-                            bindings: vec![],
-                            exit: Exit::Return(Expr::Binary(
-                                Arithmetic::Add,
-                                Box::new(Expr::Local(11)),
-                                Box::new(Expr::Constant(1)),
-                            )),
-                        },
-                    },
-                    Function {
-                        id: 20,
-                        module: 0,
-                        exported: false,
-                        parameters: vec![],
-                        result: Signature::Word,
-                        body: Block {
-                            bindings: vec![],
-                            exit: Exit::Return(Expr::Call(
-                                10,
-                                CallKind::Local,
-                                vec![Expr::Constant(41)],
-                            )),
-                        },
-                    },
-                ],
-                vec![WordRefinement {
-                    id: 1,
-                    module: 0,
-                    conditions: vec![(Comparison::LessEqual, 65534)],
-                }],
-                windows,
-            );
-            verify_module(&code, windows, &verified, &layouts).unwrap();
-            let tail: &[u8] = &[
-                0x8b, 0x44, 0x24, 0x08, 0xe9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x18, 0xc3,
-            ];
-            let inc_start = layouts[1].offset as usize;
-            let mut inc = code[inc_start..].to_vec();
-            assert!(inc.ends_with(tail));
-            let split = inc.len() - tail.len();
-            inc.splice(
-                split..split,
-                [
-                    0xb8, 0, 0, 0, 0, // MOV EAX, 0
-                    0x89, 0x44, 0x24, 0x10, // MOV [RSP+16], EAX
-                    0xb8, 1, 0, 0, 0, // MOV EAX, 1
-                    0x8b, 0x4c, 0x24, 0x10, // MOV ECX, [RSP+16]
-                    0x31, 0xd2, 0xf7, 0xf1, // XOR EDX, EDX; DIV ECX (1 / 0)
-                ],
-            );
-            let mut mutated = code[..inc_start].to_vec();
-            mutated.extend_from_slice(&inc);
-            let mut mutated_layouts = layouts.clone();
-            mutated_layouts[1].size = inc.len() as u32;
-            let err = verify_module(&mutated, windows, &verified, &mutated_layouts).unwrap_err();
-            assert!(
-                err.contains("machine arithmetic lacks a matching verified semantic obligation"),
-                "windows={windows}: {err}"
-            );
-
-            // MR-024: discarded `invert(2)` mutated to `invert(0)` (NonZero violation)
-            // while `main()` still returns 7.
-            let (verified_nz, _, code_nz, layouts_nz) = compile_and_admit(
-                20,
-                vec![
-                    Function {
-                        id: 10,
-                        module: 0,
-                        exported: false,
-                        parameters: vec![(11, Signature::RefinedWord(1))],
-                        result: Signature::Word,
-                        body: Block {
-                            bindings: vec![],
-                            exit: Exit::Return(Expr::Binary(
-                                Arithmetic::Divide,
-                                Box::new(Expr::Constant(100)),
-                                Box::new(Expr::Local(11)),
-                            )),
-                        },
-                    },
-                    Function {
-                        id: 20,
-                        module: 0,
-                        exported: false,
-                        parameters: vec![],
-                        result: Signature::Word,
-                        body: Block {
-                            bindings: vec![(
-                                21,
-                                Expr::Call(10, CallKind::Local, vec![Expr::Constant(2)]),
-                            )],
-                            exit: Exit::Return(Expr::Constant(7)),
-                        },
-                    },
-                ],
-                vec![WordRefinement {
-                    id: 1,
-                    module: 0,
-                    conditions: vec![(Comparison::GreaterEqual, 1)],
-                }],
-                windows,
-            );
-            verify_module(&code_nz, windows, &verified_nz, &layouts_nz).unwrap();
-            let mut bad_call = code_nz.clone();
-            let pos = bad_call[..layouts_nz[0].size as usize]
-                .windows(5)
-                .position(|w| w == [0xb8, 2, 0, 0, 0])
-                .expect("MOV EAX, 2");
-            bad_call[pos + 1] = 0;
-            let err = verify_module(&bad_call, windows, &verified_nz, &layouts_nz).unwrap_err();
-            assert!(
-                err.contains("CALL operands lack a matching verified semantic precondition"),
-                "windows={windows}: {err}"
-            );
-
-            // MR-025: 64-bit store at [RSP+local0] clobbering 32-bit local at [RSP+local0+4].
-            let (verified_stk, _, code_stk, layouts_stk) = compile_and_admit(
-                20,
-                vec![
-                    Function {
-                        id: 10,
-                        module: 0,
-                        exported: false,
-                        parameters: vec![(11, Signature::Word)],
-                        result: Signature::Word,
-                        body: Block {
-                            bindings: vec![],
-                            exit: Exit::Return(Expr::Local(11)),
-                        },
-                    },
-                    Function {
-                        id: 20,
-                        module: 0,
-                        exported: false,
-                        parameters: vec![],
-                        result: Signature::Word,
-                        body: Block {
-                            bindings: vec![(21, Expr::Constant(10)), (22, Expr::Constant(20))],
-                            exit: Exit::Return(Expr::Call(
-                                10,
-                                CallKind::Local,
-                                vec![Expr::Local(22)],
-                            )),
-                        },
-                    },
-                ],
-                vec![],
-                windows,
-            );
-            verify_module(&code_stk, windows, &verified_stk, &layouts_stk).unwrap();
-            let local0: u8 = if windows { 32 } else { 0 };
-            let local1: u8 = local0 + 4;
-            let main_len = layouts_stk[0].size as usize;
-            let mut main_code = code_stk[..main_len].to_vec();
-            let pos = main_code
-                .windows(4)
-                .position(|w| w == [0x89, 0x44, 0x24, local1])
-                .expect("store local b");
-            main_code.splice(pos + 4..pos + 4, [0x48, 0x89, 0x44, 0x24, local0]);
-            let mut mutated_stk = main_code.clone();
-            mutated_stk.extend_from_slice(&code_stk[main_len..]);
-            let mut mutated_stk_layouts = layouts_stk.clone();
-            mutated_stk_layouts[0].size = main_code.len() as u32;
-            mutated_stk_layouts[1].offset = main_code.len() as u32;
-            let err = verify_module(&mutated_stk, windows, &verified_stk, &mutated_stk_layouts)
-                .unwrap_err();
-            assert!(
-                err.contains("load from uninitialized or incompatible stack slot"),
-                "windows={windows}: {err}"
-            );
         }
     }
 

@@ -4,7 +4,7 @@ use crate::{lexer::Token, Diagnostic};
 pub struct Refinement<'a> {
     pub name: Token<'a>,
     pub base: Token<'a>,
-    pub conditions: Vec<(Token<'a>, u64)>,
+    pub conditions: Vec<(Token<'a>, i128)>,
 }
 
 #[derive(Debug)]
@@ -89,7 +89,7 @@ pub enum Exit<'a> {
     If {
         name: Token<'a>,
         op: Token<'a>,
-        bound: u64,
+        bound: i128,
         yes: Box<Block<'a>>,
         no: Box<Block<'a>>,
     },
@@ -98,6 +98,7 @@ pub enum Exit<'a> {
 #[derive(Debug)]
 pub enum Expression<'a> {
     Atom(Token<'a>),
+    Negate(Token<'a>, Box<Expression<'a>>),
     Borrow(Token<'a>, BorrowKind),
     Acquire(Token<'a>, Box<Expression<'a>>),
     Call(Option<Token<'a>>, Token<'a>, Vec<Expression<'a>>),
@@ -227,14 +228,20 @@ impl<'a> Parser<'a> {
             inner,
         })
     }
-
-    fn comparison(&mut self) -> Result<(Token<'a>, u64), Diagnostic> {
+    fn comparison(&mut self) -> Result<(Token<'a>, i128), Diagnostic> {
         let op = self.expect("comparison", |t| {
             matches!(t.text, ">=" | "<=" | ">" | "<" | "==" | "!=")
         })?;
-        let bound = self
-            .expect("unsigned integer", |t| t.kind == "number")?
+        let negative = self.take_if("-");
+        let num = self
+            .expect("whole-number literal", |t| t.kind == "number")?
             .integer()?;
+        let bound = if negative {
+            num.checked_neg()
+                .ok_or_else(|| op.error("refinement literal out of range"))?
+        } else {
+            num
+        };
         Ok((op, bound))
     }
 
@@ -310,15 +317,29 @@ impl<'a> Parser<'a> {
             self.symbol("else")?;
             let no = Box::new(self.block(depth + 1)?);
             if let Expression::Binary(op, lhs, rhs) = &condition {
-                if let (Expression::Atom(name), Expression::Atom(bound)) = (&**lhs, &**rhs) {
-                    if op.comparison() && name.kind == "identifier" && bound.kind == "number" {
-                        return Ok(Exit::If {
-                            name: *name,
-                            op: *op,
-                            bound: bound.integer()?,
-                            yes,
-                            no,
-                        });
+                if let Expression::Atom(name) = &**lhs {
+                    if op.comparison() && name.kind == "identifier" {
+                        let bound = match &**rhs {
+                            Expression::Atom(b) if b.kind == "number" => Some(b.integer()?),
+                            Expression::Negate(_, inner) => match &**inner {
+                                Expression::Atom(b) if b.kind == "number" => Some(
+                                    b.integer()?
+                                        .checked_neg()
+                                        .ok_or_else(|| b.error("guard literal out of range"))?,
+                                ),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(bound) = bound {
+                            return Ok(Exit::If {
+                                name: *name,
+                                op: *op,
+                                bound,
+                                yes,
+                                no,
+                            });
+                        }
                     }
                 }
             }
@@ -343,6 +364,13 @@ impl<'a> Parser<'a> {
         }
         let (mut left, mut height) = if let Some(kind) = self.borrow_kind() {
             (Expression::Borrow(self.name()?, kind), 1)
+        } else if let Some(minus) = self.tokens.next_if(|t| t.kind == "symbol" && t.text == "-") {
+            let (inner, child) = self.sized_expression(4, depth + 1)?;
+            let height = child + 1;
+            if height > 64 {
+                return Err(minus.error("expression nesting exceeds 64 levels"));
+            }
+            (Expression::Negate(minus, Box::new(inner)), height)
         } else if self.take_if("(") {
             let inner = self.sized_expression(0, depth + 1)?;
             self.symbol(")")?;

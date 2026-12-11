@@ -78,7 +78,9 @@ fn source_sites(
             while let Some(expr) = expressions.pop() {
                 match expr {
                     Expression::Atom(_) | Expression::Borrow(..) => (),
-                    Expression::Acquire(_, source) => expressions.push(source),
+                    Expression::Acquire(_, source) | Expression::Negate(_, source) => {
+                        expressions.push(source)
+                    }
                     Expression::Binary(_, left, right) => {
                         expressions.extend([left.as_ref(), right.as_ref()])
                     }
@@ -153,7 +155,7 @@ mod tests {
 
     #[test]
     fn admitted_syntax_rejects_missing_extra_and_redirected_calls() {
-        let source = "function f()->u16{return 1} function g()->u16{return f()}";
+        let source = "function f()->natural{return 1} function g()->natural{return f()}";
         let programs =
             [crate::parser::parse(crate::lexer::lex(source).unwrap(), source.len()).unwrap()];
         let imports = [HashMap::new()];

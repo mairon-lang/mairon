@@ -2,11 +2,11 @@
 //! functions. Inconclusive ranges and comparisons keep their Forge obligations.
 use crate::{
     check::{
-        native::{Arithmetic, Comparison},
+        native::{Arithmetic, Comparison, IntRep, NumFamily},
         typed::{Body, Contract, End, Instruction, Term, TermKind, TypedProject},
         Type,
     },
-    council::interval::{domain, Domain, Range, WORD},
+    council::interval::{domain, Domain, Range},
     lexer::Token,
     Diagnostic,
 };
@@ -31,13 +31,21 @@ pub(crate) struct Coverage {
     proved: Vec<Obligation>,
     forge_checked: Vec<Obligation>,
     trusted_returns: Vec<Obligation>,
+    #[serde(skip)]
+    inferred_returns: HashMap<usize, crate::check::native::Bounds>,
+}
+
+impl Coverage {
+    pub(crate) fn inferred_returns(&self) -> &HashMap<usize, crate::check::native::Bounds> {
+        &self.inferred_returns
+    }
 }
 
 type Locals = HashMap<usize, Word>;
 
 #[derive(Clone, Copy)]
 enum Guard {
-    Literal(usize, Comparison, u64),
+    Literal(usize, Comparison, i128),
     Difference(Difference, Comparison),
 }
 
@@ -94,26 +102,29 @@ impl Offset {
 
 #[derive(Clone, Copy)]
 struct Word {
+    family: NumFamily,
     range: Range,
     offset: Option<Offset>,
     residue: Residue,
 }
 
 impl Word {
-    fn ranged(range: Range) -> Self {
+    fn ranged(family: NumFamily, range: Range) -> Self {
         Self {
+            family,
             range,
             offset: None,
             residue: range.singleton().map_or(Residue::ANY, Residue::literal),
         }
     }
 
-    fn literal(value: u16) -> Self {
+    fn literal(family: NumFamily, value: i128) -> Self {
         Self {
+            family,
             range: Range::literal(value),
-            offset: Some(Offset {
+            offset: i64::try_from(value).ok().map(|delta| Offset {
                 origin: None,
-                delta: value.into(),
+                delta,
             }),
             residue: Residue::literal(value),
         }
@@ -127,7 +138,36 @@ impl Word {
         self
     }
 
+    fn negate(self) -> Option<Self> {
+        if self.family != NumFamily::Integer {
+            return None;
+        }
+        let range = self.range.negate()?;
+        let offset = match self.offset {
+            Some(Offset {
+                origin: None,
+                delta,
+            }) => delta.checked_neg().map(|delta| Offset {
+                origin: None,
+                delta,
+            }),
+            _ => None,
+        };
+        Some(Self {
+            family: NumFamily::Integer,
+            range,
+            offset,
+            residue: range
+                .singleton()
+                .map_or_else(|| self.residue.negate(), Residue::literal),
+        })
+    }
+
     fn arithmetic(self, op: Arithmetic, right: Self, relations: &mut Relations) -> Option<Self> {
+        if self.family != right.family {
+            return None;
+        }
+        let family = self.family;
         let offset = self
             .offset
             .and_then(|left| left.arithmetic(op, right.offset?));
@@ -135,15 +175,24 @@ impl Word {
             Some(Offset {
                 origin: None,
                 delta,
-            }) => Range::literal(u16::try_from(delta).ok()?),
+            }) => {
+                let v = i128::from(delta);
+                if family == NumFamily::Natural && v < 0 {
+                    return None;
+                }
+                let r = Range::literal(v);
+                r.fits_native().then_some(r)?
+            }
             _ if matches!(op, Arithmetic::Subtract) => {
                 let bounds = Difference::between(self, right)
-                    .map_or(i64::MIN..=i64::MAX, |difference| {
-                        relations.bounds(difference)
-                    });
-                self.range.subtract(right.range, bounds)?
+                    .map(|difference| {
+                        let r = relations.bounds(difference);
+                        i128::from(*r.start())..=i128::from(*r.end())
+                    })
+                    .unwrap_or(i128::MIN..=i128::MAX);
+                self.range.subtract(right.range, bounds, family)?
             }
-            _ => self.range.arithmetic(op, right.range)?,
+            _ => self.range.arithmetic(op, right.range, family)?,
         };
         let residue = range.singleton().map_or_else(
             || {
@@ -159,6 +208,7 @@ impl Word {
             Residue::literal,
         );
         Some(Self {
+            family,
             range,
             offset,
             residue,
@@ -167,26 +217,22 @@ impl Word {
 }
 
 pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
-    let domains = ir
-        .refinements
-        .iter()
-        .map(|(_, ty)| {
-            if ty.base.text != "u16" || ty.conditions.is_empty() {
-                return Err(ty
-                    .name
-                    .error("Council numeric replay: invalid refinement declaration"));
-            }
-            let domain = domain(ty).ok_or_else(|| {
-                ty.name
-                    .error("Council numeric replay: empty refinement domain")
-            })?;
-            Ok((ty.name.offset, domain))
-        })
-        .collect::<Result<_, Diagnostic>>()?;
+    let mut domains = HashMap::new();
+    for (_, ty) in &ir.refinements {
+        if NumFamily::from_name(ty.base.text).is_none() || ty.conditions.is_empty() {
+            return Err(ty
+                .name
+                .error("Council numeric replay: invalid refinement declaration"));
+        }
+        if let Some(d) = domain(ty) {
+            domains.insert(ty.name.offset, d);
+        }
+    }
     let mut replay = Replay {
         ir,
         domains,
         established_returns: HashSet::new(),
+        inferred_returns: HashMap::new(),
         relations: Relations::default(),
         arithmetic_origins: ArithmeticOrigins::default(),
         coverage: Coverage::default(),
@@ -200,18 +246,28 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
             .iter()
             .filter_map(|(p, _)| {
                 let id = p.name.offset;
-                replay
-                    .start_range(p.ty)
-                    .map(|range| (id, Word::ranged(range).with_origin(Origin::Local(id))))
+                let (family, range) = replay.start_range(p.ty)?;
+                Some((
+                    id,
+                    Word::ranged(family, range).with_origin(Origin::Local(id)),
+                ))
             })
             .collect();
         let fallback_before = replay.coverage.forge_checked.len();
         let trusted_before = replay.coverage.trusted_returns.len();
-        replay.block(&f.body, c, &mut locals);
+        let mut ret_range = None;
+        replay.block(&f.body, c, &mut locals, &mut ret_range);
         if replay.coverage.forge_checked.len() == fallback_before
             && replay.coverage.trusted_returns.len() == trusted_before
         {
             replay.established_returns.insert(c.name.offset);
+            if let Some(r) = ret_range {
+                replay.inferred_returns.insert(c.name.offset, r);
+                replay
+                    .coverage
+                    .inferred_returns
+                    .insert(c.name.offset, r.bounds());
+            }
         }
     }
     Ok(replay.coverage)
@@ -221,6 +277,7 @@ struct Replay<'a, 'r> {
     ir: &'r TypedProject<'a>,
     domains: HashMap<usize, Domain>,
     established_returns: HashSet<usize>,
+    inferred_returns: HashMap<usize, Range>,
     relations: Relations,
     arithmetic_origins: ArithmeticOrigins,
     coverage: Coverage,
@@ -229,25 +286,34 @@ struct Replay<'a, 'r> {
 impl Replay<'_, '_> {
     fn arithmetic(&mut self, op: Arithmetic, left: Word, right: Word) -> Option<Word> {
         let mut result = left.arithmetic(op, right, &mut self.relations)?;
-        // Normalize the evidence only after checking the written operation.
-        // Separate calls do not supply a reusable operand identity.
-        if let (None, Some(left), Some(right)) = (result.offset, left.offset, right.offset) {
-            if let Some(exact) = self.arithmetic_origins.exact_division(op, left, right) {
+        if let (None, Some(left_off), Some(right_off)) = (result.offset, left.offset, right.offset)
+        {
+            if let Some(exact) = self
+                .arithmetic_origins
+                .exact_division(op, left_off, right_off)
+            {
                 if exact.origin.is_none() {
-                    return Some(Word::literal(u16::try_from(exact.delta).ok()?));
+                    let v = i128::from(exact.delta);
+                    if result.family == NumFamily::Natural && v < 0 {
+                        return None;
+                    }
+                    return IntRep::for_bounds(crate::check::native::Bounds::singleton(v))
+                        .map(|_| Word::literal(result.family, v));
                 }
                 result.offset = Some(exact);
             } else {
-                result = result.with_origin(self.arithmetic_origins.origin(op, left, right));
+                result =
+                    result.with_origin(self.arithmetic_origins.origin(op, left_off, right_off));
             }
         }
         Some(result)
     }
 
-    fn start_range(&self, ty: Type<'_>) -> Option<Range> {
+    fn start_range(&self, ty: Type<'_>) -> Option<(NumFamily, Range)> {
         match ty {
-            Type::Integer(None) => Some(WORD),
-            Type::Integer(Some(ty)) => Some(self.domains[&ty.name.offset].range),
+            Type::Num(family, Some(ty)) => {
+                self.domains.get(&ty.name.offset).map(|d| (family, d.range))
+            }
             _ => None,
         }
     }
@@ -274,9 +340,15 @@ impl Replay<'_, '_> {
         word: Option<Word>,
     ) -> bool {
         let proved = match expect {
-            Type::Integer(None) => word.is_some(),
-            Type::Integer(Some(ty)) => word.is_some_and(|w| {
-                self.domains[&ty.name.offset].contains_where(w.range, |k| w.residue.allows(k))
+            Type::Num(family, None) => {
+                word.is_some_and(|w| w.family == family && w.range.fits_native())
+            }
+            Type::Num(family, Some(ty)) => word.is_some_and(|w| {
+                w.family == family
+                    && self
+                        .domains
+                        .get(&ty.name.offset)
+                        .is_some_and(|d| d.contains_where(w.range, |k| w.residue.allows(k)))
             }),
             _ => return true,
         };
@@ -286,7 +358,19 @@ impl Replay<'_, '_> {
 
     fn term(&mut self, term: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Word> {
         match &term.kind {
-            TermKind::Word(value) => Some(Word::literal(*value)),
+            TermKind::Literal(value) => {
+                let family = match term.ty {
+                    Type::Num(f, _) => f,
+                    _ => NumFamily::Natural,
+                };
+                Some(Word::literal(family, *value))
+            }
+            TermKind::Negate(inner) => {
+                let val = self.term(inner, c, locals);
+                let result = val.and_then(Word::negate);
+                self.note(c, term.site, "arithmetic", result.is_some());
+                result
+            }
             TermKind::Bool(_) | TermKind::Borrow(..) => None,
             TermKind::Read(local) => locals.get(&local.declaration.name.offset).copied(),
             TermKind::Compare(_, left, right) => {
@@ -300,12 +384,12 @@ impl Replay<'_, '_> {
             }
             TermKind::Wrap(inner) => {
                 let word = self.term(inner, c, locals);
-                if matches!(inner.ty, Type::Integer(_)) {
+                if let Type::Num(family, _) = inner.ty {
                     self.contract(
                         c,
                         inner.site,
                         "protected_constructor",
-                        Type::Integer(None),
+                        Type::Num(family, None),
                         word,
                     );
                 }
@@ -327,15 +411,21 @@ impl Replay<'_, '_> {
                     let word = self.term(arg, c, locals);
                     covered &= self.contract(c, arg.site, "argument", parameter.ty, word);
                 }
-                // Independent downstream proofs may only use a named
-                // postcondition when its callee and this call both proved it.
                 match callee.result {
-                    Type::Integer(_)
+                    Type::Num(family, Some(ty))
                         if covered && self.established_returns.contains(&callee.name.offset) =>
                     {
-                        self.start_range(callee.result).map(Word::ranged)
+                        self.domains
+                            .get(&ty.name.offset)
+                            .map(|d| Word::ranged(family, d.range))
                     }
-                    Type::Integer(_) if covered => Some(Word::ranged(WORD)),
+                    Type::Num(family, None)
+                        if covered && self.established_returns.contains(&callee.name.offset) =>
+                    {
+                        self.inferred_returns
+                            .get(&callee.name.offset)
+                            .map(|&r| Word::ranged(family, r))
+                    }
                     _ => None,
                 }
             }
@@ -350,14 +440,20 @@ impl Replay<'_, '_> {
         let a = self.term(left, c, locals);
         let b = self.term(right, c, locals);
         match (&left.kind, &right.kind) {
-            (TermKind::Read(l), TermKind::Word(k)) => {
-                Some(Guard::Literal(l.declaration.name.offset, *op, (*k).into()))
+            (TermKind::Read(l), TermKind::Literal(k)) => {
+                Some(Guard::Literal(l.declaration.name.offset, *op, *k))
             }
             _ => Some(Guard::Difference(Difference::between(a?, b?)?, *op)),
         }
     }
 
-    fn block(&mut self, body: &Body<'_>, c: &Contract<'_>, locals: &mut Locals) {
+    fn block(
+        &mut self,
+        body: &Body<'_>,
+        c: &Contract<'_>,
+        locals: &mut Locals,
+        ret_range: &mut Option<Range>,
+    ) {
         for statement in &body.statements {
             if let Instruction::Bind(binding, value) = statement {
                 if let Some(word) = self.term(value, c, locals) {
@@ -369,14 +465,17 @@ impl Replay<'_, '_> {
         match &body.exit {
             End::Return { value, trusted } => {
                 let word = self.term(value, c, locals);
+                if let Some(w) = word {
+                    *ret_range = Some(ret_range.map_or(w.range, |r| r.join(w.range)));
+                }
                 if let Some(site) = trusted {
                     self.coverage.trusted_returns.push(Obligation {
                         function: c.name.offset,
                         offset: site.offset,
                         kind: "return",
                     });
-                    if matches!(c.result, Type::Integer(_)) {
-                        self.contract(c, value.site, "return_word", Type::Integer(None), word);
+                    if let Type::Num(family, _) = c.result {
+                        self.contract(c, value.site, "return_word", Type::Num(family, None), word);
                     }
                 } else {
                     self.contract(c, value.site, "return", c.result, word);
@@ -385,8 +484,8 @@ impl Replay<'_, '_> {
             End::Open {
                 success, failure, ..
             } => {
-                self.block(success, c, locals);
-                self.block(failure, c, locals);
+                self.block(success, c, locals, ret_range);
+                self.block(failure, c, locals, ret_range);
             }
             End::If {
                 local,
@@ -404,11 +503,12 @@ impl Replay<'_, '_> {
                         *comparison,
                         *bound,
                     )),
+                    ret_range,
                 );
             }
             End::When { condition, yes, no } => {
                 let guard = self.guard(condition, c, locals);
-                self.branches([yes, no], c, locals, guard);
+                self.branches([yes, no], c, locals, guard, ret_range);
             }
         }
         for statement in &body.statements {
@@ -424,6 +524,7 @@ impl Replay<'_, '_> {
         c: &Contract<'_>,
         locals: &mut Locals,
         guard: Option<Guard>,
+        ret_range: &mut Option<Range>,
     ) {
         let narrowed = match guard {
             Some(Guard::Literal(id, op, k)) => locals.get(&id).map(|&w| (id, op, k, w)),
@@ -431,8 +532,6 @@ impl Replay<'_, '_> {
         };
         for (arm, outcome) in arms.into_iter().zip([true, false]) {
             if let Some((id, op, k, original)) = narrowed {
-                // Infeasible branches keep their original range for coverage.
-                // This rule makes no separate claim of dead-code proof.
                 let range = original
                     .range
                     .branch(op, k, outcome)
@@ -452,7 +551,7 @@ impl Replay<'_, '_> {
                 let op = if outcome { op } else { op.negated() };
                 self.relations.assume(difference, op);
             }
-            self.block(arm, c, locals);
+            self.block(arm, c, locals, ret_range);
             self.relations.restore(outer);
         }
         if let Some((id, _, _, original)) = narrowed {
@@ -477,13 +576,14 @@ mod tests {
     #[test]
     fn comparison_facts_stay_with_their_operands_and_arm() {
         let text = "
-            function sibling(a:u16, b:u16) -> u16 {
+            type MaxU64 = natural where itself <= 18446744073709551615
+            function sibling(a:MaxU64, b:MaxU64) -> natural {
                 if a >= b { return a - b } else { return a - b }
             }
-            function distinct(a:u16, b:u16, c:u16) -> u16 {
+            function distinct(a:MaxU64, b:MaxU64, c:MaxU64) -> natural {
                 if a >= b { return a - c } else { return 0 }
             }
-            function unchecked(a:u16, b:u16) -> u16 {
+            function unchecked(a:MaxU64, b:MaxU64) -> natural {
                 if a + 1 <= b { return b - a } else { return 0 }
             }";
         let coverage = replay(text);
@@ -503,17 +603,18 @@ mod tests {
     #[test]
     fn chained_bounds_do_not_escape_or_turn_disequality_into_order() {
         let text = "
-            function sibling(a:u16, b:u16, c:u16) -> u16 {
+            type Word = natural where itself <= 65535
+            function sibling(a:Word, b:Word, c:Word) -> natural {
                 if a >= b {
                     if b >= c { return a - c } else { return a - c }
                 } else { return 0 }
             }
-            function unordered(x:u16, y:u16, z:u16) -> u16 {
+            function unordered(x:Word, y:Word, z:Word) -> natural {
                 if x >= y {
                     if y != z { return x - z } else { return 0 }
                 } else { return 0 }
             }
-            function contradictory(p:u16, q:u16, r:u16) -> u16 {
+            function contradictory(p:Word, q:Word, r:Word) -> natural {
                 if p >= q {
                     if q >= r {
                         if r > p { return p - r } else { return 0 }
@@ -537,19 +638,20 @@ mod tests {
     #[test]
     fn residue_coverage_requires_the_correct_class_and_safe_intermediates() {
         let text = "
-            type EvenSample = u16 where itself <= 5 && itself != 1 && itself != 3 && itself != 5
-            function independent(n:u16, m:u16) -> EvenSample {
+            type MaxU64 = natural where itself <= 18446744073709551615
+            type EvenSample = natural where itself <= 5 && itself != 1 && itself != 3 && itself != 5
+            function independent(n:MaxU64, m:MaxU64) -> EvenSample {
                 bind a to n % 3
                 bind b to m % 3
                 return a + b
             }
-            function shifted(n:u16) -> EvenSample {
+            function shifted(n:MaxU64) -> EvenSample {
                 bind a to n % 3
                 bind b to a + 1
                 return a + b
             }
-            function divide(n:u16) -> EvenSample { return (n % 3) * 2 / 2 }
-            function overflow(n:u16) -> EvenSample { return (n + n) - (n + n) }";
+            function divide(n:MaxU64) -> EvenSample { return (n % 3) * 2 / 2 }
+            function overflow(n:MaxU64) -> EvenSample { return (n + n) - (n + n) }";
         let coverage = replay(text);
         for expression in ["+ b", "/ 2", "- (n + n)"] {
             for (offset, _) in text.match_indices(expression) {
@@ -568,11 +670,12 @@ mod tests {
     #[test]
     fn repeated_arithmetic_requires_the_same_operator_and_checked_inputs() {
         let text = "
-            function operands(a:u16, b:u16) -> u16 { return (a % 3) - (b % 3) }
-            function operator(n:u16) -> u16 { return (n % 3) - (n / 3) }
-            function unchecked(n:u16, d:u16) -> u16 { return (n % d) - (n % d) }
-            function source_value(n:u16) -> u16 { return n % 3 }
-            function calls(n:u16) -> u16 { return source_value(n) - source_value(n) }";
+            type Word = natural where itself <= 65535
+            function operands(a:Word, b:Word) -> natural { return (a % 3) - (b % 3) }
+            function operator(n:Word) -> natural { return (n % 3) - (n / 3) }
+            function unchecked(n:Word, d:Word) -> natural { return (n % d) - (n % d) }
+            function source_value(n:Word) -> natural { return n % 3 }
+            function calls(n:Word) -> natural { return source_value(n) - source_value(n) }";
         let coverage = replay(text);
         let sites = ["- (b", "- (n /", "- (n % d)", "% d", "- source_value"];
         for site in sites {
@@ -593,14 +696,15 @@ mod tests {
     #[test]
     fn operand_order_only_disappears_for_checked_commutative_operations() {
         let text = "
-            type Positive = u16 where itself > 0
-            function quotients(a:Positive, b:Positive) -> u16 {
+            type MaxU64 = natural where itself <= 18446744073709551615
+            type Positive = natural where itself > 0 && itself <= 65535
+            function quotients(a:Positive, b:Positive) -> natural {
                 return (a / b) - (b / a)
             }
-            function remainders(a:Positive, b:Positive) -> u16 {
+            function remainders(a:Positive, b:Positive) -> natural {
                 return (a % b) - (b % a)
             }
-            function overflow(n:u16) -> u16 { return (n * 2) - (2 * n) }";
+            function overflow(n:MaxU64) -> natural { return (n * 2) - (2 * n) }";
         let coverage = replay(text);
         for site in ["/ b", "/ a", "% b", "% a"] {
             let offset = text.find(site).unwrap();
@@ -625,13 +729,13 @@ mod tests {
     #[test]
     fn grouping_preserves_multiplicity_and_intermediate_checks() {
         let text = "
-            type Small = u16 where itself <= 3
-            function different_terms(a:Small, b:Small, c:Small) -> u16 {
+            type Small = natural where itself <= 3
+            function different_terms(a:Small, b:Small, c:Small) -> natural {
                 return ((a + b) + b) - (a + (b + c))
             }
-            function unsafe_group() -> u16 { return ((65535 * 2) * 0) - (65535 * (2 * 0)) }";
+            function unsafe_group() -> natural { return ((18446744073709551615 * 2) * 0) - (18446744073709551615 * (2 * 0)) }";
         let coverage = replay(text);
-        for site in ["- (a", "* 2", "- (65535"] {
+        for site in ["- (a", "* 2", "- (18446744073709551615"] {
             let offset = text.find(site).unwrap();
             assert!(coverage
                 .forge_checked
@@ -652,13 +756,13 @@ mod tests {
     #[test]
     fn distribution_keeps_coefficients_and_written_overflow_checks() {
         let text = "
-            type Small = u16 where itself <= 3
-            function different_polynomials(a:Small, b:Small, c:Small) -> u16 {
+            type Small = natural where itself <= 3
+            function different_polynomials(a:Small, b:Small, c:Small) -> natural {
                 return (a * (b + c)) - ((a * b) + (a * b))
             }
-            function overflow() -> u16 { return (65535 * (2 - 1)) - ((65535 * 2) - 65535) }";
+            function overflow() -> natural { return (18446744073709551615 * (2 - 1)) - ((18446744073709551615 * 2) - 18446744073709551615) }";
         let coverage = replay(text);
-        for site in ["- ((a", "* 2", "- ((65535"] {
+        for site in ["- ((a", "* 2", "- ((18446744073709551615"] {
             let offset = text.find(site).unwrap();
             assert!(coverage
                 .forge_checked
@@ -679,13 +783,14 @@ mod tests {
     #[test]
     fn offsets_require_the_same_evaluated_origin_and_checked_operands() {
         let text = "
-            type BelowMax = u16 where itself < 65535
-            function id(n:u16) -> u16 { return n }
-            function separate(a:u16, b:u16) -> u16 { return a - b }
-            function overflow(n:u16) -> u16 { return (n + 1) - (n + 1) }
-            function underflow(n:BelowMax) -> u16 { return n - (n + 1) }
-            function calls(a:u16, b:u16) -> u16 { return id(a) - id(b) }
-            function reuse(n:u16) -> u16 { bind a to id(n) return a - a }";
+            type MaxU64 = natural where itself <= 18446744073709551615
+            type BelowMax = natural where itself < 65535
+            function id(n:MaxU64) -> natural { return n }
+            function separate(a:MaxU64, b:MaxU64) -> natural { return a - b }
+            function overflow(n:MaxU64) -> natural { return (n + 1) - (n + 1) }
+            function underflow(n:BelowMax) -> natural { return n - (n + 1) }
+            function calls(a:MaxU64, b:MaxU64) -> natural { return id(a) - id(b) }
+            function reuse(n:MaxU64) -> natural { bind a to id(n) return a - a }";
         let coverage = replay(text);
         for expression in ["- b", "- (n + 1)", "- id(b)"] {
             let sites: Vec<_> = text
@@ -711,9 +816,10 @@ mod tests {
     #[test]
     fn refuses_to_reuse_a_named_postcondition_from_shadow() {
         let text = "
-            type Positive = u16 where itself > 0
-            function assume(n:u16) -> Positive ! {Shadow} { shadow { return n } }
-            function use(n:u16) -> u16 ! {Shadow} { return 7 / assume(n) }";
+            type Word = natural where itself <= 65535
+            type Positive = natural where itself > 0 && itself <= 65535
+            function assume(n:Word) -> Positive ! {Shadow} { shadow { return n } }
+            function use(n:Word) -> natural ! {Shadow} { return 7 / assume(n) }";
         let coverage = replay(text);
         assert_eq!(coverage.trusted_returns.len(), 1);
         assert!(coverage.forge_checked.iter().any(|entry| {

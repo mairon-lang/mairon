@@ -57,13 +57,13 @@ impl Analysis<'_, '_> {
 
     fn expr(&self, expr: &Term<'_>) -> Origins {
         match &expr.kind {
-            TermKind::Word(_) | TermKind::Bool(_) => Origins::default(),
+            TermKind::Literal(_) | TermKind::Bool(_) => Origins::default(),
+            TermKind::Negate(arg) | TermKind::Wrap(arg) => self.expr(arg),
             TermKind::Read(local) | TermKind::Borrow(local, _) => self.local(*local),
             TermKind::Acquire(arg) => Origins {
                 external: true,
                 ..self.expr(arg)
             },
-            TermKind::Wrap(arg) => self.expr(arg),
             TermKind::Compare(_, left, right) | TermKind::Arithmetic(_, left, right) => {
                 self.expr(left).join(self.expr(right))
             }
