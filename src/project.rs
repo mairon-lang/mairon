@@ -481,8 +481,8 @@ fn build_machine(
         }
     }
     let word = crate::council::check_word(result, &shaper::load_public_result(computed))?;
-    let (rule, image, proof) = match ir.compile(cfg!(windows)) {
-        Some(compiled) => (
+    let (rule, image, proof, fallback) = match ir.compile(cfg!(windows)) {
+        Ok(compiled) => (
             Rule::Machine,
             shaper::image::public_leaf(&compiled.code, cfg!(windows)),
             crate::council::inscription::encode_machine_proof(
@@ -491,14 +491,29 @@ fn build_machine(
                 &compiled.functions,
                 admitted.subject(),
             )?,
+            None,
         ),
-        None => (
-            Rule::PublicProgram,
-            shaper::image::literal(computed, cfg!(windows)),
-            [native.source_digest().as_slice(), admitted.subject()].concat(),
-        ),
+        Err(error) => {
+            let (category, reason) = match error {
+                shaper::EncodeError::Capacity(reason) => ("encoding-limit", reason),
+                shaper::EncodeError::Unsupported(reason) => ("unsupported-encoding", reason.into()),
+                shaper::EncodeError::Invalid(reason) => return Err(reason),
+            };
+            // Deliberate constant evaluation of the independently admitted
+            // pure closed program. The literal is Council's result.
+            (
+                Rule::PublicProgram,
+                shaper::image::literal(result, cfg!(windows)),
+                [native.source_digest().as_slice(), admitted.subject()].concat(),
+                Some(serde_json::json!({"category":category,"reason":reason})),
+            )
+        }
     };
-    publish_public(&word, &proof, rule, &image, output)
+    let mut record = publish_public(&word, &proof, rule, &image, output)?;
+    if let Some(reason) = fallback {
+        record["constant_evaluation"] = reason;
+    }
+    Ok(record)
 }
 fn publish_public(
     word: &crate::council::CheckedWord,

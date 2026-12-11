@@ -688,7 +688,7 @@ impl Functions {
     }
 }
 mod encode;
-pub(crate) use encode::{FunctionLayout, MAX_CODE_SIZE};
+pub(crate) use encode::{EncodeError, FunctionLayout, MAX_CODE_SIZE};
 
 /// The same function and block representation carries the owned input and
 /// its mandatory terminal operation. Only the hosted encoder can consume it.
@@ -808,6 +808,10 @@ mod tests {
             )]),
         };
         assert!(protected_reg.validate().is_err());
+        assert!(matches!(
+            protected_reg.compile(true),
+            Err(EncodeError::Invalid(_))
+        ));
 
         // Uninitialized register read must fail closed.
         protected_reg.functions.get_mut(&1).unwrap().reg_info[0].class = Classification::Public;
@@ -815,6 +819,10 @@ mod tests {
             .instructions
             .clear();
         assert!(protected_reg.validate().is_err());
+        assert!(matches!(
+            protected_reg.compile(false),
+            Err(EncodeError::Invalid(_))
+        ));
 
         // Type mismatch (Bool returned from Word function) must fail closed.
         let bad_type = Functions {

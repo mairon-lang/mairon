@@ -61,6 +61,9 @@ fn check_loader(image: &[u8], windows: bool) -> Result<(), String> {
         {
             return Err("unsupported PE entry or mapping".into());
         }
+        if q(optional + 72) != 0x10_0000 || q(optional + 80) != 0x1000 {
+            return Err("unsupported PE stack reserve or commit".into());
+        }
         let sections = optional + 240;
         for (i, (rva, raw, size, permissions)) in [
             (0x1000, 512, 131, 0x60000020),

@@ -2,7 +2,7 @@ mod functions;
 pub(crate) mod image;
 mod machine;
 use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, Program, Scalar};
-pub(crate) use functions::{FunctionLayout, Functions, MAX_CODE_SIZE};
+pub(crate) use functions::{EncodeError, FunctionLayout, Functions, MAX_CODE_SIZE};
 
 /// x86-64 B8 id. Writing EAX also clears the upper half of RAX.
 pub fn load_public_result(value: u16) -> [u8; 5] {

@@ -2317,6 +2317,43 @@ fn native_build_rejects_a_source_proof_outside_the_independent_native_rules() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn closed_constant_evaluation_reports_an_explicit_encoding_limit() {
+    let dir = std::env::temp_dir().join(format!("forge-constant-rule-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let image = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        &entry,
+        "function main() -> u16 { bind x to 3 if x < 4294967296 { return 7 } else { return 9 } }",
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+    let built = Command::new(binary)
+        .args(["--json", "build"])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let execution = Command::new(&image).output().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    assert_eq!(record["verification"], "closed-public-program");
+    assert_eq!(
+        record["constant_evaluation"]["category"],
+        "unsupported-encoding"
+    );
+    assert!(execution.status.success());
+    assert_eq!(execution.stdout, b"7\n");
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn native_functions_verify_universally_and_reject_single_result_preserving_mutations() {
     use sha2::{Digest, Sha256};
 

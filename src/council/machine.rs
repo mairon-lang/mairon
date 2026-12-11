@@ -11,9 +11,12 @@ use crate::{
     council::public::VerifiedPublicProgram,
     shaper::{FunctionLayout, MAX_CODE_SIZE},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_VERIFY_STEPS: usize = 16_384;
+const GUARD_PAGE: u32 = 4096;
+const RETURN_ADDRESS: u32 = 8;
+const PUBLIC_STACK_BUDGET: u32 = 64 * GUARD_PAGE + 80 + RETURN_ADDRESS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AbiReg {
@@ -52,6 +55,7 @@ fn abi_shadow_space(windows: bool) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Inst {
     SubRsp(u32),
+    ProbeFrame,
     AddRsp(u32),
     MovImm(u32),
     LoadReg(AbiReg, u32),
@@ -135,6 +139,7 @@ fn decode_inst(
 ) -> Result<(Inst, usize), String> {
     let b = &func_bytes[pc..];
     match b {
+        [0xc6, 0x04, 0x24, 0x00, ..] => Ok((Inst::ProbeFrame, 4)),
         [0x48, 0x83, 0xec, d, ..] if *d <= 127 => Ok((Inst::SubRsp(u32::from(*d)), 4)),
         [0x48, 0x81, 0xec, d0, d1, d2, d3, ..] => {
             let amt = u32::from_le_bytes([*d0, *d1, *d2, *d3]);
@@ -289,6 +294,7 @@ struct SymVal {
 struct SymArena {
     exprs: Vec<SymExpr>,
     index: HashMap<SymExpr, usize>,
+    obligations: VecDeque<usize>,
 }
 
 impl SymArena {
@@ -299,6 +305,19 @@ impl SymArena {
         let id = self.exprs.len();
         self.exprs.push(expr.clone());
         self.index.insert(expr, id);
+        id
+    }
+
+    fn require_operation(&mut self, id: usize, diagnostic: &'static str) -> Result<(), String> {
+        if self.obligations.pop_front() != Some(id) {
+            return Err(diagnostic.into());
+        }
+        Ok(())
+    }
+
+    fn semantic_operation(&mut self, expr: SymExpr) -> usize {
+        let id = self.intern(expr);
+        self.obligations.push_back(id);
         id
     }
 
@@ -328,7 +347,7 @@ impl SymArena {
                 let a = self.eval_semantic(a, env, table)?;
                 let b = self.eval_semantic(b, env, table)?;
                 SymVal {
-                    id: self.intern(SymExpr::Binary(*op, a.id, b.id)),
+                    id: self.semantic_operation(SymExpr::Binary(*op, a.id, b.id)),
                     kind: SymKind::Word,
                 }
             }
@@ -347,7 +366,7 @@ impl SymArena {
                     sym_args.push(self.eval_semantic(arg, env, table)?.id);
                 }
                 SymVal {
-                    id: self.intern(SymExpr::Call(*id, sym_args)),
+                    id: self.semantic_operation(SymExpr::Call(*id, sym_args)),
                     kind: SymKind::from_scalar(callee.result.scalar()),
                 }
             }
@@ -359,7 +378,34 @@ impl SymArena {
 struct MachState {
     rsp_allocated: u32,
     regs: HashMap<AbiReg, SymVal>,
-    stack: HashMap<u32, SymVal>,
+    stack: Stack,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Width {
+    Dword = 4,
+    Qword = 8,
+}
+
+#[derive(Clone, Default)]
+struct Stack(HashMap<u32, (Width, SymVal)>);
+
+impl Stack {
+    fn invalidate(&mut self, start: u32, end: u32) {
+        self.0
+            .retain(|&offset, (width, _)| offset >= end || offset + *width as u32 <= start);
+    }
+
+    fn store(&mut self, offset: u32, width: Width, value: SymVal) {
+        self.invalidate(offset, offset + width as u32);
+        self.0.insert(offset, (width, value));
+    }
+
+    fn load(&self, offset: u32, width: Width) -> Option<SymVal> {
+        self.0
+            .get(&offset)
+            .and_then(|&(stored, value)| (stored == width).then_some(value))
+    }
 }
 
 enum StepEvent {
@@ -406,8 +452,8 @@ impl<'a> FunctionVerifier<'a> {
             self.visited[pc] = true;
             let next_pc = pc + len;
             match inst {
-                Inst::SubRsp(_) => {
-                    return Err("unexpected stack allocation inside function body".into())
+                Inst::SubRsp(_) | Inst::ProbeFrame => {
+                    return Err("unexpected stack prologue operation inside function body".into())
                 }
                 Inst::AddRsp(amt) => {
                     if state.rsp_allocated == 0 || amt != state.rsp_allocated {
@@ -448,7 +494,7 @@ impl<'a> FunctionVerifier<'a> {
                         .regs
                         .get(&reg)
                         .ok_or("store from uninitialized register")?;
-                    state.stack.insert(disp, val);
+                    state.stack.store(disp, Width::Dword, val);
                     pc = next_pc;
                 }
                 Inst::StoreRax64(disp) => {
@@ -462,17 +508,17 @@ impl<'a> FunctionVerifier<'a> {
                         .regs
                         .get(&AbiReg::Eax)
                         .ok_or("64-bit store from uninitialized RAX")?;
-                    state.stack.insert(disp, val);
+                    state.stack.store(disp, Width::Qword, val);
                     pc = next_pc;
                 }
                 Inst::LoadReg(reg, disp) => {
                     if state.rsp_allocated != self.frame_size {
                         return Err("stack load with unbalanced stack".into());
                     }
-                    let val = *state
+                    let val = state
                         .stack
-                        .get(&disp)
-                        .ok_or("load from uninitialized stack slot")?;
+                        .load(disp, Width::Dword)
+                        .ok_or("load from uninitialized or incompatible stack slot")?;
                     state.regs.insert(reg, val);
                     pc = next_pc;
                 }
@@ -503,6 +549,10 @@ impl<'a> FunctionVerifier<'a> {
                         state.regs.remove(&AbiReg::Edx);
                     }
                     let id = self.arena.intern(SymExpr::Binary(op, a.id, b.id));
+                    self.arena.require_operation(
+                        id,
+                        "machine arithmetic lacks a matching verified semantic obligation",
+                    )?;
                     state.regs.insert(
                         AbiReg::Eax,
                         SymVal {
@@ -574,23 +624,27 @@ impl<'a> FunctionVerifier<'a> {
                             if off + 8 > self.frame_size {
                                 return Err("CALL stack argument outside frame".into());
                             }
-                            *state
+                            state
                                 .stack
-                                .get(&off)
-                                .ok_or("CALL missing initialized stack argument")?
+                                .load(off, Width::Qword)
+                                .ok_or("CALL missing initialized full-width stack argument")?
                         };
                         if !val.kind.matches_scalar(sig.scalar()) {
                             return Err("CALL argument type disagrees with callee signature".into());
                         }
                         sym_args.push(val.id);
                     }
+                    let id = self.arena.intern(SymExpr::Call(callee.id, sym_args));
+                    self.arena.require_operation(
+                        id,
+                        "CALL operands lack a matching verified semantic precondition",
+                    )?;
+
                     // ABI clobbers all caller-saved registers and outgoing shadow/arg slots.
                     state.regs.clear();
                     let outgoing_end = shadow
                         + (callee.parameters.len().saturating_sub(param_regs.len()) as u32) * 8;
-                    state.stack.retain(|&off, _| off >= outgoing_end);
-
-                    let id = self.arena.intern(SymExpr::Call(callee.id, sym_args));
+                    state.stack.invalidate(0, outgoing_end);
                     state.regs.insert(
                         AbiReg::Eax,
                         SymVal {
@@ -647,65 +701,61 @@ impl<'a> FunctionVerifier<'a> {
             sem_env.insert(*id, val);
             bound.push(*id);
         }
+        // The independently range-verified semantic segment supplies the
+        // exact arithmetic and call obligations, in evaluation order. Both
+        // executions enter it under identical preceding branch predicates.
+        let expected = match &block.exit {
+            Exit::Return(expr)
+            | Exit::When {
+                condition: expr, ..
+            } => self.arena.eval_semantic(expr, sem_env, self.func_table)?.id,
+            Exit::If {
+                local,
+                comparison,
+                bound,
+                ..
+            } => {
+                let lhs = *sem_env.get(local).ok_or("unbound semantic guard local")?;
+                let bound = u32::try_from(*bound)
+                    .map_err(|_| "semantic guard bound exceeds 32-bit machine immediate")?;
+                let rhs = self.arena.intern(SymExpr::Const(bound));
+                self.arena
+                    .intern(SymExpr::Compare(*comparison, lhs.id, rhs))
+            }
+        };
         let event = self.step_until_event(pc, &mut state)?;
-        match (&block.exit, event) {
-            (Exit::Return(expr), StepEvent::Return(actual)) => {
-                let expected = self.arena.eval_semantic(expr, sem_env, self.func_table)?;
-                if actual.id != expected.id
-                    || !actual.kind.matches_scalar(self.func.result.scalar())
-                {
+        let branch = match (&block.exit, event) {
+            (Exit::Return(_), StepEvent::Return(actual)) => {
+                if actual.id != expected || !actual.kind.matches_scalar(self.func.result.scalar()) {
                     return Err("machine return expression disagrees with semantic function".into());
                 }
+                None
             }
             (
-                Exit::When { condition, yes, no },
+                Exit::When { yes, no, .. } | Exit::If { yes, no, .. },
                 StepEvent::Branch {
                     cond,
                     yes_pc,
                     no_pc,
                 },
             ) => {
-                let expected = self
-                    .arena
-                    .eval_semantic(condition, sem_env, self.func_table)?;
-                if cond.id != expected.id {
+                if cond.id != expected {
                     return Err("machine branch condition disagrees with semantic guard".into());
                 }
-                self.verify_block(yes, yes_pc, state.clone(), sem_env)?;
-                self.verify_block(no, no_pc, state, sem_env)?;
-            }
-            (
-                Exit::If {
-                    local,
-                    comparison,
-                    bound: guard_bound,
-                    yes,
-                    no,
-                },
-                StepEvent::Branch {
-                    cond,
-                    yes_pc,
-                    no_pc,
-                },
-            ) => {
-                let lhs = *sem_env.get(local).ok_or("unbound semantic guard local")?;
-                let bound_u32 = u32::try_from(*guard_bound)
-                    .map_err(|_| "semantic guard bound exceeds 32-bit machine immediate")?;
-                let rhs = self.arena.intern(SymExpr::Const(bound_u32));
-                let expected_id = self
-                    .arena
-                    .intern(SymExpr::Compare(*comparison, lhs.id, rhs));
-                if cond.id != expected_id {
-                    return Err("machine guard comparison disagrees with semantic guard".into());
-                }
-                self.verify_block(yes, yes_pc, state.clone(), sem_env)?;
-                self.verify_block(no, no_pc, state, sem_env)?;
+                Some((yes, no, yes_pc, no_pc))
             }
             _ => {
                 return Err(
                     "machine control-flow structure disagrees with semantic function".into(),
                 )
             }
+        };
+        if !self.arena.obligations.is_empty() {
+            return Err("machine segment omitted a verified semantic operation".into());
+        }
+        if let Some((yes, no, yes_pc, no_pc)) = branch {
+            self.verify_block(yes, yes_pc, state.clone(), sem_env)?;
+            self.verify_block(no, no_pc, state, sem_env)?;
         }
         for id in bound {
             sem_env.remove(&id);
@@ -745,7 +795,8 @@ pub(crate) fn verify_module(
                 "native function slices must contiguously partition the code section".into(),
             );
         }
-        if layout.frame_size > 4096 || (layout.frame_size > 0 && layout.frame_size % 16 != 8) {
+        if layout.frame_size > GUARD_PAGE || (layout.frame_size > 0 && layout.frame_size % 16 != 8)
+        {
             return Err("invalid native function stack frame size".into());
         }
         if !seen_ids.insert(layout.id) {
@@ -766,7 +817,10 @@ pub(crate) fn verify_module(
     let param_regs = abi_param_regs(windows);
     let shadow = abi_shadow_space(windows);
 
-    for layout in layouts {
+    let mut ordered: Vec<_> = layouts.iter().collect();
+    ordered.sort_unstable_by_key(|layout| program.bounds()[&layout.id].0);
+    let mut peaks = HashMap::new();
+    for layout in ordered {
         let func = func_table[&layout.id];
         let start = layout.offset as usize;
         let end = start + layout.size as usize;
@@ -798,8 +852,12 @@ pub(crate) fn verify_module(
             if amt != layout.frame_size {
                 return Err("prologue stack allocation disagrees with function layout".into());
             }
+            let Some((Inst::ProbeFrame, probe_len)) = steps.get(len).copied().flatten() else {
+                return Err("missing guard-page touch after stack allocation".into());
+            };
             visited[0] = true;
-            len
+            visited[len] = true;
+            len + probe_len
         } else {
             if matches!(steps.first().copied().flatten(), Some((Inst::SubRsp(_), _))) {
                 return Err("unexpected stack allocation in zero-frame leaf".into());
@@ -810,7 +868,7 @@ pub(crate) fn verify_module(
         // 3. Build initial symbolic machine state and semantic environment.
         let mut arena = SymArena::default();
         let mut regs = HashMap::new();
-        let mut stack = HashMap::new();
+        let mut stack = Stack::default();
         let mut sem_env = HashMap::new();
         for (i, &(param_id, sig)) in func.parameters.iter().enumerate() {
             let id = arena.intern(SymExpr::Param(i));
@@ -824,7 +882,7 @@ pub(crate) fn verify_module(
             } else {
                 let stack_idx = (i - param_regs.len()) as u32;
                 let off = layout.frame_size + 8 + shadow + stack_idx * 8;
-                stack.insert(off, val);
+                stack.store(off, Width::Dword, val);
             }
         }
         let state = MachState {
@@ -854,8 +912,47 @@ pub(crate) fn verify_module(
                 return Err("unreachable instruction in native function".into());
             }
         }
+        let nested = verifier
+            .steps
+            .iter()
+            .flatten()
+            .filter_map(|(inst, _)| match inst {
+                Inst::Call(target) => Some(*target),
+                _ => None,
+            });
+        let peak = stack_peak(layout.frame_size, nested, &peaks, windows)?;
+        peaks.insert(layout.offset, peak);
     }
     Ok(())
+}
+
+fn stack_peak(
+    frame: u32,
+    targets: impl Iterator<Item = u32>,
+    verified_callees: &HashMap<u32, u32>,
+    windows: bool,
+) -> Result<u32, String> {
+    let mut child = 0;
+    for target in targets {
+        let peak = verified_callees
+            .get(&target)
+            .ok_or("stack bound requires a verified call target of lower rank")?;
+        child = child.max(
+            peak.checked_add(RETURN_ADDRESS)
+                .ok_or("native stack bound overflow")?,
+        );
+    }
+    let peak = frame
+        .checked_add(child)
+        .ok_or("native stack bound overflow")?;
+    // Outgoing arguments and shadow space already occupy bytes in `frame`.
+    // The independently recognized entry stub reserves 72 bytes on Windows
+    // or 80 on Linux, then CALL contributes the root return address.
+    let runtime = if windows { 72 } else { 80 };
+    if peak > PUBLIC_STACK_BUDGET - runtime - RETURN_ADDRESS {
+        return Err("aggregate native stack requirement exceeds the public stack budget".into());
+    }
+    Ok(peak)
 }
 
 #[cfg(test)]
@@ -865,6 +962,93 @@ mod tests {
         check::native::{CallKind, Module, Signature, WordRefinement},
         council, shaper,
     };
+
+    #[test]
+    fn obligations_bind_kind_order_and_operands_even_without_a_result_use() {
+        let mut arena = SymArena::default();
+        let value = arena.intern(SymExpr::Const(3));
+        let other = arena.intern(SymExpr::Const(4));
+        let add = arena.semantic_operation(SymExpr::Binary(Arithmetic::Add, value, other));
+        let call = arena.semantic_operation(SymExpr::Call(1, vec![value]));
+        assert!(arena
+            .require_operation(add, "missing arithmetic obligation")
+            .is_ok());
+        assert!(arena
+            .require_operation(call, "missing call obligation")
+            .is_ok());
+        assert!(arena.require_operation(add, "extra arithmetic").is_err());
+        let expected = arena.semantic_operation(SymExpr::Call(1, vec![value]));
+        let different = arena.intern(SymExpr::Call(1, vec![other]));
+        assert_ne!(expected, different);
+        assert!(arena
+            .require_operation(different, "wrong call argument")
+            .is_err());
+        let zero = arena.intern(SymExpr::Const(0));
+        let zero_argument = arena.intern(SymExpr::Call(1, vec![zero]));
+        arena.semantic_operation(SymExpr::Call(1, vec![value]));
+        assert!(arena
+            .require_operation(zero_argument, "wrong call argument")
+            .is_err());
+    }
+
+    #[test]
+    fn stack_cells_follow_the_written_width_and_outgoing_clobber() {
+        let left = SymVal {
+            id: 1,
+            kind: SymKind::Word,
+        };
+        let right = SymVal {
+            id: 2,
+            kind: SymKind::Word,
+        };
+        let mut stack = Stack::default();
+        stack.store(0, Width::Dword, left);
+        stack.store(4, Width::Dword, right);
+        stack.store(8, Width::Dword, right);
+        stack.store(0, Width::Qword, left);
+        assert_eq!(stack.load(0, Width::Qword), Some(left));
+        assert_eq!(stack.load(4, Width::Dword), None);
+        assert_eq!(stack.load(8, Width::Dword), Some(right));
+        stack.store(4, Width::Dword, right);
+        assert_eq!(stack.load(0, Width::Qword), None);
+        assert_eq!(stack.load(4, Width::Dword), Some(right));
+        stack.store(0, Width::Qword, right);
+        stack.invalidate(0, 8);
+        assert_eq!(stack.load(0, Width::Qword), None);
+        assert_eq!(stack.load(8, Width::Dword), Some(right));
+        stack.store(8, Width::Qword, right);
+        stack.store(16, Width::Dword, left);
+        stack.invalidate(0, 12);
+        assert_eq!(stack.load(8, Width::Qword), None);
+        assert_eq!(stack.load(16, Width::Dword), Some(left));
+    }
+
+    #[test]
+    fn stack_bound_charges_frames_and_return_addresses_at_each_level() {
+        for windows in [false, true] {
+            let mut checked = HashMap::new();
+            checked.insert(
+                10,
+                stack_peak(40, [].into_iter(), &checked, windows).unwrap(),
+            );
+            checked.insert(
+                20,
+                stack_peak(72, [10].into_iter(), &checked, windows).unwrap(),
+            );
+            assert_eq!(
+                stack_peak(104, [10, 20].into_iter(), &checked, windows).unwrap(),
+                232
+            );
+            assert!(stack_peak(40, [30].into_iter(), &checked, windows).is_err());
+            assert!(stack_peak(
+                40,
+                [40].into_iter(),
+                &HashMap::from([(40, PUBLIC_STACK_BUDGET)]),
+                windows
+            )
+            .is_err());
+        }
+    }
 
     fn compile_and_admit(
         entry: usize,
