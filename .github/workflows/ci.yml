@@ -135,11 +135,24 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Compile and kernel-check formal models
-        working-directory: proofs
+      - name: Install Coq
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends coq
-          for model in $(coqdep -sort *.v); do coqc "$model"; done
+      - name: Compile formal models
+        working-directory: proofs
+        run: |
+          echo "Sorting formal models by dependency"
+          sorted_models=$(coqdep -sort *.v)
+          TIMEFORMAT='Elapsed: %3Rs'
+          for model in $sorted_models; do
+            echo "Compiling $model"
+            time coqc "$model"
+          done
+      - name: Kernel-check formal models
+        working-directory: proofs
+        run: |
           models=(*.v)
-          coqchk -silent "${models[@]%.v}"
+          echo "Checking ${#models[@]} compiled models with coqchk"
+          TIMEFORMAT='Elapsed: %3Rs'
+          time coqchk -silent "${models[@]%.v}"
