@@ -3,8 +3,9 @@
 ```ebnf
 file        = { "import" name | refinement | resource | function } ;
 resource    = "linear" "resource" name ;
-refinement  = "type" name "=" "u16" "where" comparison { "&&" comparison } ;
-comparison  = "itself" relop number ;
+refinement  = "type" name "=" ( "natural" | "integer" ) "where" comparison { "&&" comparison } ;
+comparison  = "itself" relop signed_num ;
+signed_num  = [ "-" ] number ;
 function    = [ "export" ] "function" name "(" [ parameter { "," parameter } ] ")"
               "->" type_name [ "!" "{" [ name { "," name } ] "}" ]
               block ;
@@ -15,18 +16,23 @@ conditional = "if" ( expr | "bind" name "to" "Disk" "." "open" "(" path ")" )
 relop       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
 expr        = sum { relop sum } ;
 sum         = product { ( "+" | "-" ) product } ;
-product     = primary { ( "*" | "/" | "%" ) primary } ;
+product     = unary { ( "*" | "/" | "%" ) unary } ;
+unary       = "-" unary | primary ;
 primary     = "true" | "false" | number | name | [ name "." ] name "(" [ expr { "," expr } ] ")"
               | "(" expr ")" | ( "show" | "lend" ) name ;
 parameter   = name ":" [ "show" | "lend" ] type_name ;
-type_name   = name | "Unseen" "<" ( "u16" | "bool" ) ">" | "UnseenSource" "<" "u16" ">" ;
+type_name   = name | "Unseen" "<" type_name ">" | "UnseenSource" "<" name ">" ;
 ```
 
 `Disk.open` requires a shared `FileRead` parameter bound to the target file. A path literal cannot authorize access. The success arm binds an owned built-in `FileHandle`. `Disk.close` consumes an owned `FileHandle`. Both require the `Disk` capability.
 
-The host-issued `UnseenSource<u16>` is linear. Call `UnseenSource.read(input)` once per source or transfer the owned source. The result is protected. The hosted native subset starts with acquisition, permits a chain of protected moves or comparisons with public literals, and ends with a public integer literal.
+The host-issued `UnseenSource<T>` is linear and requires `T` to be a named `natural` refinement admitting the complete two-byte acquisition domain `0..=65535` with no excluded values inside `0..=65535` (narrower domains and domains with exclusions fail closed). Call `UnseenSource.read(input)` once per source or transfer the owned source. The result is protected (`Unseen<T>`) and preserves the established `0..=65535` acquisition domain across subsequent secret contracts. The hosted native subset starts with acquisition, permits a chain of protected moves or comparisons with public literals, and ends with a public `natural` literal.
 
-A type name resolves to `bool`, `u16`, a named refinement, or a resource declared with `linear resource Name`. Each refinement has base `u16`. A bare value name refers to a parameter or a local in scope. A name followed by parentheses calls a function declared anywhere in the same file. Arguments must satisfy the callee's parameter types, and its result type must satisfy the caller's return type.
+A type name resolves to `bool`, `natural` (non-negative mathematical integers $\ge 0$), `integer` (signed mathematical integers), a named refinement over `natural` or `integer`, or a resource declared with `linear resource Name`. Public fixed-width integer types (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`) do not exist in the surface language. Every whole-number function parameter (including `Unseen<T>`) must carry finite mathematical bounds via a refinement type; unrefined `natural` or `integer` parameters fail closed. Unrefined `natural` or `integer` return types are permitted when the compiler can infer finite bounds from the function body.
+
+Division (`/`) and remainder (`%`) use Euclidean semantics ($a = b \cdot q + r$, $0 \le r < |b|$) with zero divisors and signed `i64::MIN / -1` rejected statically. Mixing already typed `natural` and `integer` values in arithmetic or comparisons is rejected; non-negative literals adapt to the expected family, while negative literals and unary `-` belong exclusively to `integer`. Numerical comparisons require both operands to share a common 64-bit signed or unsigned domain. Forge automatically selects compact 8/16/32/64-bit signed or unsigned internal storage representations and widens intermediate arithmetic to 64 bits. `main()` may return any bounded `natural` or `integer` value up to 64-bit unsigned or signed range.
+
+A bare value name refers to a parameter or a local in scope. A name followed by parentheses calls a function declared anywhere in the same file. Arguments must satisfy the callee's parameter types, and its result type must satisfy the caller's return type.
 
 Supported capabilities are `Console`, `Disk`, `Network`, `Clock`, `Random`, `Env`, and `Shadow`. Each may occur once in a signature. An omitted or empty list declares a pure function. `Shadow` requires module approval bound to a distributor-authorized project snapshot. In `shadow { return expr }`, Forge trusts the return refinement and still checks the expression and its underlying type.
 
@@ -34,6 +40,6 @@ An import names a `.mai` file in the entry file's directory. It makes that modul
 
 A `show` parameter accepts shared access to the same declared resource type. Explicit `show name` and `lend name` must be call arguments. A `lend` argument needs a mutable `start` binding or a `lend` parameter. Exclusive access conflicts with every overlapping borrow of the same handle. Exclusive references move when used by value. Arguments are evaluated left to right, and borrows remain active through the call. A function can copy and forward a shared parameter. Return types must be owned values.
 
-Use unsigned decimal integer literals. The parser accepts values through the maximum `u64` literal. A returned value must also fit `u16` (0 through 65535) and meet every condition in its result type.
+Use decimal integer literals (with optional leading `-` for `integer`). Values must stay within supported 64-bit unsigned (`0..=18446744073709551615`) or signed (`-9223372036854775808..=9223372036854775807`) native representation bounds and satisfy every condition in their declared type.
 
 Names start with an ASCII letter or underscore and may continue with ASCII letters, underscores, and digits. Single quotes escape keywords as names, except `myself` and `itself`. Quoted and unquoted spellings of the same ordinary name refer to the same binding. `to` and `at` are contextual separators and remain ordinary identifiers elsewhere. Whitespace, `//` line comments and non-nesting `/* ... */` comments separate tokens. Omit statement terminators.

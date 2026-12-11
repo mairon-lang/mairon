@@ -323,7 +323,32 @@ impl FunctionEmitter<'_> {
                     let rb = self.local_rep(*b)?;
                     self.emit_load_rep(REG_RAX, ra, self.local_offset(*a)?);
                     self.emit_load_rep(REG_RCX, rb, self.local_offset(*b)?);
-                    let signed = ra.signed() || rb.signed();
+                    let signed = match (f.reg_info[a.0].ty, f.reg_info[b.0].ty) {
+                        (ValueType::Bool, ValueType::Bool) => false,
+                        (ValueType::Int(_), ValueType::Int(_)) => {
+                            let (Some(ba), Some(bb)) =
+                                (f.reg_info[a.0].bounds, f.reg_info[b.0].bounds)
+                            else {
+                                return Err(EncodeError::invalid(
+                                    "missing bounds for machine comparison",
+                                ));
+                            };
+                            match crate::check::native::compare_strategy(ba, bb) {
+                                Some(crate::check::native::CompareStrategy::Unsigned64) => false,
+                                Some(crate::check::native::CompareStrategy::Signed64) => true,
+                                None => {
+                                    return Err(EncodeError::invalid(
+                                        "comparison operands exceed common 64-bit signed or unsigned range",
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(EncodeError::invalid(
+                                "incompatible machine comparison operand types",
+                            ))
+                        }
+                    };
                     let cc = match (cmp, signed) {
                         (Comparison::Equal, _) => 0x94,
                         (Comparison::Unequal, _) => 0x95,

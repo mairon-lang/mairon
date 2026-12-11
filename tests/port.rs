@@ -3216,3 +3216,263 @@ function main() -> integer {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn mr030_mr031_mr032_cli_build_run_and_verify() {
+    let dir = std::env::temp_dir().join(format!("forge-mr030-032-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+
+    // 1. MR-031 guarded division + MR-030 mixed-storage signed comparison + MR-032 64-bit boundaries.
+    let entry = dir.join("guarded.mai");
+    let exe = dir.join(format!("guarded{}", std::env::consts::EXE_SUFFIX));
+    let source = "\
+type Word = natural where itself <= 65535
+type Signed100 = integer where itself >= -100 && itself <= 100
+type NonNeg1000 = integer where itself >= 0 && itself <= 1000
+type BigInt = integer where itself >= 0 && itself <= 18446744073709551615
+
+function safe_div(n: Word) -> natural {
+    if n != 0 {
+        return 100 / n
+    } else {
+        return 0
+    }
+}
+
+function safe_sdiv(x: Signed100) -> integer {
+    if x >= 1 {
+        return -100 / x
+    } else {
+        if x <= -1 {
+            return -100 / x
+        } else {
+            return 0
+        }
+    }
+}
+
+function mixed_cmp(a: Signed100, b: NonNeg1000) -> bool {
+    return a < b
+}
+
+function above_i64_max(x: BigInt) -> bool {
+    return x >= 9223372036854775808
+}
+
+function main() -> integer {
+    bind d1 to safe_div(4)
+    bind d2 to safe_sdiv(-7)
+    if mixed_cmp(-5, 10) {
+        if above_i64_max(18446744073709551615) {
+            if d1 == 25 {
+                return d2
+            } else {
+                return -1
+            }
+        } else {
+            return -2
+        }
+    } else {
+        return -3
+    }
+}
+";
+    // -100 div_euclid -7 = 15 (since -7 * 15 + 5 = -100, 0 <= 5 < 7)
+    fs::write(&entry, source).unwrap();
+    let built = Command::new(binary)
+        .args(["--json", "build"])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new(&exe).output().unwrap();
+    assert!(ran.status.success());
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "15");
+    let verified = Command::new(binary)
+        .args(["--json", "verify"])
+        .arg(&exe)
+        .arg("--source")
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+
+    // 2. MR-032: Exact i64::MIN and u64::MAX native executables run and verify.
+    for (name, ret_ty, lit, expected_rep) in [
+        ("i64_min", "integer", "-9223372036854775808", "i64"),
+        ("u64_max", "natural", "18446744073709551615", "u64"),
+    ] {
+        let src = dir.join(format!("{name}.mai"));
+        let bin = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(
+            &src,
+            format!("function main() -> {ret_ty} {{ return {lit} }}"),
+        )
+        .unwrap();
+        let b = Command::new(binary)
+            .args(["build"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+        let r = Command::new(&bin).output().unwrap();
+        assert!(r.status.success());
+        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), lit);
+        let v = Command::new(binary)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
+        let receipt: serde_json::Value = serde_json::from_slice(&v.stdout).unwrap();
+        assert_eq!(receipt["representation"], expected_rep);
+    }
+
+    // 3. MR-030 negative: cross-sign `==` and `<` between [-10, -1] and [0, u64::MAX]
+    //    must fail closed at native build.
+    for op in ["==", "!=", "<", ">="] {
+        let bad_src = dir.join("cross_sign.mai");
+        let bad_bin = dir.join(format!("cross_sign{}", std::env::consts::EXE_SUFFIX));
+        fs::write(
+            &bad_src,
+            format!(
+                "type BigInt = integer where itself >= 0 && itself <= 18446744073709551615\n\
+                 function check_bad(x: BigInt) -> natural {{ if x {op} -1 {{ return 1 }} else {{ return 0 }} }}\n\
+                 function main() -> natural {{ return check_bad(18446744073709551615) }}"
+            ),
+        )
+        .unwrap();
+        let b = Command::new(binary)
+            .args(["build"])
+            .arg(&bad_src)
+            .arg("-o")
+            .arg(&bad_bin)
+            .output()
+            .unwrap();
+        assert!(!b.status.success(), "cross-sign `{op}` must be rejected");
+        assert!(
+            String::from_utf8_lossy(&b.stderr).contains("common 64-bit"),
+            "{}",
+            String::from_utf8_lossy(&b.stderr)
+        );
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mr036_unseen_source_complete_domain_and_preservation() {
+    // 1. Positive: complete 0..=65535 natural refinements and equivalent predicates
+    //    succeed, and the acquired Unseen value preserves the 0..=65535 domain.
+    for pred in [
+        "itself <= 65535",
+        "itself >= 0 && itself <= 65535",
+        "itself < 65536",
+        "itself <= 65535 && itself != 70000",
+    ] {
+        forge(
+            "check",
+            &format!(
+                "type Complete = natural where {pred}\n\
+                 type Equiv = natural where itself >= 0 && itself < 65536\n\
+                 function pass_same(s: UnseenSource<Complete>) -> Unseen<Complete> {{ return UnseenSource.read(s) }}\n\
+                 function pass_equiv(s: UnseenSource<Complete>) -> Unseen<Equiv> {{ return UnseenSource.read(s) }}\n\
+                 function pass_unrefined(s: UnseenSource<Complete>) -> Unseen<natural> {{ return UnseenSource.read(s) }}"
+            ),
+            None,
+        );
+    }
+
+    // 2. Negative: narrower domains, domains with exclusions in 0..=65535, too-wide
+    //    domains, and integer-family domains MUST be rejected for UnseenSource<T>.
+    for (decl, expected) in [
+        (
+            "type Narrow = natural where itself <= 100",
+            "complete 0..=65535 natural refinement",
+        ),
+        (
+            "type Port = natural where itself >= 1 && itself <= 65535",
+            "complete 0..=65535 natural refinement",
+        ),
+        (
+            "type NonZero = natural where itself <= 65535 && itself != 0",
+            "complete 0..=65535 natural refinement",
+        ),
+        (
+            "type Hole = natural where itself <= 65535 && itself != 42",
+            "complete 0..=65535 natural refinement",
+        ),
+        (
+            "type Wide = natural where itself <= 65536",
+            "complete 0..=65535 natural refinement",
+        ),
+        (
+            "type SignedWord = integer where itself >= 0 && itself <= 65535",
+            "bounded natural refinement",
+        ),
+    ] {
+        forge(
+            "check",
+            &format!(
+                "{decl}\nfunction f(s: UnseenSource<Narrow>) -> natural {{ bind x to UnseenSource.read(s) return 0 }}"
+            )
+            .replace(
+                "UnseenSource<Narrow>",
+                &format!(
+                    "UnseenSource<{}>",
+                    decl.split_whitespace().nth(1).unwrap()
+                ),
+            ),
+            Some(expected),
+        );
+    }
+
+    // 3. Negative: acquisition preserves the complete 0..=65535 domain and MUST NOT
+    //    satisfy a narrower or excluded Unseen<T> return or parameter contract.
+    for (target_decl, target_name) in [
+        ("type Narrow = natural where itself <= 100", "Narrow"),
+        (
+            "type NonZero = natural where itself <= 65535 && itself != 0",
+            "NonZero",
+        ),
+        (
+            "type Hole = natural where itself <= 65535 && itself != 42",
+            "Hole",
+        ),
+    ] {
+        forge(
+            "check",
+            &format!(
+                "type Complete = natural where itself <= 65535\n\
+                 {target_decl}\n\
+                 function f(s: UnseenSource<Complete>) -> Unseen<{target_name}> {{ return UnseenSource.read(s) }}"
+            ),
+            Some("secret domain 'Complete' does not satisfy"),
+        );
+        forge(
+            "check",
+            &format!(
+                "type Complete = natural where itself <= 65535\n\
+                 {target_decl}\n\
+                 function sink(x: Unseen<{target_name}>) -> natural {{ return 0 }}\n\
+                 function f(s: UnseenSource<Complete>) -> natural {{ return sink(UnseenSource.read(s)) }}"
+            ),
+            Some("secret domain 'Complete' does not satisfy"),
+        );
+    }
+}

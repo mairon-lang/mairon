@@ -549,20 +549,18 @@ impl<'a> Resolver<'a, '_> {
             }
             Expression::Acquire(t, arg) => {
                 let arg = self.expr(module, arg, scope, None)?;
-                if !matches!(arg.ty, Type::Resource(r) if r == UNSEEN_WORD_SOURCE) {
+                let Type::SecretSource(refinement) = arg.ty else {
                     return Err(t.error("UnseenSource.read requires an owned UnseenSource"));
-                }
+                };
                 (
-                    Type::Secret(native::NumFamily::Natural, None),
+                    Type::Secret(native::NumFamily::Natural, Some(refinement)),
                     TermKind::Acquire(Box::new(arg)),
                 )
             }
             Expression::Borrow(t, kind) => {
                 let local = Self::local(*t, scope)?;
                 let resource = match local.declaration.ty {
-                    Type::Resource(r) if r == UNSEEN_WORD_SOURCE => {
-                        return Err(t.error("UnseenSource must be owned"))
-                    }
+                    Type::SecretSource(_) => return Err(t.error("UnseenSource must be owned")),
                     Type::Resource(r) | Type::Reference(r, _) => r,
                     Type::Secret(..) | Type::SecretBool => {
                         return Err(t.error("secret values cannot be borrowed in this prototype"))

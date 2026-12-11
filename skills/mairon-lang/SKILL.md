@@ -11,7 +11,7 @@ Use `forge build main.mai` to build a new sibling executable and `forge verify <
 
 Use single quotes to escape a keyword as a name, such as `'shadow'`. `myself` and `itself` are reserved even when quoted. Use `bind name to expression` for immutable locals and `start name at expression` for mutable locals. `to` and `at` also work as ordinary names.
 
-Wrap a public `natural`, `integer`, or `bool` with `Unseen(value)`. A comparison with either operand protected yields `Unseen<bool>`. Keep the result protected. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations. `UnseenSource<T>` requires a bounded `natural` refinement fitting `0..=65535`.
+Wrap a public `natural`, `integer`, or `bool` with `Unseen(value)`. A comparison with either operand protected yields `Unseen<bool>`. Keep the result protected. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations. `UnseenSource<T>` requires a named `natural` refinement admitting the complete `0..=65535` domain with no excluded values, and `UnseenSource.read(input)` preserves that domain in the resulting `Unseen<T>`.
 
 ```mairon
 type SecretWord = natural where itself <= 65535

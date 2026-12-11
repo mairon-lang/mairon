@@ -147,6 +147,28 @@ pub(crate) struct Domain {
 }
 
 impl Domain {
+    /// Returns true iff this domain is a `natural` refinement admitting every
+    /// integer in the complete two-byte acquisition domain `0..=65535` with no
+    /// excluded values inside `0..=65535`.
+    pub(crate) fn is_complete_u16(&self) -> bool {
+        self.family == NumFamily::Natural
+            && self.range == Range(0, u16::MAX as i128)
+            && self.excluded.range(0..=(u16::MAX as i128)).next().is_none()
+    }
+
+    /// Returns true iff every mathematical integer admitted by `other` is also
+    /// admitted by `self` (same family, bounding interval containment, and every
+    /// exclusion of `self` within `other.range` is also excluded by `other`).
+    pub(crate) fn contains_domain(&self, other: &Self) -> bool {
+        self.family == other.family
+            && self.range.0 <= other.range.0
+            && other.range.1 <= self.range.1
+            && self
+                .excluded
+                .range(other.range.0..=other.range.1)
+                .all(|v| other.excluded.contains(v))
+    }
+
     pub(super) fn contains(&self, range: Range) -> bool {
         self.contains_where(range, |_| true)
     }

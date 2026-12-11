@@ -58,9 +58,9 @@ Prefer shared infrastructure over short-term platform-specific solutions, even w
 
 The checker and its integration tests use a local Z3 executable. Configure it as described in the README. `src/solver.rs` translates proof obligations to SMT-LIB and handles solver responses. Accept an obligation only when the solver establishes that a counterexample is impossible.
 
-**Always update `skills/mairon-lang/SKILL.md` in the same change whenever its guidance needs to change. Keep the entire file, including frontmatter and examples, within 5,000 tokens.** Keep essential instructions in the entry point and move deeper material into linked files under `references/` as it grows.
+**Always update `skills/mairon-lang/SKILL.md` and every affected file under `skills/mairon-lang/references/` (such as `skills/mairon-lang/references/grammar.md`) in the same change whenever their guidance needs to change. Keep `SKILL.md`, including frontmatter and examples, within 5,000 tokens.** Keep essential instructions in the entry point and move deeper material into linked files under `references/` as it grows.
 
-Before finishing a change to syntax, types, verification guarantees, diagnostics, CLI commands, or standard-library availability, compare the actual compiler behavior with the skill and its linked references. Update affected examples and tests as part of that change. Internal refactors with identical user-visible behavior need no documentation churn.
+Before finishing a change to syntax, grammar, types, verification guarantees, diagnostics, CLI commands, or standard-library availability, audit and compare the actual compiler behavior against `SKILL.md` AND every file under `skills/mairon-lang/references/` (as well as `SPEC.md`, examples, and editor docs). Update all affected references, examples, and tests in the same change so no stale syntax or semantics remain in `references/`. Internal refactors with identical user-visible behavior need no documentation churn.
 
 Use `VISION.md` for long-term design intent and `SPEC.md` for language semantics and implementation status. Teach a feature as available only after Forge implements it. Keep runnable examples in the skill's fenced `mairon` blocks so the CLI integration test checks them. Keep proposed syntax and deliberately failing examples outside those blocks.
 

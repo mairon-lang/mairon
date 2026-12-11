@@ -3,7 +3,7 @@
 //! in topological call order.
 use super::{Block, ContractSite, Exit, Expr, Function, Obligations, Result, Scalar, Table};
 use crate::{
-    check::native::{Bounds, Comparison, IntRep, NumFamily},
+    check::native::{compare_strategy, Bounds, Comparison, IntRep, NumFamily},
     council::interval::Range,
 };
 use std::collections::HashMap;
@@ -138,19 +138,13 @@ impl Checker<'_> {
                 let hint = self.hint(a, locals).or_else(|| self.hint(b, locals));
                 let la = self.expr(a, locals, hint)?;
                 let lb = self.expr(b, locals, hint)?;
-                if let (Some((_, ra)), Some((_, rb))) = (la, lb) {
-                    // Reject cross-sign comparisons where one side exceeds i64::MAX and the other < 0.
-                    let both_nonneg = ra.0 >= 0 && rb.0 >= 0;
-                    let both_i64 = ra.0 >= i128::from(i64::MIN)
-                        && ra.1 <= i128::from(i64::MAX)
-                        && rb.0 >= i128::from(i64::MIN)
-                        && rb.1 <= i128::from(i64::MAX);
-                    if !both_nonneg && !both_i64 {
-                        return Err(
-                            "comparison operands exceed common 64-bit signed or unsigned range"
-                                .into(),
-                        );
+                if let (Some((fa, ra)), Some((fb, rb))) = (la, lb) {
+                    if fa != fb {
+                        return Err("cannot mix natural and integer in comparison".into());
                     }
+                    compare_strategy(ra.bounds(), rb.bounds()).ok_or(
+                        "comparison operands exceed common 64-bit signed or unsigned range",
+                    )?;
                 }
                 None
             }
@@ -227,6 +221,15 @@ impl Checker<'_> {
                 self.block(arm, function, ret_family, locals, inferred_return)?;
             }
         }
+        if family == NumFamily::Natural && k < 0 {
+            return Err("negative guard bound in natural comparison".into());
+        }
+        let bound_range = Range::literal(k);
+        if !bound_range.fits_native() {
+            return Err("guard bound exceeds supported 64-bit representation".into());
+        }
+        compare_strategy(original.bounds(), bound_range.bounds())
+            .ok_or("guard comparison operands exceed common 64-bit signed or unsigned range")?;
         locals.insert(id, (family, original));
         Ok(())
     }

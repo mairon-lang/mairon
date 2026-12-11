@@ -49,9 +49,33 @@ impl Bounds {
     pub const fn contains_value(self, v: i128) -> bool {
         self.lo <= v && v <= self.hi
     }
+}
 
-    pub const fn fits_u16(self) -> bool {
-        self.lo >= 0 && self.hi <= u16::MAX as i128
+/// Sound 64-bit native comparison strategy for two bounded mathematical domains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareStrategy {
+    Unsigned64,
+    Signed64,
+}
+
+/// Select a sound 64-bit native comparison strategy preserving mathematical
+/// equality, inequality, and order across `a` and `b`.
+///
+/// A single 64-bit x86-64 `CMP` preserves mathematical comparison semantics
+/// if and only if both operands lie in a common 64-bit domain:
+/// - `Unsigned64`: both operands fit in `[0, u64::MAX]`.
+/// - `Signed64`: both operands fit in `[i64::MIN, i64::MAX]`.
+///
+/// Returns `None` when one operand may be negative while the other may exceed
+/// `i64::MAX`, in which case a single 64-bit comparison cannot preserve
+/// mathematical equality or ordering.
+pub fn compare_strategy(a: Bounds, b: Bounds) -> Option<CompareStrategy> {
+    if IntRep::U64.contains(a) && IntRep::U64.contains(b) {
+        Some(CompareStrategy::Unsigned64)
+    } else if IntRep::I64.contains(a) && IntRep::I64.contains(b) {
+        Some(CompareStrategy::Signed64)
+    } else {
+        None
     }
 }
 
@@ -418,7 +442,7 @@ impl VerifiedProject<'_> {
         let [(parameter, _)] = contract.parameters.as_slice() else {
             return None;
         };
-        if !matches!(parameter.ty, Type::Resource(source) if source == super::UNSEEN_WORD_SOURCE)
+        if !matches!(parameter.ty, Type::SecretSource(_))
             || !contract.is_entry()
             || !contract.effects.is_empty()
             || !matches!(contract.result, Type::Num(NumFamily::Natural, _))
@@ -529,7 +553,7 @@ impl VerifiedProject<'_> {
         if entry
             .parameters
             .iter()
-            .any(|(b, _)| matches!(b.ty, Type::Resource(r) if r == super::UNSEEN_WORD_SOURCE))
+            .any(|(b, _)| matches!(b.ty, Type::SecretSource(_)))
         {
             return Err(entry.name.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return"));
         }

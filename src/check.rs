@@ -10,10 +10,6 @@ use std::collections::{HashMap, HashSet};
 
 // A missing refinement represents the complete primitive natural or integer family.
 type Domain<'a> = Option<&'a Refinement<'a>>;
-pub(crate) const UNSEEN_WORD_SOURCE: Resource<'static> = Resource {
-    name: "UnseenSource",
-    declaration: None,
-};
 pub(crate) const FILE_READ: Resource<'static> = Resource {
     name: "FileRead",
     declaration: None,
@@ -35,6 +31,7 @@ pub(crate) enum Type<'a> {
     Bool,
     SecretBool,
     Secret(native::NumFamily, Domain<'a>),
+    SecretSource(&'a Refinement<'a>),
 
     Resource(Resource<'a>),
     Reference(Resource<'a>, BorrowKind),
@@ -490,7 +487,8 @@ enum Value<'a> {
     Num(native::NumFamily, String),
     Bool(String),
     SecretBool,
-    Secret(native::NumFamily),
+    Secret(native::NumFamily, Domain<'a>),
+    SecretSource(&'a Refinement<'a>),
     Resource(Resource<'a>),
     Reference(Resource<'a>, BorrowKind),
 }
@@ -520,7 +518,7 @@ impl Type<'_> {
             Self::Reference(_, BorrowKind::Exclusive) | Self::Secret(..) | Self::SecretBool => {
                 Ownership::Affine
             }
-            Self::Resource(_) => Ownership::Linear,
+            Self::Resource(_) | Self::SecretSource(_) => Ownership::Linear,
         }
     }
     fn contract_error(
@@ -541,6 +539,7 @@ impl Type<'_> {
         let actual = match self {
             Self::Num(f, _) => f.name().into(),
             Self::Secret(f, _) => format!("Unseen<{}>", f.name()),
+            Self::SecretSource(r) => format!("UnseenSource<{}>", r.name.text),
             Self::Bool => "bool".into(),
             Self::SecretBool => "Unseen<bool>".into(),
             Self::Resource(r) => r.name.into(),
@@ -569,6 +568,20 @@ impl Type<'_> {
                 "expected a secret value, use Unseen(value) with the matching public scalar type"
                     .into(),
             ),
+            (Type::SecretSource(a), Type::SecretSource(b)) if std::ptr::eq(a, b) => None,
+            (Type::SecretSource(a), Type::SecretSource(b)) => Some(format!(
+                "resource type 'UnseenSource<{}>' differs from 'UnseenSource<{}>'",
+                a.name.text, b.name.text
+            )),
+            (Type::SecretSource(_), Type::Num(..)) => {
+                Some("resource 'UnseenSource' cannot be used as a number".into())
+            }
+            (Type::Num(..), Type::SecretSource(_)) => {
+                Some("a number cannot produce resource 'UnseenSource'".into())
+            }
+            (Type::SecretSource(_), _) | (_, Type::SecretSource(_)) => {
+                Some("UnseenSource resource type mismatch".into())
+            }
             (Type::Reference(a, m), Type::Reference(b, k)) if a == b && m == k => None,
             (_, Type::Reference(b, BorrowKind::Shared)) => {
                 Some(format!("expected a shared reference to '{}'", b.name))
@@ -609,7 +622,8 @@ impl<'a> Value<'a> {
             Self::Num(f, _) => Type::Num(*f, None),
             Self::Resource(r) => Type::Resource(*r),
             Self::Reference(r, k) => Type::Reference(*r, *k),
-            Self::Secret(f) => Type::Secret(*f, None),
+            Self::Secret(f, d) => Type::Secret(*f, *d),
+            Self::SecretSource(r) => Type::SecretSource(r),
             Self::Bool(_) => Type::Bool,
             Self::SecretBool => Type::SecretBool,
         }
@@ -653,7 +667,8 @@ impl<'a> State<'a> {
     ) -> Value<'a> {
         match ty {
             Type::Resource(name) => Value::Resource(name),
-            Type::Secret(family, _) => Value::Secret(family),
+            Type::SecretSource(r) => Value::SecretSource(r),
+            Type::Secret(family, domain) => Value::Secret(family, domain),
             Type::SecretBool => Value::SecretBool,
             Type::Bool => {
                 let var = format!("v{}", site.offset);
@@ -774,6 +789,7 @@ impl<'a> State<'a> {
             Type::Secret(..) | Type::SecretBool => {
                 return Err(site.error("secret values cannot be borrowed in this prototype"))
             }
+            Type::SecretSource(_) => return Err(site.error("UnseenSource must be owned")),
         };
         if kind == BorrowKind::Exclusive && !binding.declaration.writable {
             return Err(
@@ -833,6 +849,37 @@ impl<'a> State<'a> {
                     format!("counterexample {} = {n}; {reason}", t.text)
                 }))
             }
+            (
+                Value::Secret(actual_family, actual_domain),
+                Type::Secret(expected_family, Some(expected_ref)),
+            ) if *actual_family == expected_family => {
+                let Some(actual_ref) = *actual_domain else {
+                    return Ok(Some(format!(
+                        "secret value lacks a proven refinement satisfying '{}'",
+                        expected_ref.name.text
+                    )));
+                };
+                if std::ptr::eq(actual_ref, expected_ref) {
+                    return Ok(None);
+                }
+                let (Some(actual_dom), Some(expected_dom)) = (
+                    crate::council::interval::domain(actual_ref),
+                    crate::council::interval::domain(expected_ref),
+                ) else {
+                    return Ok(Some(format!(
+                        "secret domain cannot be verified against '{}'",
+                        expected_ref.name.text
+                    )));
+                };
+                if expected_dom.contains_domain(&actual_dom) {
+                    Ok(None)
+                } else {
+                    Ok(Some(format!(
+                        "secret domain '{}' does not satisfy '{}'",
+                        actual_ref.name.text, expected_ref.name.text
+                    )))
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -874,12 +921,12 @@ impl<'a> Module<'a> {
             let Some(domain) = crate::council::interval::domain(refinement) else {
                 return Err(inner.error("UnseenSource requires finite mathematical bounds"));
             };
-            if !domain.range.bounds().fits_u16() {
-                return Err(
-                    inner.error("UnseenSource currently supports only 0..=65535 bounded naturals")
-                );
+            if !domain.is_complete_u16() {
+                return Err(inner.error(
+                    "UnseenSource requires a complete 0..=65535 natural refinement without excluded values",
+                ));
             }
-            return Ok(Type::Resource(UNSEEN_WORD_SOURCE));
+            return Ok(Type::SecretSource(refinement));
         }
         if let Some(inner) = ty.inner {
             if ty.borrow.is_some() {
@@ -1083,10 +1130,10 @@ help: return a value satisfying the declared result type '{result}'"
             TermKind::Read(local) => state.take(*local),
             TermKind::Acquire(arg) => {
                 let source = self.eval(function, arg, state)?;
-                if !matches!(source, Value::Resource(r) if r == UNSEEN_WORD_SOURCE) {
+                let Value::SecretSource(refinement) = source else {
                     return Err(site.error("UnseenSource.read requires an owned UnseenSource"));
-                }
-                Ok(Value::Secret(native::NumFamily::Natural))
+                };
+                Ok(Value::Secret(native::NumFamily::Natural, Some(refinement)))
             }
             TermKind::Borrow(..) => {
                 Err(site.error("pass an explicit borrow directly as a function argument"))
@@ -1110,7 +1157,11 @@ help: return a value satisfying the declared result type '{result}'"
                         family.name()
                     )));
                 }
-                Ok(Value::Secret(family))
+                let domain = match arg.ty {
+                    Type::Num(_, d) => d,
+                    _ => None,
+                };
+                Ok(Value::Secret(family, domain))
             }
             TermKind::Call {
                 target, arguments, ..

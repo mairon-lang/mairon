@@ -78,8 +78,9 @@ Proof.
     + destruct (IHagreement2 rest). split; [assumption | apply Forall_app; eauto using matched_operations_are_justified].
 Qed.
 
-Inductive width := dword | qword.
-Definition bytes (w : width) : nat := match w with dword => 4 | qword => 8 end.
+Inductive width := byte | word16 | dword | qword.
+Definition bytes (w : width) : nat :=
+  match w with byte => 1 | word16 => 2 | dword => 4 | qword => 8 end.
 Record cell := { offset : nat; cell_width : width; contents : nat }.
 
 Definition outside (start count : nat) (c : cell) : bool :=

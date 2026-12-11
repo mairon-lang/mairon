@@ -711,7 +711,14 @@ impl Functions {
                     let ta = reg_ty(*a, defined)?;
                     let tb = reg_ty(*b, defined)?;
                     let valid = match (ta, tb) {
-                        (ValueType::Int(_), ValueType::Int(_)) => true,
+                        (ValueType::Int(_), ValueType::Int(_)) => {
+                            let (Some(ba), Some(bb)) =
+                                (f.reg_info[a.0].bounds, f.reg_info[b.0].bounds)
+                            else {
+                                return Err("machine comparison missing operand bounds".into());
+                            };
+                            crate::check::native::compare_strategy(ba, bb).is_some()
+                        }
                         (ValueType::Bool, ValueType::Bool) => {
                             matches!(cmp, Comparison::Equal | Comparison::Unequal)
                         }

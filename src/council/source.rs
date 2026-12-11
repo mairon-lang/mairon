@@ -261,8 +261,7 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
     if !module.imports.is_empty()
         || !module.resources.is_empty()
         || module.types.len() != 1
-        || source_domain.family != NumFamily::Natural
-        || !source_domain.range.bounds().fits_u16()
+        || !source_domain.is_complete_u16()
         || main.name.text != "main"
         || !main.effects.is_empty()
         || ty.name.text != "UnseenSource"

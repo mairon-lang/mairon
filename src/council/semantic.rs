@@ -12,7 +12,7 @@ use crate::{
         typed::{
             BindingDecl, Body, Contract, End, Instruction, Local, Term, TermKind, TypedProject,
         },
-        Effect, Resource, Type, FILE_HANDLE, FILE_READ, UNSEEN_WORD_SOURCE,
+        Effect, Resource, Type, FILE_HANDLE, FILE_READ,
     },
     lexer::Token,
     parser::{BorrowKind, Refinement},
@@ -97,6 +97,7 @@ fn same(a: Type<'_>, b: Type<'_>) -> bool {
         (Type::Num(fa, None), Type::Num(fb, None)) => fa == fb,
         (Type::Secret(fa, Some(a)), Type::Secret(fb, Some(b))) => fa == fb && std::ptr::eq(a, b),
         (Type::Secret(fa, None), Type::Secret(fb, None)) => fa == fb,
+        (Type::SecretSource(a), Type::SecretSource(b)) => std::ptr::eq(a, b),
         (Type::Bool, Type::Bool) | (Type::SecretBool, Type::SecretBool) => true,
         (Type::Resource(x), Type::Resource(y)) => x == y,
         (Type::Reference(x, a), Type::Reference(y, b)) => x == y && a == b,
@@ -106,9 +107,21 @@ fn same(a: Type<'_>, b: Type<'_>) -> bool {
 
 fn compatible(a: Type<'_>, b: Type<'_>) -> bool {
     match (a, b) {
-        (Type::Num(fa, _), Type::Num(fb, _)) | (Type::Secret(fa, _), Type::Secret(fb, _)) => {
-            fa == fb
-        }
+        (Type::Num(fa, _), Type::Num(fb, _)) => fa == fb,
+        (Type::Secret(fa, da), Type::Secret(fb, db)) if fa == fb => match (da, db) {
+            (_, None) => true,
+            (Some(a), Some(b)) if std::ptr::eq(a, b) => true,
+            (Some(a), Some(b)) => {
+                match (
+                    crate::council::interval::domain(a),
+                    crate::council::interval::domain(b),
+                ) {
+                    (Some(da), Some(db)) => db.contains_domain(&da),
+                    _ => false,
+                }
+            }
+            (None, Some(_)) => false,
+        },
         _ => same(a, b),
     }
 }
@@ -137,6 +150,7 @@ fn read<'a>(frame: &mut Frame<'a>, reference: Local<'_>) -> Result<Type<'a>> {
     if matches!(
         ty,
         Type::Resource(_)
+            | Type::SecretSource(_)
             | Type::Reference(_, BorrowKind::Exclusive)
             | Type::Secret(..)
             | Type::SecretBool
@@ -163,7 +177,7 @@ fn loan<'a>(frame: &mut Frame<'a>, reference: Local<'_>, kind: BorrowKind) -> Re
         }
     };
     require(
-        resource != UNSEEN_WORD_SOURCE && !slot.exclusive,
+        !slot.exclusive,
         reference.site,
         "loan conflicts with the source",
     )?;
@@ -283,10 +297,19 @@ impl<'a> Validator<'a, '_> {
                 .refinements
                 .get(&r.name.offset)
                 .is_some_and(|(owner, found)| *owner == module && std::ptr::eq(*found, r)),
-            Type::Reference(r, _) if r == UNSEEN_WORD_SOURCE => false,
+            Type::SecretSource(r) => {
+                self.refinements
+                    .get(&r.name.offset)
+                    .is_some_and(|(owner, found)| {
+                        *owner == module
+                            && std::ptr::eq(*found, r)
+                            && crate::council::interval::domain(r)
+                                .is_some_and(|d| d.is_complete_u16())
+                    })
+            }
             Type::Resource(r) | Type::Reference(r, _) => match r.declaration {
                 Some(id) => self.resources.get(&id) == Some(&(module, r)),
-                None => [UNSEEN_WORD_SOURCE, FILE_READ, FILE_HANDLE].contains(&r),
+                None => [FILE_READ, FILE_HANDLE].contains(&r),
             },
             Type::Num(_, None) | Type::Secret(_, None) | Type::Bool | Type::SecretBool => true,
         };
@@ -355,7 +378,11 @@ impl<'a> Validator<'a, '_> {
                     frame.slots.values().all(|slot| {
                         slot.shared == 0
                             && !slot.exclusive
-                            && (!slot.live || !matches!(slot.declaration.ty, Type::Resource(_)))
+                            && (!slot.live
+                                || !matches!(
+                                    slot.declaration.ty,
+                                    Type::Resource(_) | Type::SecretSource(_)
+                                ))
                     }),
                     value.site,
                     "return leaves an owned resource or active loan",
@@ -457,12 +484,12 @@ impl<'a> Validator<'a, '_> {
             }
             TermKind::Acquire(source) => {
                 let ty = self.term(source, c, frame)?;
-                require(
-                    same(ty, Type::Resource(UNSEEN_WORD_SOURCE)),
-                    term.site,
-                    "acquisition requires an owned UnseenSource",
-                )?;
-                Type::Secret(crate::check::native::NumFamily::Natural, None)
+                let Type::SecretSource(refinement) = ty else {
+                    return Err(term.site.error(
+                        "Council semantic replay: acquisition requires an owned UnseenSource",
+                    ));
+                };
+                Type::Secret(crate::check::native::NumFamily::Natural, Some(refinement))
             }
             TermKind::Wrap(arg) => match self.term(arg, c, frame)? {
                 Type::Num(family, domain) => Type::Secret(family, domain),
@@ -732,6 +759,60 @@ mod tests {
             source,
             |ir| ir.source_digest[0] = 1,
             "project snapshot mismatch",
+        );
+    }
+
+    #[test]
+    fn mr036_replay_checks_unseen_source_domain_and_preservation() {
+        let source = "
+            type Complete = natural where itself <= 65535
+            type Equivalent = natural where itself >= 0 && itself < 65536
+            type Narrow = natural where itself <= 100
+            function f(s: UnseenSource<Complete>) -> Unseen<Equivalent> {
+                return UnseenSource.read(s)
+            }";
+        // Replacing UnseenSource<Complete> with UnseenSource<Equivalent> consistently
+        // in IR must still fail source correspondence even though both are complete 0..=65535 domains.
+        exercise(
+            source,
+            |ir| {
+                let eq_ref = ir.refinements[1].1;
+                ir.functions[0].contract.parameters[0].0.ty = Type::SecretSource(eq_ref);
+                let End::Return { value, .. } = &mut ir.functions[0].body.exit else {
+                    panic!()
+                };
+                value.ty = Type::Secret(crate::check::native::NumFamily::Natural, Some(eq_ref));
+                let TermKind::Acquire(inner) = &mut value.kind else {
+                    panic!()
+                };
+                inner.ty = Type::SecretSource(eq_ref);
+                let TermKind::Read(local) = &mut inner.kind else {
+                    panic!()
+                };
+                local.declaration.ty = Type::SecretSource(eq_ref);
+            },
+            "function contract differs from admitted source",
+        );
+        // Replacing UnseenSource<Complete> with UnseenSource<Narrow> in IR
+        // must fail Council's signature_type complete-domain check.
+        exercise(
+            source,
+            |ir| {
+                let narrow_ref = ir.refinements[2].1;
+                ir.functions[0].contract.parameters[0].0.ty = Type::SecretSource(narrow_ref);
+            },
+            "signature type has no matching declaration",
+        );
+        // Replacing return type Unseen<Equivalent> with Unseen<Narrow> in IR
+        // must fail Council's return compatibility / source correspondence check.
+        exercise(
+            source,
+            |ir| {
+                let narrow_ref = ir.refinements[2].1;
+                ir.functions[0].contract.result =
+                    Type::Secret(crate::check::native::NumFamily::Natural, Some(narrow_ref));
+            },
+            "return",
         );
     }
 

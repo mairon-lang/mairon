@@ -1,6 +1,6 @@
 //! Match the checked tree against its admitted source. Validation of the
 //! tree's types and resource transitions is handled by semantic replay.
-use super::{require, Result, Type, UNSEEN_WORD_SOURCE};
+use super::{require, Result, Type};
 use crate::{
     check::{
         native::{Arithmetic, CallKind, Comparison},
@@ -125,8 +125,10 @@ fn type_matches(ty: Type<'_>, source: SignatureType<'_>) -> bool {
         }
         (Type::Secret(_, Some(r)), None, Some(inner)) => name == "Unseen" && inner == r.name.text,
         (Type::SecretBool, None, Some("bool")) => name == "Unseen",
-        (Type::Resource(r), None, Some(_)) => name == "UnseenSource" && r == UNSEEN_WORD_SOURCE,
-        (Type::Resource(r), None, None) => r != UNSEEN_WORD_SOURCE && r.name == name,
+        (Type::SecretSource(r), None, Some(inner)) => {
+            name == "UnseenSource" && inner == r.name.text
+        }
+        (Type::Resource(r), None, None) => r.name == name,
         (Type::Reference(r, actual), Some(expected), None) => actual == expected && r.name == name,
         _ => false,
     }

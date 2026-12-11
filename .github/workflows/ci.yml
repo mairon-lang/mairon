@@ -106,8 +106,11 @@ jobs:
       - name: Run Clippy
         run: cargo +stable clippy --locked --all-targets -- -D warnings
 
-      - name: Run tests
+      - name: Run debug tests
         run: cargo +stable test --locked
+
+      - name: Run release tests
+        run: cargo +stable test --locked --release
 
       - name: Check saved-context delivery
         working-directory: tests/host_context
