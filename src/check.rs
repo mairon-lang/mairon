@@ -806,24 +806,16 @@ impl<'a> State<'a> {
             (Value::Num(actual_family, term), Type::Num(expected_family, domain))
                 if *actual_family == expected_family =>
             {
+                let Some(domain) = domain else {
+                    return Ok(None);
+                };
                 if t.kind == "number" && self.facts.is_empty() {
                     // With no path assumptions, the singleton literal domain is exact.
-                    return Ok(failure(expected_family, domain, t.integer()?));
+                    return Ok(failure(expected_family, Some(domain), t.integer()?));
                 }
-                let domain_formula = solver::domain(expected_family, domain, "x");
-                let rep_bounds = match expected_family {
-                    native::NumFamily::Natural => {
-                        format!("(and (<= 0 x) (<= x {}))", u64::MAX)
-                    }
-                    native::NumFamily::Integer => format!(
-                        "(or (and (<= {} x) (<= x {})) (and (<= 0 x) (<= x {})))",
-                        solver::smt_int(i128::from(i64::MIN)),
-                        i64::MAX,
-                        u64::MAX
-                    ),
-                };
+                let domain_formula = solver::domain(expected_family, Some(domain), "x");
                 let query = crate::budget::smt(format_args!(
-                    "{}(define-fun x () Int {term})\n(assert (not (and {domain_formula} {rep_bounds})))",
+                    "{}(define-fun x () Int {term})\n(assert (not {domain_formula}))",
                     self.facts,
                 ))
                 .map_err(|e| t.property("F1502", "resource-limit", e))?;
@@ -833,7 +825,7 @@ impl<'a> State<'a> {
                     return Ok(None);
                 };
                 let n = model[0];
-                let reason = failure(expected_family, domain, n)
+                let reason = failure(expected_family, Some(domain), n)
                     .ok_or_else(|| t.error("Z3 returned an inconsistent counterexample"))?;
                 Ok(Some(if t.kind == "number" {
                     reason

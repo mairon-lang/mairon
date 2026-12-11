@@ -90,7 +90,7 @@ fn main() {
     let input = dir.join("main.mai");
     fs::write(
         &input,
-        "type Word = natural where itself <= 65535 function f(x: Word) -> natural { return x }",
+        "type Word = natural where itself <= 65535 function f(x: Word) -> Word { return x }",
     )
     .unwrap();
     let reject = |expected: &str| {

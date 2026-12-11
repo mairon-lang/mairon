@@ -164,7 +164,7 @@ mod differential {
                 (k.as_str(), "n")
             };
             let guard = if self.upper { "<=" } else { ">=" };
-            format!("function sample{id}(n:u16)->u16 {{ if n {guard} {} {{return {left} {operator} {right}}} else {{return 0}} }}",self.threshold)
+            format!("function sample{id}(n:Word)->natural {{ if n {guard} {} {{return {left} {operator} {right}}} else {{return 0}} }}",self.threshold)
         }
         // Evaluate with widened mathematical operands and explicitly check
         // representability at the expression boundary.
@@ -205,13 +205,16 @@ mod differential {
             threshold,
             upper,
         });
-        let mut source = cases
-            .iter()
-            .enumerate()
-            .map(|(i, c)| c.source(i))
-            .collect::<Vec<_>>()
-            .join(" ");
-        source.push_str(" function main()->u16 {return sample0(0)}");
+        let mut source = String::from("type Word = natural where itself <= 65535 ");
+        source.push_str(
+            &cases
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c.source(i))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        source.push_str(" function main()->natural {return sample0(0)}");
         let programs =
             [crate::parser::parse(crate::lexer::lex(&source).unwrap(), source.len()).unwrap()];
         let imports = [HashMap::new()];
@@ -227,7 +230,7 @@ mod differential {
         for (from, to) in [
             ("checked_add", "checked_sub"),
             (" <= ", " < "),
-            ("65534u64", "65535u64"),
+            ("65534i128", "65535i128"),
             ("fn main()", "fn other()"),
         ] {
             let changed = rust.replacen(from, to, 1);
@@ -236,14 +239,14 @@ mod differential {
         }
         assert!(crate::council::check_rust(&native, format!("{}fn extra() {{}}", rust)).is_err());
         rust.truncate(rust.rfind("fn main()").unwrap());
-        rust.push_str("fn main(){ for n in 0..=u16::MAX {");
+        rust.push_str("fn main(){ for n in 0i128..=65535i128 {");
         for f in &programs[0].functions[..cases.len()] {
             rust.push_str(&format!("println!(\"{{}}\",f{}(n));", f.name.offset));
         }
         rust.push_str("}}");
         let dir = env::temp_dir().join(format!("forge-exhaustive-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let output = dir.join("program");
+        let output = dir.join(format!("program{}", env::consts::EXE_SUFFIX));
         compile_bootstrap(&rust, &output).unwrap();
         let result = std::process::Command::new(output).output().unwrap();
         fs::remove_dir_all(dir).unwrap();

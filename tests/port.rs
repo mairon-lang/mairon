@@ -2346,12 +2346,13 @@ fn closed_constant_evaluation_reports_an_explicit_encoding_limit() {
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
     let image = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
-    // Exceed the 4096-byte native `.maiword` code budget to trigger Rule 3 fallback.
-    let mut body = String::from("bind x0 to 1\n");
-    for i in 1..=220 {
-        body.push_str(&format!("bind x{i} to x{} + 1\n", i - 1));
+    // Exceed the 4096-byte native `.maiword` code budget without triggering
+    // repeated SMT arithmetic queries, exercising Rule 3 constant-evaluation fallback.
+    let mut body = String::new();
+    for i in 0..450 {
+        body.push_str(&format!("bind x{i} to 7\n"));
     }
-    let source = format!("function main() -> natural {{\n{body}return x220\n}}");
+    let source = format!("function main() -> natural {{\n{body}return x449\n}}");
     fs::write(&entry, source).unwrap();
     let binary = env!("CARGO_BIN_EXE_forge");
     let built = Command::new(binary)
@@ -2372,7 +2373,7 @@ fn closed_constant_evaluation_reports_an_explicit_encoding_limit() {
     assert_eq!(record["verification"], "closed-public-program");
     assert_eq!(record["constant_evaluation"]["category"], "encoding-limit");
     assert!(execution.status.success());
-    assert_eq!(execution.stdout, b"221\n");
+    assert_eq!(execution.stdout, b"7\n");
 }
 
 #[test]
