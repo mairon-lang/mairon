@@ -64,8 +64,13 @@ pub struct Block<'a> {
 pub enum Statement<'a> {
     Bind {
         name: Token<'a>,
+        annotation: Option<SignatureType<'a>>,
         value: Expression<'a>,
         mutable: bool,
+    },
+    Set {
+        name: Token<'a>,
+        value: Expression<'a>,
     },
     Close(Token<'a>, Token<'a>),
 }
@@ -255,11 +260,24 @@ impl<'a> Parser<'a> {
             let mutable = self.take_if("start");
             if mutable || self.take_if("bind") {
                 let name = self.name()?;
+                let annotation = if self.take_if(":") {
+                    Some(self.signature_type(None)?)
+                } else {
+                    None
+                };
                 self.contextual(if mutable { "at" } else { "to" })?;
                 statements.push(Statement::Bind {
                     name,
+                    annotation,
                     value: self.expression(0, 0)?,
                     mutable,
+                });
+            } else if self.take_if("set") {
+                let name = self.name()?;
+                self.contextual("to")?;
+                statements.push(Statement::Set {
+                    name,
+                    value: self.expression(0, 0)?,
                 });
             } else if let Some(disk) = self.tokens.next_if(|t| t.text == "Disk") {
                 self.symbol(".")?;

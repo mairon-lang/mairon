@@ -42,12 +42,14 @@ pub(crate) struct BindingDecl<'a> {
     pub name: Token<'a>,
     pub ty: Type<'a>,
     pub writable: bool,
+    pub annotation: Option<SignatureType<'a>>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Local<'a> {
     pub site: Token<'a>,
     pub declaration: BindingDecl<'a>,
+    pub version: usize,
 }
 
 pub(crate) struct Body<'a> {
@@ -57,6 +59,7 @@ pub(crate) struct Body<'a> {
 
 pub(crate) enum Instruction<'a> {
     Bind(BindingDecl<'a>, Term<'a>),
+    Set(Local<'a>, Term<'a>),
     Close { site: Token<'a>, handle: Local<'a> },
 }
 
@@ -121,7 +124,7 @@ fn effects<'a>(f: &Function<'a>) -> Result<Vec<(Token<'a>, Effect)>, Diagnostic>
     Ok(effects)
 }
 
-type Scope<'a> = HashMap<&'a str, BindingDecl<'a>>;
+type Scope<'a> = HashMap<&'a str, (BindingDecl<'a>, usize)>;
 
 impl<'a> TypedProject<'a> {
     pub fn resolve(
@@ -150,6 +153,7 @@ impl<'a> TypedProject<'a> {
                                 name,
                                 ty: modules[i].signature_type(spelling)?,
                                 writable: spelling.borrow == Some(BorrowKind::Exclusive),
+                                annotation: None,
                             },
                             spelling,
                         ))
@@ -175,7 +179,10 @@ impl<'a> TypedProject<'a> {
         for (f, contract) in programs.iter().flat_map(|p| &p.functions).zip(&contracts) {
             let mut scope = Scope::new();
             for &(parameter, _) in &contract.parameters {
-                if scope.insert(parameter.name.text, parameter).is_some() {
+                if scope
+                    .insert(parameter.name.text, (parameter, parameter.name.offset))
+                    .is_some()
+                {
                     return Err(parameter.name.error("duplicate parameter"));
                 }
             }
@@ -268,7 +275,7 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
         sites: &mut HashMap<usize, (usize, usize)>,
     ) {
         for statement in &body.statements {
-            if let Instruction::Bind(_, value) = statement {
+            if let Instruction::Bind(_, value) | Instruction::Set(_, value) = statement {
                 term(value, caller, functions, sites);
             }
         }
@@ -304,15 +311,36 @@ struct Resolver<'a, 'r> {
 }
 
 impl<'a> Resolver<'a, '_> {
+    fn binding_value(site: Token<'_>, value: &Term<'_>, ty: Type<'_>) -> Result<(), Diagnostic> {
+        if let Some(reason) = value.ty.base_mismatch(ty) {
+            return Err(site.property(
+                "F1104",
+                "type",
+                format!("incompatible value for binding '{}': {reason}", site.text),
+            ));
+        }
+        Ok(())
+    }
+
     fn local(site: Token<'a>, scope: &Scope<'a>) -> Result<Local<'a>, Diagnostic> {
-        let declaration = *scope
+        let (declaration, version) = *scope
             .get(site.text)
             .ok_or_else(|| site.error("unknown parameter or local"))?;
-        Ok(Local { site, declaration })
+        Ok(Local {
+            site,
+            declaration,
+            version,
+        })
     }
 
     fn bind(declaration: BindingDecl<'a>, scope: &mut Scope<'a>) -> Result<(), Diagnostic> {
-        if scope.insert(declaration.name.text, declaration).is_some() {
+        if scope
+            .insert(
+                declaration.name.text,
+                (declaration, declaration.name.offset),
+            )
+            .is_some()
+        {
             return Err(declaration.name.error("duplicate local or parameter"));
         }
         Ok(())
@@ -329,17 +357,50 @@ impl<'a> Resolver<'a, '_> {
             statements.push(match statement {
                 Statement::Bind {
                     name,
+                    annotation,
                     value,
                     mutable,
                 } => {
-                    let value = self.expr(function.module, value, &scope, None)?;
+                    let annotated = annotation
+                        .map(|spelling| self.modules[function.module].signature_type(spelling))
+                        .transpose()?;
+                    if annotated.is_some_and(|ty| !matches!(ty, Type::Num(..) | Type::Bool)) {
+                        return Err(name.error("binding annotations require a public whole number or bool"));
+                    }
+                    let value = self.expr(
+                        function.module,
+                        value,
+                        &scope,
+                        annotated.and_then(Type::num_family),
+                    )?;
                     let declaration = BindingDecl {
                         name: *name,
-                        ty: value.ty,
+                        ty: annotated.unwrap_or(value.ty),
                         writable: *mutable,
+                        annotation: *annotation,
                     };
+                    Self::binding_value(*name, &value, declaration.ty)?;
                     Self::bind(declaration, &mut scope)?;
                     Instruction::Bind(declaration, value)
+                }
+                Statement::Set { name, value } => {
+                    let target = Self::local(*name, &scope)
+                        .map_err(|_| name.error(format!("unknown assignment target '{}'", name.text)))?;
+                    let declaration = target.declaration;
+                    if !declaration.writable {
+                        return Err(name.property(
+                            "F1202", "ownership", format!("cannot assign to immutable binding '{}'", name.text),
+                        ));
+                    }
+                    if !matches!(declaration.ty, Type::Num(..) | Type::Bool) {
+                        return Err(name.property(
+                            "F1202", "ownership", format!("unsupported assignment target '{}'; set requires a public whole number or bool", name.text),
+                        ));
+                    }
+                    let value = self.expr(function.module, value, &scope, declaration.ty.num_family())?;
+                    Self::binding_value(*name, &value, declaration.ty)?;
+                    scope.insert(name.text, (declaration, name.offset));
+                    Instruction::Set(target, value)
                 }
                 Statement::Close(site, name) => {
                     let handle = Self::local(*name, &scope)?;
@@ -447,6 +508,7 @@ impl<'a> Resolver<'a, '_> {
                     name: *name,
                     ty: Type::Resource(FILE_HANDLE),
                     writable: false,
+                    annotation: None,
                 };
                 Self::bind(result, &mut opened)?;
                 End::Open {
@@ -470,7 +532,7 @@ impl<'a> Resolver<'a, '_> {
         match expr {
             Expression::Atom(t) if t.kind == "number" || t.boolean() => None,
             Expression::Negate(..) => Some(native::NumFamily::Integer),
-            Expression::Atom(t) => scope.get(t.text).and_then(|d| d.ty.num_family()),
+            Expression::Atom(t) => scope.get(t.text).and_then(|(d, _)| d.ty.num_family()),
             Expression::Acquire(..) => Some(native::NumFamily::Natural),
             Expression::Borrow(..) => None,
             Expression::Binary(op, a, b) if !op.comparison() => self

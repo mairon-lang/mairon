@@ -1,4 +1,4 @@
-// Fixed-size, little-endian v8 public envelope (32-byte header + 32-byte SHA-256).
+// Fixed-size, little-endian v8/v9 public envelope (32-byte header + 32-byte SHA-256).
 // Hosted Rule 4 retains its 24-byte header + 32-byte SHA-256 envelope.
 use crate::check::native::IntRep;
 use sha2::{Digest, Sha256};
@@ -80,6 +80,7 @@ pub fn append(
     word: &super::CheckedWord,
     proof: &[u8],
     rule: Rule,
+    has_binding_transitions: bool,
 ) -> Result<(), String> {
     let image = read(&mut *file)?;
     let base = image.len().next_multiple_of(PAGE);
@@ -89,7 +90,12 @@ pub fn append(
     rule.check_image(&image, cfg!(windows), word.value(), word.rep(), proof)?;
     let mut header = [0; HEADER];
     header[..8].copy_from_slice(MAGIC);
-    header[8..14].copy_from_slice(&[8, 2, 2, rule as u8, if cfg!(windows) { 1 } else { 2 }, 2]);
+    header[8..11].copy_from_slice(if has_binding_transitions {
+        &[9, 3, 2]
+    } else {
+        &[8, 2, 2]
+    });
+    header[11..14].copy_from_slice(&[rule as u8, if cfg!(windows) { 1 } else { 2 }, 2]);
     header[14] = u8::from(word.rep().signed());
     header[15] = encode_rep(word.rep());
     header[16..24].copy_from_slice(&encode_result_bits(word.value(), word.rep())?);
@@ -328,7 +334,12 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         .checked_sub(FOOTER)
         .ok_or("missing Inscription")?;
     let footer = &bytes[base..];
-    if &footer[..8] != MAGIC || footer[8..11] != [8, 2, 2] || footer[13] != 2 {
+    let has_binding_transitions = footer[8..11] == [9, 3, 2];
+    if &footer[..8] != MAGIC
+        || (!has_binding_transitions && footer[8..11] != [8, 2, 2])
+        || (has_binding_transitions && !matches!(footer[11], 3 | 6))
+        || footer[13] != 2
+    {
         return Err("missing or unsupported public-entry Inscription".into());
     }
     let windows = match footer[12] {
@@ -359,6 +370,14 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         6 => {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
+            if verified
+                .functions()
+                .iter()
+                .any(|f| f.body.has_transitions())
+                != has_binding_transitions
+            {
+                return Err("public binding evidence disagrees with Inscription version".into());
+            }
             if verified.result() != value
                 || verified.result_rep() != rep
                 || verified.semantic_digest() != parsed.semantic_digest
@@ -371,6 +390,23 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         3 => {
             let verified =
                 super::public::replay_program(proof.get(32..).ok_or("missing source binding")?)?;
+            if verified
+                .functions()
+                .iter()
+                .any(|f| f.body.has_transitions())
+                != has_binding_transitions
+            {
+                return Err("public binding evidence disagrees with Inscription version".into());
+            }
+            if verified
+                .functions()
+                .iter()
+                .any(|f| f.body.has_assignments())
+            {
+                return Err(
+                    "public assignment evidence requires native machine correspondence".into(),
+                );
+            }
             if verified.result() != value || verified.result_rep() != rep {
                 return Err("public derivation disagrees with Inscription".into());
             }

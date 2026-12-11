@@ -52,7 +52,7 @@ struct Analysis<'a, 'r> {
 
 impl Analysis<'_, '_> {
     fn local(&self, local: Local<'_>) -> Origins {
-        self.locals[&local.declaration.name.offset]
+        self.locals[&local.version]
     }
 
     fn expr(&self, expr: &Term<'_>) -> Origins {
@@ -84,10 +84,13 @@ impl Analysis<'_, '_> {
 
     fn block(&mut self, block: &Body<'_>) -> Origins {
         for stmt in &block.statements {
-            if let Instruction::Bind(declaration, value) = stmt {
-                let flow = self.expr(value);
-                self.locals.insert(declaration.name.offset, flow);
-            }
+            let (version, value) = match stmt {
+                Instruction::Bind(declaration, value) => (declaration.name.offset, value),
+                Instruction::Set(target, value) => (target.site.offset, value),
+                Instruction::Close { .. } => continue,
+            };
+            let flow = self.expr(value);
+            self.locals.insert(version, flow);
         }
         match &block.exit {
             End::Return { value, trusted } => {

@@ -59,7 +59,9 @@ fn source_sites(
             while let Some(block) = blocks.pop() {
                 for stmt in &block.statements {
                     match stmt {
-                        Statement::Bind { value, .. } => expressions.push(value),
+                        Statement::Bind { value, .. } | Statement::Set { value, .. } => {
+                            expressions.push(value)
+                        }
                         Statement::Close(..) => (),
                     }
                 }

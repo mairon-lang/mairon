@@ -463,6 +463,7 @@ fn build_machine(
                 Rule::Literal,
                 &shaper::image::literal(computed, result_rep, cfg!(windows)),
                 output,
+                false,
             );
         }
         if let Some((first, addends)) = ir.immediate_add() {
@@ -486,6 +487,7 @@ fn build_machine(
                 Rule::NativeAdd,
                 &shaper::image::addition(first, &addends, cfg!(windows)),
                 output,
+                false,
             );
         }
     }
@@ -512,6 +514,11 @@ fn build_machine(
                 shaper::EncodeError::Unsupported(reason) => ("unsupported-encoding", reason.into()),
                 shaper::EncodeError::Invalid(reason) => return Err(reason),
             };
+            if native.has_assignments() {
+                return Err(format!(
+                    "cannot encode verified assignments for native validation: {reason}"
+                ));
+            }
             // Deliberate constant evaluation of the independently admitted
             // pure closed program. The literal is Council's result.
             (
@@ -522,7 +529,14 @@ fn build_machine(
             )
         }
     };
-    let mut record = publish_public(&word, &proof, rule, &image, output)?;
+    let mut record = publish_public(
+        &word,
+        &proof,
+        rule,
+        &image,
+        output,
+        native.has_transitions(),
+    )?;
     if let Some(reason) = fallback {
         record["constant_evaluation"] = reason;
     }
@@ -534,6 +548,7 @@ fn publish_public(
     rule: crate::council::inscription::Rule,
     image: &[u8],
     output: &Path,
+    has_binding_transitions: bool,
 ) -> Result<serde_json::Value, String> {
     use sha2::{Digest, Sha256};
     use std::io::{Seek, Write};
@@ -550,7 +565,7 @@ fn publish_public(
         let mut file = options.open(&path).map_err(|e| e.to_string())?;
         file.write_all(image).map_err(|e| e.to_string())?;
         file.rewind().map_err(|e| e.to_string())?;
-        crate::council::inscription::append(&mut file, word, proof, rule)?;
+        crate::council::inscription::append(&mut file, word, proof, rule, has_binding_transitions)?;
     }
     let file = crate::staging::locked_file(&path, true).map_err(|e| e.to_string())?;
     let bytes = crate::council::inscription::read(&file)?;

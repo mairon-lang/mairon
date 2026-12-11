@@ -1,5 +1,6 @@
 use super::{Body, End, Instruction, Term, TermKind, Type, VerifiedProject};
 use crate::{lexer::Token, parser, Diagnostic};
+use std::collections::BTreeMap;
 
 /// Mathematical whole-number family, independent of machine representation width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -222,6 +223,14 @@ impl Program {
         &self.refinements
     }
 
+    pub(crate) fn has_transitions(&self) -> bool {
+        self.functions.iter().any(|f| f.body.has_transitions())
+    }
+
+    pub(crate) fn has_assignments(&self) -> bool {
+        self.functions.iter().any(|f| f.body.has_assignments())
+    }
+
     pub fn entry_expression(&self) -> Option<&Expr> {
         let [function] = self.functions() else {
             return None;
@@ -327,8 +336,49 @@ pub struct Function {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Block {
+    /// Ordered definitions of logical versions. A plain entry is an inferred
+    /// immutable declaration. Other entries carry a checked transition.
     pub bindings: Vec<(usize, Expr)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transitions: BTreeMap<usize, BindingTransition>,
     pub exit: Exit,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum BindingTransition {
+    Declare {
+        writable: bool,
+        annotation: Option<Signature>,
+    },
+    Set {
+        binding: usize,
+        previous: usize,
+    },
+}
+
+impl Block {
+    pub(crate) fn has_transitions(&self) -> bool {
+        !self.transitions.is_empty()
+            || match &self.exit {
+                Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
+                    yes.has_transitions() || no.has_transitions()
+                }
+                Exit::Return(_) => false,
+            }
+    }
+
+    pub(crate) fn has_assignments(&self) -> bool {
+        self.transitions
+            .values()
+            .any(|t| matches!(t, BindingTransition::Set { .. }))
+            || match &self.exit {
+                Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
+                    yes.has_assignments() || no.has_assignments()
+                }
+                Exit::Return(_) => false,
+            }
+    }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -608,10 +658,46 @@ impl VerifiedProject<'_> {
 
     fn native_block(&self, block: &Body<'_>) -> Result<Block, Diagnostic> {
         let mut bindings = Vec::new();
+        let mut transitions = BTreeMap::new();
         for statement in &block.statements {
             match statement {
                 Instruction::Bind(declaration, value) => {
-                    bindings.push((declaration.name.offset, self.native_expr(value)?));
+                    let id = declaration.name.offset;
+                    bindings.push((id, self.native_expr(value)?));
+                    if declaration.writable || declaration.annotation.is_some() {
+                        let annotation = if declaration.annotation.is_some() {
+                            Some(match declaration.ty {
+                                Type::Num(f, None) => Signature::Num(f),
+                                Type::Num(f, Some(r)) => Signature::Refined(f, r.name.offset),
+                                Type::Bool => Signature::Bool,
+                                _ => {
+                                    return Err(declaration
+                                        .name
+                                        .error("unsupported public binding contract"))
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        transitions.insert(
+                            id,
+                            BindingTransition::Declare {
+                                writable: declaration.writable,
+                                annotation,
+                            },
+                        );
+                    }
+                }
+                Instruction::Set(target, value) => {
+                    let id = target.site.offset;
+                    bindings.push((id, self.native_expr(value)?));
+                    transitions.insert(
+                        id,
+                        BindingTransition::Set {
+                            binding: target.declaration.name.offset,
+                            previous: target.version,
+                        },
+                    );
                 }
                 Instruction::Close { site, .. } => {
                     return Err(site.error("native file operations are unsupported"))
@@ -639,7 +725,7 @@ impl VerifiedProject<'_> {
                 yes,
                 no,
             } => Exit::If {
-                local: local.declaration.name.offset,
+                local: local.version,
                 comparison: *comparison,
                 bound: *bound,
                 yes: Box::new(self.native_block(yes)?),
@@ -649,7 +735,11 @@ impl VerifiedProject<'_> {
                 return Err(site.error("native file operations are unsupported"))
             }
         };
-        Ok(Block { bindings, exit })
+        Ok(Block {
+            bindings,
+            transitions,
+            exit,
+        })
     }
 
     fn native_expr(&self, expr: &Term<'_>) -> Result<Expr, Diagnostic> {
@@ -662,7 +752,7 @@ impl VerifiedProject<'_> {
             TermKind::Literal(value) => Expr::Constant(*value),
             TermKind::Bool(value) => Expr::Bool(*value),
             TermKind::Negate(inner) => Expr::Negate(Box::new(self.native_expr(inner)?)),
-            TermKind::Read(local) => Expr::Local(local.declaration.name.offset),
+            TermKind::Read(local) => Expr::Local(local.version),
             TermKind::Call {
                 target,
                 kind,

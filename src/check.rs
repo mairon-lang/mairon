@@ -213,7 +213,7 @@ pub fn check<'a>(
         }
     }
     let typed = typed::TypedProject::resolve(programs, imports, project.source_digest())?;
-    let numeric = crate::council::semantic::numeric::check(&typed)?;
+    let mut numeric = crate::council::semantic::numeric::check(&typed)?;
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
     let checker = Checker {
         typed: &typed,
@@ -244,6 +244,7 @@ pub fn check<'a>(
         }
         checker.block(&function.contract, &function.body, state)?;
     }
+    numeric.require_binding_proofs()?;
     crate::council::semantic::replay(&typed, project, &trusted)?;
     let flows = flow::summaries(&typed);
     crate::council::semantic::verify_flows(&typed, &flows)?;
@@ -645,6 +646,7 @@ impl<'a> Value<'a> {
 struct Binding<'a> {
     declaration: BindingDecl<'a>,
     value: Value<'a>,
+    version: usize,
     moved: bool,
 }
 
@@ -722,6 +724,7 @@ impl<'a> State<'a> {
                 Binding {
                     declaration,
                     value,
+                    version: name.offset,
                     moved: false,
                 },
             )
@@ -739,6 +742,9 @@ impl<'a> State<'a> {
             .locals
             .get_mut(&id)
             .ok_or_else(|| site.error("unknown parameter or local"))?;
+        if binding.version != local.version {
+            return Err(site.error("local read does not match the current binding version"));
+        }
         if binding.moved {
             let kind = if binding.declaration.ty.protected() {
                 "secret"
@@ -761,6 +767,36 @@ impl<'a> State<'a> {
         }
         binding.moved = moves;
         Ok(binding.value.clone())
+    }
+
+    fn assignment_allowed(&self, local: Local<'_>) -> Result<(), Diagnostic> {
+        let site = local.site;
+        let id = local.declaration.name.offset;
+        if !self.locals.get(&id).is_some_and(|binding| {
+            binding.declaration.writable && !binding.moved && binding.version == local.version
+        }) {
+            return Err(site.property(
+                "F1202",
+                "ownership",
+                format!("binding '{}' is unavailable for assignment", site.text),
+            ));
+        }
+        if self.loans.iter().any(|(owner, _)| *owner == id) {
+            return Err(site.property(
+                "F1202",
+                "borrow",
+                format!("cannot assign to '{}' while it is borrowed", site.text),
+            ));
+        }
+        Ok(())
+    }
+
+    fn replace(&mut self, local: Local<'_>, value: Value<'a>) -> Result<(), Diagnostic> {
+        self.assignment_allowed(local)?;
+        let binding = self.locals.get_mut(&local.declaration.name.offset).unwrap();
+        binding.value = value;
+        binding.version = local.site.offset;
+        Ok(())
     }
 
     fn borrow(&mut self, local: Local<'_>, kind: BorrowKind) -> Result<Value<'a>, Diagnostic> {
@@ -973,7 +1009,36 @@ impl<'a> Checker<'a, '_> {
             match statement {
                 Instruction::Bind(declaration, value) => {
                     let evaluated = self.eval(function, value, &mut state)?;
+                    if declaration.annotation.is_some() {
+                        self.binding_contract(
+                            &state,
+                            declaration.name,
+                            declaration.ty,
+                            value.site,
+                            &evaluated,
+                        )?;
+                    }
                     state.bind(*declaration, evaluated)?;
+                }
+                Instruction::Set(target, value) => {
+                    state.assignment_allowed(*target)?;
+                    let evaluated =
+                        self.eval(function, value, &mut state)
+                            .map_err(|mut diagnostic| {
+                                diagnostic.2.text = format!(
+                                    "cannot assign to '{}' because {}",
+                                    target.site.text, diagnostic.2.text
+                                );
+                                diagnostic
+                            })?;
+                    self.binding_contract(
+                        &state,
+                        target.site,
+                        target.declaration.ty,
+                        value.site,
+                        &evaluated,
+                    )?;
+                    state.replace(*target, evaluated)?;
                 }
                 Instruction::Close { site, handle } => {
                     require_disk(function, *site, "Disk.close")?;
@@ -1019,11 +1084,7 @@ impl<'a> Checker<'a, '_> {
                 yes,
                 no,
             } => {
-                let Some(Binding {
-                    value: Value::Num(_, term),
-                    ..
-                }) = state.locals.get(&local.declaration.name.offset)
-                else {
+                let Value::Num(_, term) = state.take(*local)? else {
                     return Err(local.site.error("guard requires a whole number"));
                 };
                 (
@@ -1079,6 +1140,27 @@ help: return a value satisfying the declared result type '{result}'"
 "
         ));
         self.block(function, no, state)
+    }
+
+    fn binding_contract(
+        &self,
+        state: &State<'a>,
+        binding: Token<'_>,
+        ty: Type<'a>,
+        site: Token<'_>,
+        value: &Value<'a>,
+    ) -> Result<(), Diagnostic> {
+        if let Some(reason) = state.violation(value, ty, site)? {
+            return Err(binding.property(
+                "F1104",
+                "refinement",
+                format!(
+                    "binding '{}' violates its declared contract: {reason}",
+                    binding.text
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn eval(

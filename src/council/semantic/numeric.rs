@@ -6,7 +6,7 @@ use crate::{
         typed::{Body, Contract, End, Instruction, Term, TermKind, TypedProject},
         Type,
     },
-    council::interval::{domain, Domain, Range},
+    council::interval::{domain, Domain, Range, ValueFacts},
     lexer::Token,
     Diagnostic,
 };
@@ -33,15 +33,21 @@ pub(crate) struct Coverage {
     trusted_returns: Vec<Obligation>,
     #[serde(skip)]
     inferred_returns: HashMap<usize, crate::check::native::Bounds>,
+    #[serde(skip)]
+    unproved_binding: Option<Diagnostic>,
 }
 
 impl Coverage {
     pub(crate) fn inferred_returns(&self) -> &HashMap<usize, crate::check::native::Bounds> {
         &self.inferred_returns
     }
+
+    pub(crate) fn require_binding_proofs(&mut self) -> Result<(), Diagnostic> {
+        self.unproved_binding.take().map_or(Ok(()), Err)
+    }
 }
 
-type Locals = HashMap<usize, Word>;
+type Locals = ValueFacts<Word>;
 
 #[derive(Clone, Copy)]
 enum Guard {
@@ -106,6 +112,8 @@ struct Word {
     range: Range,
     offset: Option<Offset>,
     residue: Residue,
+    contract: Option<usize>,
+    excluded: Option<i128>,
 }
 
 impl Word {
@@ -115,6 +123,8 @@ impl Word {
             range,
             offset: None,
             residue: range.singleton().map_or(Residue::ANY, Residue::literal),
+            contract: None,
+            excluded: None,
         }
     }
 
@@ -127,6 +137,8 @@ impl Word {
                 delta,
             }),
             residue: Residue::literal(value),
+            contract: None,
+            excluded: None,
         }
     }
 
@@ -160,6 +172,8 @@ impl Word {
             residue: range
                 .singleton()
                 .map_or_else(|| self.residue.negate(), Residue::literal),
+            contract: None,
+            excluded: None,
         })
     }
 
@@ -212,6 +226,8 @@ impl Word {
             range,
             offset,
             residue,
+            contract: None,
+            excluded: None,
         })
     }
 }
@@ -241,18 +257,15 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
     order.sort_unstable_by_key(|f| std::cmp::Reverse(ir.bounds[&f.contract.name.offset].0));
     for f in order {
         let c = &f.contract;
-        let mut locals = c
-            .parameters
-            .iter()
-            .filter_map(|(p, _)| {
-                let id = p.name.offset;
-                let (family, range) = replay.start_range(p.ty)?;
-                Some((
-                    id,
-                    Word::ranged(family, range).with_origin(Origin::Local(id)),
-                ))
-            })
-            .collect();
+        let mut locals = Locals::default();
+        for (p, _) in &c.parameters {
+            let id = p.name.offset;
+            if let Type::Num(family, Some(refinement)) = p.ty {
+                if let Some(word) = replay.refined_word(family, refinement.name.offset) {
+                    locals.define(id, None, word.with_origin(Origin::Local(id)));
+                }
+            }
+        }
         let fallback_before = replay.coverage.forge_checked.len();
         let trusted_before = replay.coverage.trusted_returns.len();
         let mut ret_range = None;
@@ -309,13 +322,12 @@ impl Replay<'_, '_> {
         Some(result)
     }
 
-    fn start_range(&self, ty: Type<'_>) -> Option<(NumFamily, Range)> {
-        match ty {
-            Type::Num(family, Some(ty)) => {
-                self.domains.get(&ty.name.offset).map(|d| (family, d.range))
-            }
-            _ => None,
-        }
+    fn refined_word(&self, family: NumFamily, contract: usize) -> Option<Word> {
+        let domain = self.domains.get(&contract)?;
+        Some(Word {
+            contract: Some(contract),
+            ..Word::ranged(family, domain.range)
+        })
     }
 
     fn note(&mut self, c: &Contract<'_>, site: Token<'_>, kind: &'static str, proved: bool) {
@@ -345,10 +357,13 @@ impl Replay<'_, '_> {
             }
             Type::Num(family, Some(ty)) => word.is_some_and(|w| {
                 w.family == family
-                    && self
-                        .domains
-                        .get(&ty.name.offset)
-                        .is_some_and(|d| d.contains_where(w.range, |k| w.residue.allows(k)))
+                    && self.domains.get(&ty.name.offset).is_some_and(|d| {
+                        d.contains_where(w.range, |k| {
+                            w.excluded != Some(k)
+                                && w.residue.allows(k)
+                                && w.contract.is_none_or(|id| self.domains[&id].permits(k))
+                        })
+                    })
             }),
             _ => return true,
         };
@@ -372,7 +387,7 @@ impl Replay<'_, '_> {
                 result
             }
             TermKind::Bool(_) | TermKind::Borrow(..) => None,
-            TermKind::Read(local) => locals.get(&local.declaration.name.offset).copied(),
+            TermKind::Read(local) => locals.get(&local.version).copied(),
             TermKind::Compare(_, left, right) => {
                 self.term(left, c, locals);
                 self.term(right, c, locals);
@@ -415,9 +430,7 @@ impl Replay<'_, '_> {
                     Type::Num(family, Some(ty))
                         if covered && self.established_returns.contains(&callee.name.offset) =>
                     {
-                        self.domains
-                            .get(&ty.name.offset)
-                            .map(|d| Word::ranged(family, d.range))
+                        self.refined_word(family, ty.name.offset)
                     }
                     Type::Num(family, None)
                         if covered && self.established_returns.contains(&callee.name.offset) =>
@@ -440,9 +453,7 @@ impl Replay<'_, '_> {
         let a = self.term(left, c, locals);
         let b = self.term(right, c, locals);
         match (&left.kind, &right.kind) {
-            (TermKind::Read(l), TermKind::Literal(k)) => {
-                Some(Guard::Literal(l.declaration.name.offset, *op, *k))
-            }
+            (TermKind::Read(l), TermKind::Literal(k)) => Some(Guard::Literal(l.version, *op, *k)),
             _ => Some(Guard::Difference(Difference::between(a?, b?)?, *op)),
         }
     }
@@ -454,12 +465,47 @@ impl Replay<'_, '_> {
         locals: &mut Locals,
         ret_range: &mut Option<Range>,
     ) {
+        let mut defined = Vec::new();
         for statement in &body.statements {
-            if let Instruction::Bind(binding, value) = statement {
-                if let Some(word) = self.term(value, c, locals) {
-                    let id = binding.name.offset;
-                    locals.insert(id, word.with_origin(Origin::Local(id)));
+            let (id, binding, value, obligation) = match statement {
+                Instruction::Bind(binding, value) => (
+                    binding.name.offset,
+                    *binding,
+                    value,
+                    binding.annotation.map(|_| (binding.name, "binding")),
+                ),
+                Instruction::Set(target, value) => (
+                    target.site.offset,
+                    target.declaration,
+                    value,
+                    Some((target.site, "assignment")),
+                ),
+                Instruction::Close { .. } => continue,
+            };
+            let before = self.coverage.forge_checked.len();
+            let word = self.term(value, c, locals);
+            if let Some((site, kind)) = obligation {
+                let contract = self.contract(c, site, kind, binding.ty, word);
+                if (!contract || before != self.coverage.forge_checked.len())
+                    && self.coverage.unproved_binding.is_none()
+                {
+                    self.coverage.unproved_binding = Some(site.property(
+                        "F1105",
+                        "bounds",
+                        format!(
+                            "Council cannot independently establish finite bounds, arithmetic safety or the declared contract for {kind} '{}'",
+                            site.text
+                        ),
+                    ));
                 }
+            }
+            if let Some(word) = word {
+                let source = match value.kind {
+                    TermKind::Read(local) => Some(local.version),
+                    _ => None,
+                };
+                locals.define(id, source, word.with_origin(Origin::Local(id)));
+                defined.push(id);
             }
         }
         match &body.exit {
@@ -498,11 +544,7 @@ impl Replay<'_, '_> {
                     [yes, no],
                     c,
                     locals,
-                    Some(Guard::Literal(
-                        local.declaration.name.offset,
-                        *comparison,
-                        *bound,
-                    )),
+                    Some(Guard::Literal(local.version, *comparison, *bound)),
                     ret_range,
                 );
             }
@@ -511,10 +553,8 @@ impl Replay<'_, '_> {
                 self.branches([yes, no], c, locals, guard, ret_range);
             }
         }
-        for statement in &body.statements {
-            if let Instruction::Bind(binding, _) = statement {
-                locals.remove(&binding.name.offset);
-            }
+        for id in defined.into_iter().rev() {
+            locals.remove(id);
         }
     }
 
@@ -537,14 +577,18 @@ impl Replay<'_, '_> {
                     .branch(op, k, outcome)
                     .unwrap_or(original.range);
                 let residue = range.singleton().map_or(original.residue, Residue::literal);
-                locals.insert(
-                    id,
-                    Word {
-                        range,
-                        residue,
-                        ..original
-                    },
-                );
+                let comparison = if outcome { op } else { op.negated() };
+                let excluded = if comparison == Comparison::Unequal {
+                    Some(k)
+                } else {
+                    original.excluded
+                };
+                *locals.get_mut(&id).unwrap() = Word {
+                    range,
+                    residue,
+                    excluded,
+                    ..original
+                };
             }
             let outer = self.relations.len();
             if let Some(Guard::Difference(difference, op)) = guard {
@@ -555,7 +599,7 @@ impl Replay<'_, '_> {
             self.relations.restore(outer);
         }
         if let Some((id, _, _, original)) = narrowed {
-            locals.insert(id, original);
+            *locals.get_mut(&id).unwrap() = original;
         }
     }
 }

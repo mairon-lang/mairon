@@ -230,11 +230,12 @@ pub(crate) struct Functions {
     order: Vec<usize>,
     functions: HashMap<usize, Function>,
 }
-type Locals = HashMap<usize, (Reg, Option<(NumFamily, Range)>)>;
+type Locals = crate::council::interval::ValueFacts<(Reg, Option<(NumFamily, Range)>)>;
 
 struct LowerContext<'a> {
-    signatures: &'a HashMap<usize, Signature>,
+    functions: &'a HashMap<usize, &'a crate::check::native::Function>,
     return_bounds: &'a HashMap<usize, Bounds>,
+    binding_types: &'a HashMap<usize, Signature>,
 }
 
 impl Function {
@@ -261,7 +262,7 @@ impl Function {
             Expr::Constant(_) | Expr::Bool(_) | Expr::Compare(..) => None,
             Expr::Negate(_) => Some(NumFamily::Integer),
             Expr::Local(id) => locals.get(id).and_then(|(_, r)| r.map(|(f, _)| f)),
-            Expr::Call(id, _, _) => ctx.signatures.get(id).and_then(|s| s.family()),
+            Expr::Call(id, _, _) => ctx.functions.get(id).and_then(|f| f.result.family()),
             Expr::Binary(_, a, b) => self
                 .hint(a, locals, ctx)
                 .or_else(|| self.hint(b, locals, ctx)),
@@ -353,15 +354,13 @@ impl Function {
                 Ok((r, None))
             }
             Expr::Call(id, _, args) => {
-                let sig = *ctx
-                    .signatures
-                    .get(id)
-                    .ok_or("unknown machine call target")?;
+                let callee = ctx.functions.get(id).ok_or("unknown machine call target")?;
                 let arg_regs = args
                     .iter()
-                    .map(|arg| Ok(self.expr(arg, ops, locals, ctx, None)?.0))
+                    .zip(&callee.parameters)
+                    .map(|(arg, (_, ty))| Ok(self.expr(arg, ops, locals, ctx, ty.family())?.0))
                     .collect::<Result<Vec<_>, String>>()?;
-                let (ty, bounds, info) = match sig.family() {
+                let (ty, bounds, info) = match callee.result.family() {
                     Some(family) => {
                         let b = *ctx
                             .return_bounds
@@ -393,8 +392,19 @@ impl Function {
         let mut instructions = Vec::new();
         let mut bound = Vec::new();
         for (id, e) in &b.bindings {
-            let r = self.expr(e, &mut instructions, locals, ctx, None)?;
-            locals.insert(*id, r);
+            let r = self.expr(
+                e,
+                &mut instructions,
+                locals,
+                ctx,
+                ctx.binding_types[id].family(),
+            )?;
+            let source = if let Expr::Local(source) = e {
+                Some(*source)
+            } else {
+                None
+            };
+            locals.define(*id, source, r);
             bound.push(*id);
         }
         let end = match &b.exit {
@@ -461,8 +471,8 @@ impl Function {
                 End::Branch(cond_reg, yes_idx, no_idx)
             }
         };
-        for id in bound {
-            locals.remove(&id);
+        for id in bound.into_iter().rev() {
+            locals.remove(id);
         }
         let index = self.blocks.len();
         self.blocks.push(BasicBlock { instructions, end });
@@ -485,12 +495,12 @@ impl Function {
                 (narrowed, original)
             {
                 let range = orig_range.branch(op, k, taken).unwrap_or(orig_range);
-                locals.insert(id, (reg, Some((fam, range))));
+                *locals.get_mut(&id).unwrap() = (reg, Some((fam, range)));
             }
             arm_idx[i] = self.block(arm, locals, ctx, ret_family)?;
         }
         if let Some((id, orig)) = original {
-            locals.insert(id, orig);
+            *locals.get_mut(&id).unwrap() = orig;
         }
         Ok((arm_idx[0], arm_idx[1]))
     }
@@ -505,6 +515,7 @@ impl Functions {
             p.functions(),
             admitted.param_bounds(),
             admitted.return_bounds(),
+            admitted.binding_types(),
         )
     }
 
@@ -517,6 +528,7 @@ impl Functions {
             verified.functions(),
             verified.param_bounds(),
             verified.return_bounds(),
+            verified.binding_types(),
         )
     }
 
@@ -525,12 +537,13 @@ impl Functions {
         source_functions: &[crate::check::native::Function],
         param_bounds: &HashMap<(usize, usize), Bounds>,
         return_bounds: &HashMap<usize, Bounds>,
+        binding_types: &HashMap<usize, Signature>,
     ) -> Result<Self, String> {
-        let signatures: HashMap<usize, Signature> =
-            source_functions.iter().map(|f| (f.id, f.result)).collect();
+        let function_table = source_functions.iter().map(|f| (f.id, f)).collect();
         let ctx = LowerContext {
-            signatures: &signatures,
+            functions: &function_table,
             return_bounds,
+            binding_types,
         };
         let mut functions = HashMap::new();
         let mut order = Vec::with_capacity(source_functions.len());
@@ -546,7 +559,7 @@ impl Functions {
         for source in source_functions {
             let mut reg_info = Vec::with_capacity(source.parameters.len());
             let mut params = Vec::with_capacity(source.parameters.len());
-            let mut locals: Locals = HashMap::new();
+            let mut locals = Locals::default();
             for (i, &(pid, sig)) in source.parameters.iter().enumerate() {
                 match sig.family() {
                     Some(family) => {
@@ -561,7 +574,7 @@ impl Functions {
                             class: Classification::Public,
                         });
                         params.push((pid, sig, Some(rep)));
-                        locals.insert(pid, (Reg(i), Some((family, Range::from_bounds(b)))));
+                        locals.define(pid, None, (Reg(i), Some((family, Range::from_bounds(b)))));
                     }
                     None => {
                         reg_info.push(RegInfo {
@@ -570,7 +583,7 @@ impl Functions {
                             class: Classification::Public,
                         });
                         params.push((pid, sig, None));
-                        locals.insert(pid, (Reg(i), None));
+                        locals.define(pid, None, (Reg(i), None));
                     }
                 }
             }

@@ -1,0 +1,12 @@
+type Percentage = natural where itself <= 100
+
+function main() -> natural {
+    start progress: Percentage at 80
+    bind previous: natural to progress
+    set progress to progress + 10
+    if progress > previous {
+        return progress
+    } else {
+        return previous
+    }
+}

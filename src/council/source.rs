@@ -1,11 +1,11 @@
 //! Reconstruct a project's public semantic program directly from parsed
 //! source. Declaration offsets bind each use to its lexical declaration.
 use crate::check::native::{
-    Arithmetic, Block, CallKind, Comparison, Exit, Expr, Function, Module, NumFamily,
-    NumRefinement, Scalar, Signature,
+    Arithmetic, BindingTransition, Block, CallKind, Comparison, Exit, Expr, Function, Module,
+    NumFamily, NumRefinement, Scalar, Signature,
 };
 use crate::parser;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 type Result<T> = std::result::Result<T, String>;
 
 fn signature(
@@ -31,7 +31,8 @@ struct Names<'a, 'p> {
     imports: &'p HashMap<String, usize>,
     exports: &'p [HashMap<&'a str, usize>],
     functions: HashMap<&'a str, usize>,
-    locals: HashMap<&'a str, usize>,
+    refinements: HashMap<&'a str, (NumFamily, usize)>,
+    locals: HashMap<&'a str, (usize, usize)>,
 }
 
 impl<'a> Names<'a, '_> {
@@ -59,7 +60,7 @@ impl<'a> Names<'a, '_> {
                 _ => Expr::Negate(Box::new(self.expr(inner)?)),
             },
             Atom(t) if t.boolean() => Expr::Bool(t.text == "true"),
-            Atom(t) => Expr::Local(*self.locals.get(t.text).ok_or("unresolved source local")?),
+            Atom(t) => Expr::Local(self.locals.get(t.text).ok_or("unresolved source local")?.1),
             Binary(op, a, b) => {
                 let (a, b) = (Box::new(self.expr(a)?), Box::new(self.expr(b)?));
                 if op.comparison() {
@@ -101,21 +102,48 @@ impl<'a> Names<'a, '_> {
 
     fn block(&mut self, source: &parser::Block<'a>) -> Result<Block> {
         let mut bindings = Vec::new();
-        let mut declared = Vec::new();
+        let mut transitions = BTreeMap::new();
+        let mut changes = Vec::new();
         for stmt in &source.statements {
-            let parser::Statement::Bind {
-                name,
-                value,
-                mutable: false,
-            } = stmt
-            else {
-                return Err("source replay requires immutable public bindings".into());
-            };
-            bindings.push((name.offset, self.expr(value)?));
-            if self.locals.insert(name.text, name.offset).is_some() {
-                return Err("duplicate source local".into());
+            match stmt {
+                parser::Statement::Bind {
+                    name,
+                    annotation,
+                    value,
+                    mutable,
+                } => {
+                    let id = name.offset;
+                    bindings.push((id, self.expr(value)?));
+                    if self.locals.insert(name.text, (id, id)).is_some() {
+                        return Err("duplicate source local".into());
+                    }
+                    changes.push((name.text, None));
+                    if *mutable || annotation.is_some() {
+                        transitions.insert(
+                            id,
+                            BindingTransition::Declare {
+                                writable: *mutable,
+                                annotation: annotation
+                                    .map(|ty| signature(&ty, &self.refinements))
+                                    .transpose()?,
+                            },
+                        );
+                    }
+                }
+                parser::Statement::Set { name, value } => {
+                    let id = name.offset;
+                    let &(binding, previous) = self
+                        .locals
+                        .get(name.text)
+                        .ok_or("unknown source assignment target")?;
+                    bindings.push((id, self.expr(value)?));
+                    transitions.insert(id, BindingTransition::Set { binding, previous });
+                    changes.push((name.text, self.locals.insert(name.text, (binding, id))));
+                }
+                parser::Statement::Close(..) => {
+                    return Err("unsupported public source statement".into())
+                }
             }
-            declared.push(name.text);
         }
         let exit = match &source.exit {
             parser::Exit::Return(e) => Exit::Return(self.expr(e)?),
@@ -131,10 +159,11 @@ impl<'a> Names<'a, '_> {
                 yes,
                 no,
             } => Exit::If {
-                local: *self
+                local: self
                     .locals
                     .get(name.text)
-                    .ok_or("unresolved source guard")?,
+                    .ok_or("unresolved source guard")?
+                    .1,
                 comparison: Comparison::resolve(*op).map_err(|_| "invalid source comparison")?,
                 bound: *bound,
                 yes: Box::new(self.block(yes)?),
@@ -142,10 +171,18 @@ impl<'a> Names<'a, '_> {
             },
             _ => return Err("unsupported source exit".into()),
         };
-        for name in declared {
-            self.locals.remove(name);
+        for (name, previous) in changes.into_iter().rev() {
+            if let Some(previous) = previous {
+                self.locals.insert(name, previous);
+            } else {
+                self.locals.remove(name);
+            }
         }
-        Ok(Block { bindings, exit })
+        Ok(Block {
+            bindings,
+            transitions,
+            exit,
+        })
     }
 }
 
@@ -194,6 +231,7 @@ pub(super) fn check(
                 .iter()
                 .map(|f| (f.name.text, f.name.offset))
                 .collect(),
+            refinements,
             locals: HashMap::new(),
         };
 
@@ -203,8 +241,12 @@ pub(super) fn check(
             }
             let mut parameters = Vec::new();
             for (name, t) in &f.parameters {
-                parameters.push((name.offset, signature(t, &refinements)?));
-                if names.locals.insert(name.text, name.offset).is_some() {
+                parameters.push((name.offset, signature(t, &names.refinements)?));
+                if names
+                    .locals
+                    .insert(name.text, (name.offset, name.offset))
+                    .is_some()
+                {
                     return Err("duplicate source parameter".into());
                 }
             }
@@ -213,7 +255,7 @@ pub(super) fn check(
                 module,
                 exported: f.public,
                 parameters,
-                result: signature(&f.result, &refinements)?,
+                result: signature(&f.result, &names.refinements)?,
                 body: names.block(&f.body)?,
             });
             names.locals.clear();
@@ -274,6 +316,7 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
     }
     let [Statement::Bind {
         name: first,
+        annotation: None,
         value: Expression::Acquire(_, arg),
         ..
     }, rest @ ..] = main.body.statements.as_slice()
@@ -347,7 +390,13 @@ pub(crate) fn check_hosted(programs: &[parser::Program], result: u16, steps: &[u
     let mut ty = Scalar::Num(NumFamily::Natural);
     let mut evidence = steps.iter();
     for stmt in rest {
-        let Statement::Bind { name, value, .. } = stmt else {
+        let Statement::Bind {
+            name,
+            annotation: None,
+            value,
+            ..
+        } = stmt
+        else {
             return Err("unsupported hosted source statement".into());
         };
         if !declared.insert(name.text) {

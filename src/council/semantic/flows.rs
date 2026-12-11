@@ -58,9 +58,12 @@ fn index<'a, 'r>(
 ) {
     while let Some(body) = pending.pop() {
         for statement in &body.statements {
-            if let Instruction::Bind(binding, value) = statement {
-                definitions.insert(binding.name.offset, Definition::Expression(value));
-            }
+            let (version, value) = match statement {
+                Instruction::Bind(binding, value) => (binding.name.offset, value),
+                Instruction::Set(target, value) => (target.site.offset, value),
+                Instruction::Close { .. } => continue,
+            };
+            definitions.insert(version, Definition::Expression(value));
         }
         match &body.exit {
             End::Return { value, trusted } => {
@@ -72,7 +75,7 @@ fn index<'a, 'r>(
                 pending.extend([yes.as_ref(), no]);
             }
             End::If { local, yes, no, .. } => {
-                work.push(Dependency::Local(local.declaration.name.offset));
+                work.push(Dependency::Local(local.version));
                 pending.extend([yes.as_ref(), no]);
             }
             End::Open {
@@ -138,7 +141,7 @@ fn trace(
             TermKind::Literal(_) | TermKind::Bool(_) => (),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => work.push(Dependency::Expression(arg)),
             TermKind::Read(local) | TermKind::Borrow(local, _) => {
-                work.push(Dependency::Local(local.declaration.name.offset))
+                work.push(Dependency::Local(local.version))
             }
             TermKind::Acquire(arg) => {
                 origins.external = true;

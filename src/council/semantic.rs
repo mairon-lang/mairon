@@ -62,6 +62,7 @@ pub(crate) fn replay(
 #[derive(Clone, Copy)]
 struct Slot<'a> {
     declaration: BindingDecl<'a>,
+    version: usize,
     live: bool,
     shared: usize,
     exclusive: bool,
@@ -136,7 +137,9 @@ fn slot<'a, 'r>(frame: &'r mut Frame<'a>, reference: Local<'_>) -> Result<&'r mu
     require(
         claim.name == slot.declaration.name
             && same(claim.ty, slot.declaration.ty)
-            && claim.writable == slot.declaration.writable,
+            && claim.writable == slot.declaration.writable
+            && claim.annotation == slot.declaration.annotation
+            && reference.version == slot.version,
         reference.site,
         "local reference disagrees with its declaration",
     )?;
@@ -293,10 +296,14 @@ impl<'a> Validator<'a, '_> {
 
     fn signature_type(&self, ty: Type<'a>, module: usize, site: Token<'_>) -> Result<()> {
         let valid = match ty {
-            Type::Num(_, Some(r)) | Type::Secret(_, Some(r)) => self
+            Type::Num(family, Some(r)) | Type::Secret(family, Some(r)) => self
                 .refinements
                 .get(&r.name.offset)
-                .is_some_and(|(owner, found)| *owner == module && std::ptr::eq(*found, r)),
+                .is_some_and(|(owner, found)| {
+                    *owner == module
+                        && std::ptr::eq(*found, r)
+                        && crate::check::native::NumFamily::from_name(r.base.text) == Some(family)
+                }),
             Type::SecretSource(r) => {
                 self.refinements
                     .get(&r.name.offset)
@@ -331,6 +338,7 @@ impl<'a> Validator<'a, '_> {
             declaration.name.offset,
             Slot {
                 declaration,
+                version: declaration.name.offset,
                 live: true,
                 shared: 0,
                 exclusive: false,
@@ -344,12 +352,31 @@ impl<'a> Validator<'a, '_> {
             match instruction {
                 Instruction::Bind(declaration, value) => {
                     let ty = self.term(value, c, &mut frame)?;
-                    require(
-                        same(ty, declaration.ty),
-                        value.site,
-                        "binding changes the resolved type",
-                    )?;
+                    let valid = if declaration.annotation.is_some() {
+                        self.signature_type(declaration.ty, c.module, declaration.name)?;
+                        matches!(declaration.ty, Type::Num(..) | Type::Bool)
+                            && compatible(ty, declaration.ty)
+                    } else {
+                        same(ty, declaration.ty)
+                    };
+                    require(valid, value.site, "binding changes the resolved type")?;
                     self.bind(&mut frame, *declaration)?;
+                }
+                Instruction::Set(target, value) => {
+                    let ty = self.term(value, c, &mut frame)?;
+                    let destination = slot(&mut frame, *target)?;
+                    let contract = destination.declaration.ty;
+                    require(
+                        destination.declaration.writable
+                            && destination.shared == 0
+                            && !destination.exclusive
+                            && matches!(contract, Type::Num(..) | Type::Bool)
+                            && compatible(ty, contract)
+                            && self.identities.insert(target.site.offset),
+                        target.site,
+                        "unauthorized assignment or invalid binding contract",
+                    )?;
+                    destination.version = target.site.offset;
                 }
                 Instruction::Close { site, handle } => {
                     require(c.allows(Effect::Disk), *site, "file close requires Disk")?;
@@ -644,6 +671,47 @@ mod tests {
     }
 
     #[test]
+    fn cl02_source_replay_checks_mutability_annotations_and_versions() {
+        let source = "
+            function f() -> natural {
+                start x: natural at 0
+                bind previous to x
+                set x to x + 1
+                return previous + x
+            }";
+        exercise(
+            source,
+            |ir| {
+                let Instruction::Set(target, _) = &mut ir.functions[0].body.statements[2] else {
+                    panic!()
+                };
+                target.version = target.site.offset;
+            },
+            "local reference disagrees",
+        );
+        exercise(
+            "function f() -> natural { bind x to 0 return 0 }",
+            |ir| {
+                let Instruction::Bind(binding, _) = &mut ir.functions[0].body.statements[0] else {
+                    panic!()
+                };
+                binding.writable = true;
+            },
+            "statement differs from admitted source",
+        );
+        exercise(
+            "function f() -> natural { bind x: natural to 1 return 0 }",
+            |ir| {
+                let Instruction::Bind(binding, _) = &mut ir.functions[0].body.statements[0] else {
+                    panic!()
+                };
+                binding.annotation = None;
+            },
+            "statement differs from admitted source",
+        );
+    }
+
+    #[test]
     fn replay_rejects_lost_cleanup_and_substituted_authority() {
         let source = "
             function f(permit: show FileRead, handle: show FileHandle) -> natural ! {Disk} {
@@ -670,6 +738,7 @@ mod tests {
                     panic!()
                 };
                 permit.declaration = f.contract.parameters[1].0;
+                permit.version = permit.declaration.name.offset;
             },
             "shared FileRead capability",
         );
@@ -702,6 +771,7 @@ mod tests {
                     panic!()
                 };
                 local.declaration = f.contract.parameters[0].0;
+                local.version = local.declaration.name.offset;
             },
             "loan conflicts",
         );

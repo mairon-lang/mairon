@@ -31,17 +31,29 @@
       "match": "'[A-Za-z_][A-Za-z_0-9]*'"
     },
     {
-      "match": "\\b(bind)[ \\t]+('[A-Za-z_][A-Za-z_0-9]*'|[A-Za-z_][A-Za-z_0-9]*)[ \\t]+(to)\\b",
+      "match": "\\b(bind)[ \\t]+('[A-Za-z_][A-Za-z_0-9]*'|[A-Za-z_][A-Za-z_0-9]*)(?:[ \\t]*(:)[ \\t]*('[A-Za-z_][A-Za-z_0-9]*'|[A-Za-z_][A-Za-z_0-9]*))?[ \\t]+(to)\\b",
       "captures": {
         "1": { "name": "storage.type.mairon" },
         "2": { "name": "variable.other.mairon" },
-        "3": { "name": "keyword.other.contextual.mairon" }
+        "3": { "name": "punctuation.separator.type.mairon" },
+        "4": { "name": "entity.name.type.mairon" },
+        "5": { "name": "keyword.other.contextual.mairon" }
       }
     },
     {
-      "match": "\\b(start)[ \\t]+('[A-Za-z_][A-Za-z_0-9]*'|[A-Za-z_][A-Za-z_0-9]*)[ \\t]+(at)\\b",
+      "match": "\\b(start)[ \\t]+('[A-Za-z_][A-Za-z_0-9]*'|[A-Za-z_][A-Za-z_0-9]*)(?:[ \\t]*(:)[ \\t]*('[A-Za-z_][A-Za-z_0-9]*'|[A-Za-z_][A-Za-z_0-9]*))?[ \\t]+(at)\\b",
       "captures": {
         "1": { "name": "storage.type.mairon" },
+        "2": { "name": "variable.other.mairon" },
+        "3": { "name": "punctuation.separator.type.mairon" },
+        "4": { "name": "entity.name.type.mairon" },
+        "5": { "name": "keyword.other.contextual.mairon" }
+      }
+    },
+    {
+      "match": "\\b(set)[ \\t]+('[A-Za-z_][A-Za-z_0-9]*'|[A-Za-z_][A-Za-z_0-9]*)[ \\t]+(to)\\b",
+      "captures": {
+        "1": { "name": "keyword.control.mairon" },
         "2": { "name": "variable.other.mairon" },
         "3": { "name": "keyword.other.contextual.mairon" }
       }
@@ -56,7 +68,7 @@
     },
     {
       "name": "keyword.control.mairon",
-      "match": "\\b(?:if|else|match|return|for|in|while|where|shadow|import)\\b"
+      "match": "\\b(?:if|else|match|return|for|in|while|where|shadow|import|set)\\b"
     },
     {
       "name": "storage.type.mairon",

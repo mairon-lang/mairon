@@ -35,7 +35,357 @@ fn forge(command: &str, source: &str, expected: Option<&str>) {
 fn example_parses_and_checks() {
     for command in ["parse", "check"] {
         forge(command, include_str!("../examples/port.mai"), None);
+        forge(command, include_str!("../examples/mutation.mai"), None);
     }
+}
+
+#[test]
+fn cl02_assignment_rejects_invalid_targets_and_contracts() {
+    let cases = [
+        (
+            "set missing to 1 return 0",
+            "unknown assignment target 'missing'",
+        ),
+        ("bind x to 0 set x to 1 return x", "immutable binding 'x'"),
+        (
+            "start x at 0 set x to -1 return x",
+            "cannot mix 'integer' and 'natural'",
+        ),
+        (
+            "start flag: bool at true set flag to 1 return 0",
+            "incompatible value for binding 'flag'",
+        ),
+        (
+            "start x at Unseen(0) set x to Unseen(1) return 0",
+            "unsupported assignment target 'x'",
+        ),
+        (
+            "start x at 0 set x to Unseen(1) return 0",
+            "secret value cannot become a public value",
+        ),
+        (
+            "start x at 1.5 set x to 2.5 return 0",
+            "expected a whole-number decimal literal",
+        ),
+        (
+            "start x at 18446744073709551615 set x to x + 1 return x",
+            "cannot assign to 'x' because",
+        ),
+        (
+            "start x at 0 set x to 18446744073709551616 return x",
+            "64-bit",
+        ),
+        (
+            "if true { start x at 1 return x } else { set x to 2 return 0 }",
+            "unknown assignment target 'x'",
+        ),
+        (
+            "start x at 0 if true { bind x to 1 return x } else { return x }",
+            "duplicate local or parameter",
+        ),
+    ];
+    for (body, diagnostic) in cases {
+        forge(
+            "check",
+            &format!("function main() -> natural {{ {body} }}"),
+            Some(diagnostic),
+        );
+    }
+
+    for (source, diagnostic) in [
+        (
+            "start x at 0 return set x to 1",
+            "expected integer or identifier",
+        ),
+        (
+            "start x at set x to 1 return x",
+            "expected integer or identifier",
+        ),
+        ("start x return x", "expected at"),
+    ] {
+        forge(
+            "parse",
+            &format!("function main() -> natural {{ {source} }}"),
+            Some(diagnostic),
+        );
+    }
+
+    let types = "type Percentage = natural where itself <= 100 && itself != 42";
+    for (statement, diagnostic) in [
+        (
+            "start p: Percentage at 90 set p to p + 20",
+            "binding 'p' violates its declared contract",
+        ),
+        (
+            "start p: Percentage at 41 set p to p + 1",
+            "binding 'p' violates its declared contract",
+        ),
+        (
+            "bind p: Percentage to 42",
+            "binding 'p' violates its declared contract",
+        ),
+    ] {
+        forge(
+            "check",
+            &format!("{types} function main() -> natural {{ {statement} return p }}"),
+            Some(diagnostic),
+        );
+    }
+    forge(
+        "check",
+        &format!("{types} function change(p: Percentage) -> natural {{ start x at p set x to 110 return x }} function main() -> natural {{ return 1 }}"),
+        Some("binding 'x' violates its declared contract"),
+    );
+    forge(
+        "check",
+        "type Small = natural where itself <= 100
+         function increment(n: Small) -> natural { start x at n set x to x + 1 return x }
+         function main() -> natural { return increment(0) }",
+        Some("binding 'x' violates its declared contract"),
+    );
+    forge(
+        "check",
+        "linear resource R function replace(a: R, b: R) -> R { start r at a set r to b return r }",
+        Some("unsupported assignment target 'r'"),
+    );
+    forge(
+        "check",
+        "linear resource R function replace(r: lend R) -> natural { set r to r return 0 }",
+        Some("unsupported assignment target 'r'"),
+    );
+    forge(
+        "check",
+        "linear resource R function move_it(a: R) -> R { start r at a bind moved to r set r to moved return r }",
+        Some("unsupported assignment target 'r'"),
+    );
+    forge(
+        "check",
+        "function result() -> natural { start x at 0 return x }",
+        None,
+    );
+    forge(
+        "check",
+        "function main() -> natural { start at at 0 start 'set' at 1 set at to 'set' return at }",
+        None,
+    );
+}
+
+#[test]
+fn cl02_guard_facts_stay_with_the_tested_version() {
+    let prefix = "type Amount = natural where itself <= 100";
+    for (division, expected) in [
+        ("100 / divisor", Some("divisor is zero")),
+        ("100 / previous", None),
+    ] {
+        forge(
+            "check",
+            &format!(
+                "{prefix}
+                function calculate(n: Amount) -> natural {{
+                    start divisor at n
+                    bind previous to divisor
+                    if divisor != 0 {{
+                        set divisor to 0
+                        return {division}
+                    }} else {{ return 0 }}
+                }}
+                function main() -> natural {{ return calculate(4) }}"
+            ),
+            expected,
+        );
+    }
+    forge(
+        "check",
+        &format!(
+            "{prefix}
+            function calculate(n: Amount) -> natural {{
+                start divisor at n
+                if divisor != 0 {{ set divisor to 1 return divisor }}
+                else {{ return 100 / divisor }}
+            }}"
+        ),
+        Some("divisor is zero"),
+    );
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl02_native_mutation_matches_reference_and_replays() {
+    let dir = std::env::temp_dir().join(format!("forge-cl02-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let binary = env!("CARGO_BIN_EXE_forge");
+    let numerical = [
+        (
+            "natural",
+            "start x at 250 set x to x + 10 set x to x * 1000 return x",
+            260_000,
+        ),
+        (
+            "natural",
+            "start x at 255 set x to x + 1 set x to x * 256 set x to x * 65536 return x",
+            4_294_967_296,
+        ),
+        (
+            "natural",
+            "start x at 0 set x to x + 1 set x to x + 1 return x",
+            2,
+        ),
+        (
+            "natural",
+            "start x at 10 bind previous to x set x to x + 5 set x to x * 2 return previous + x",
+            40,
+        ),
+        (
+            "natural",
+            "start x at 18446744073709551614 set x to x + 1 return x",
+            i128::from(u64::MAX),
+        ),
+        (
+            "integer",
+            "start x: integer at 127 set x to x - 256 set x to x * 256 set x to x * 65536 return x",
+            -2_164_260_864,
+        ),
+        (
+            "integer",
+            "start x at -1 set x to 5 set x to x - 8 return x",
+            -3,
+        ),
+        (
+            "integer",
+            "start x: integer at 4 start negative at false set negative to x - 5 < 0
+             if negative { return -1 } else { return x }",
+            -1,
+        ),
+        (
+            "integer",
+            "start x at -1 set x to -9223372036854775808 return x",
+            i128::from(i64::MIN),
+        ),
+    ];
+    let mut cases: Vec<_> = numerical
+        .into_iter()
+        .map(|(ty, body, expected)| (format!("function main() -> {ty} {{ {body} }}"), expected))
+        .collect();
+    let functions = r#"
+        type Amount = natural where itself <= 100
+        type Hole = natural where itself <= 100 && itself != 42
+        type Result = natural where itself <= 150
+        function advance(v: Hole) -> Hole {
+            start result: Hole at 0
+            set result to v
+            return result
+        }
+        function use_result(value: Result) -> natural { return value }
+        function calculate(n: Amount, v: Hole) -> natural {
+            start result: natural at n
+            start other: natural at advance(v)
+            start flag: bool at false
+            set flag to n > 50
+            if flag {
+                if n > 50 {
+                    set result to result - 50
+                    set other to use_result(result)
+                    return other
+                } else { return 0 }
+            } else {
+                if result != 0 {
+                    bind previous to result
+                    set result to 0
+                    set other to 100 / previous
+                    return other + result
+                } else {
+                    set result to result + 50
+                    return result
+                }
+            }
+        }
+    "#;
+    for n in [0, 1, 50, 51, 100] {
+        let expected = if n > 50 {
+            n - 50
+        } else if n != 0 {
+            100 / n
+        } else {
+            50
+        };
+        cases.push((
+            format!("{functions} function main() -> natural {{ return use_result(calculate({n}, 41)) }}"),
+            expected,
+        ));
+    }
+    cases.push((include_str!("../examples/mutation.mai").into(), 90));
+
+    for (i, (source, expected)) in cases.into_iter().enumerate() {
+        let image = dir.join(format!("mutation-{i}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&entry, &source).unwrap();
+        let built = Command::new(binary)
+            .args(["--json", "build"])
+            .arg(&entry)
+            .arg("-o")
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "case {i}: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let build: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+        assert_eq!(build["verification"], "closed-public-machine");
+        let checked = Command::new(binary)
+            .args(["verify"])
+            .arg(&image)
+            .arg("--source")
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert!(
+            checked.status.success(),
+            "case {i}: {}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        fs::remove_file(&entry).unwrap();
+        let verified = Command::new(binary)
+            .args(["verify"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(
+            verified.status.success(),
+            "case {i}: {}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        let ran = Command::new(&image).output().unwrap();
+        assert!(ran.status.success(), "case {i}: {:?}", ran.status);
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout).trim(),
+            expected.to_string(),
+            "case {i}"
+        );
+        let bytes = fs::read(&image).unwrap();
+        let footer = bytes.len() - 64;
+        assert_eq!(&bytes[footer + 8..footer + 11], &[9, 3, 2]);
+        if i == 0 {
+            use sha2::{Digest, Sha256};
+            let mut downgraded = bytes;
+            downgraded[footer + 8..footer + 11].copy_from_slice(&[8, 2, 2]);
+            let digest_offset = downgraded.len() - 32;
+            let digest = Sha256::digest(&downgraded[..digest_offset]);
+            downgraded[digest_offset..].copy_from_slice(&digest);
+            fs::write(&image, downgraded).unwrap();
+            let rejected = Command::new(binary)
+                .arg("verify")
+                .arg(&image)
+                .output()
+                .unwrap();
+            assert!(!rejected.status.success());
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr).contains("binding evidence disagrees")
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

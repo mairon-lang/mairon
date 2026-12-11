@@ -13,6 +13,51 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range(pub(crate) i128, pub(crate) i128);
 
+/// A scoped map from logical versions to mathematical facts. A direct read
+/// copies the current value and can share its fact entry with the original.
+/// A computed value has its own entry. Scope cleanup follows definition order
+/// in reverse so a copied value never outlives its entry.
+#[derive(Clone)]
+pub(crate) struct ValueFacts<T> {
+    versions: HashMap<usize, usize>,
+    facts: HashMap<usize, T>,
+}
+
+impl<T> Default for ValueFacts<T> {
+    fn default() -> Self {
+        Self {
+            versions: HashMap::new(),
+            facts: HashMap::new(),
+        }
+    }
+}
+
+impl<T> ValueFacts<T> {
+    pub(crate) fn define(&mut self, version: usize, source: Option<usize>, value: T) {
+        let origin = source
+            .and_then(|id| self.versions.get(&id).copied())
+            .unwrap_or(version);
+        self.versions.insert(version, origin);
+        if origin == version {
+            self.facts.insert(origin, value);
+        }
+    }
+
+    pub(crate) fn get(&self, version: &usize) -> Option<&T> {
+        self.facts.get(self.versions.get(version)?)
+    }
+
+    pub(crate) fn get_mut(&mut self, version: &usize) -> Option<&mut T> {
+        self.facts.get_mut(self.versions.get(version)?)
+    }
+
+    pub(crate) fn remove(&mut self, version: usize) {
+        if self.versions.remove(&version) == Some(version) {
+            self.facts.remove(&version);
+        }
+    }
+}
+
 impl Range {
     pub(crate) fn bounds(self) -> Bounds {
         Bounds {
@@ -147,6 +192,10 @@ pub(crate) struct Domain {
 }
 
 impl Domain {
+    pub(super) fn permits(&self, value: i128) -> bool {
+        self.range.bounds().contains_value(value) && !self.excluded.contains(&value)
+    }
+
     /// Returns true iff this domain is a `natural` refinement admitting every
     /// integer in the complete two-byte acquisition domain `0..=65535` with no
     /// excluded values inside `0..=65535`.
@@ -363,7 +412,13 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
                         (d.family, Some(d))
                     };
                 for s in &f.body.statements {
-                    let Statement::Bind { name, value, .. } = s else {
+                    let Statement::Bind {
+                        name,
+                        annotation: None,
+                        value,
+                        ..
+                    } = s
+                    else {
                         return None;
                     };
                     let r = evaluate(value, &env, ret_family)?;

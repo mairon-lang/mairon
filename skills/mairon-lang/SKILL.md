@@ -9,7 +9,21 @@ Mairon's ordinary whole-number types are `natural` (nonnegative mathematical int
 
 Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons, negation, arithmetic, and both conditional arms. A public entry `main()` takes no arguments, returns a bounded `natural` or `integer` (fitting 64-bit native representation), and prints that value as a decimal line. A `closed-public-machine-verified` receipt covers the closed entry and universal symbolic validation of every compiled x86-64 native function (with real `CALL`/`RET` and Microsoft x64 / System V AMD64 ABI frames) across all permitted inputs. Standalone replay also checks recorded parameter and return refinements, inferred representations, and Euclidean arithmetic for all permitted inputs. Direct guards such as `if n != 0` can establish a safe divisor. Use `forge verify <executable> --source main.mai` to check supported public source projects against artifact evidence.
 
-Use single quotes to escape a keyword as a name, such as `'shadow'`. `myself` and `itself` are reserved even when quoted. Use `bind name to expression` for immutable locals and `start name at expression` for mutable locals. `to` and `at` also work as ordinary names.
+Use single quotes to escape a keyword as a name, such as `'shadow'` or `'set'`. `myself` and `itself` are reserved even when quoted. `to` and `at` also work as ordinary names.
+
+Use `bind name to expression` to capture a value in an immutable local. Use `start name at expression` for an initialized mutable local, and `set name to expression` to replace its current value. The right-hand side can use the current value of the target. An optional `: type` after the binding name describes a public scalar contract. Forge checks every assignment against the binding's original type, including every predicate of a named refinement. It infers fresh finite bounds as values change and selects the machine widths.
+
+```mairon
+type Percentage = natural where itself <= 100
+function main() -> natural {
+    start progress: Percentage at 80
+    bind previous: natural to progress
+    set progress to progress + 10
+    return progress - previous
+}
+```
+
+Use `set` only with available mutable public whole numbers or Booleans. Resource handles and protected values retain their ownership and confidentiality rules. Each terminal branch has its own state. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
 
 Wrap a public `natural`, `integer`, or `bool` with `Unseen(value)`. A comparison with either operand protected yields `Unseen<bool>`. Keep the result protected. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations. `UnseenSource<T>` requires a named `natural` refinement admitting the complete `0..=65535` domain with no excluded values, and `UnseenSource.read(input)` preserves that domain in the resulting `Unseen<T>`.
 

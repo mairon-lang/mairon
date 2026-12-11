@@ -162,10 +162,20 @@ impl SourceMatch<'_, '_> {
                     Instruction::Bind(binding, term),
                     Statement::Bind {
                         name,
+                        annotation,
                         value,
                         mutable,
                     },
-                ) if binding.name == *name && binding.writable == *mutable => {
+                ) if binding.name == *name
+                    && binding.writable == *mutable
+                    && binding.annotation == *annotation
+                    && annotation.is_none_or(|ty| type_matches(binding.ty, ty)) =>
+                {
+                    self.term(term, value, module, function)?
+                }
+                (Instruction::Set(target, term), Statement::Set { name, value })
+                    if local_matches(*target, *name) =>
+                {
                     self.term(term, value, module, function)?
                 }
                 (Instruction::Close { site, handle }, Statement::Close(disk, name))

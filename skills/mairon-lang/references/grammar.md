@@ -10,7 +10,9 @@ function    = [ "export" ] "function" name "(" [ parameter { "," parameter } ] "
               "->" type_name [ "!" "{" [ name { "," name } ] "}" ]
               block ;
 block       = "{" { statement } ( "return" expr | conditional | "shadow" "{" "return" expr "}" ) "}" ;
-statement   = "bind" name "to" expr | "start" name "at" expr | "Disk" "." "close" "(" name ")" ;
+statement   = "bind" name [ ":" scalar_type ] "to" expr
+            | "start" name [ ":" scalar_type ] "at" expr
+            | "set" name "to" expr | "Disk" "." "close" "(" name ")" ;
 conditional = "if" ( expr | "bind" name "to" "Disk" "." "open" "(" path ")" )
               block "else" block ;
 relop       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
@@ -22,6 +24,7 @@ primary     = "true" | "false" | number | name | [ name "." ] name "(" [ expr { 
               | "(" expr ")" | ( "show" | "lend" ) name ;
 parameter   = name ":" [ "show" | "lend" ] type_name ;
 type_name   = name | "Unseen" "<" type_name ">" | "UnseenSource" "<" name ">" ;
+scalar_type = "natural" | "integer" | "bool" | name ;
 ```
 
 `Disk.open` requires a shared `FileRead` parameter bound to the target file. A path literal cannot authorize access. The success arm binds an owned built-in `FileHandle`. `Disk.close` consumes an owned `FileHandle`. Both require the `Disk` capability.
@@ -33,6 +36,8 @@ A type name resolves to `bool`, `natural` (non-negative mathematical integers $\
 Division (`/`) and remainder (`%`) use Euclidean semantics ($a = b \cdot q + r$, $0 \le r < |b|$) with zero divisors and signed `i64::MIN / -1` rejected statically. Mixing already typed `natural` and `integer` values in arithmetic or comparisons is rejected; non-negative literals adapt to the expected family, while negative literals and unary `-` belong exclusively to `integer`. Numerical comparisons require both operands to share a common 64-bit signed or unsigned domain. Forge automatically selects compact 8/16/32/64-bit signed or unsigned internal storage representations and widens intermediate arithmetic to 64 bits. `main()` may return any bounded `natural` or `integer` value up to 64-bit unsigned or signed range.
 
 A bare value name refers to a parameter or a local in scope. A name followed by parentheses calls a function declared anywhere in the same file. Arguments must satisfy the callee's parameter types, and its result type must satisfy the caller's return type.
+
+An annotation on `bind` or `start` names a public scalar type, including a named whole-number refinement. Without an annotation, the initializer supplies the type. The initializer is mandatory. `bind` establishes an immutable local. `set` takes an available public scalar local declared with `start` and evaluates its expression before replacing the value. The binding's contract stays fixed. Each assignment has its own bounds and must satisfy every refinement predicate. Assignment is available inside the same terminal branch structure as declarations. Guard facts describe the value tested, and scalar copies retain their sampled values. The grammar has no assignment expressions, compound assignments, dereferenced targets or source-level width annotations.
 
 Supported capabilities are `Console`, `Disk`, `Network`, `Clock`, `Random`, `Env`, and `Shadow`. Each may occur once in a signature. An omitted or empty list declares a pure function. `Shadow` requires module approval bound to a distributor-authorized project snapshot. In `shadow { return expr }`, Forge trusts the return refinement and still checks the expression and its underlying type.
 

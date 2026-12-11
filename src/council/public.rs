@@ -3,8 +3,8 @@
 //! evaluates the closed entry before admitting a public program to Shaper.
 mod ranges;
 use crate::check::native::{
-    eval_arithmetic, eval_negate, Block, Bounds, CallKind, Comparison, Exit, Expr, Function,
-    IntRep, Module, NumFamily, NumRefinement, Program, Scalar, Signature,
+    eval_arithmetic, eval_negate, BindingTransition, Block, Bounds, CallKind, Comparison, Exit,
+    Expr, Function, IntRep, Module, NumFamily, NumRefinement, Program, Scalar, Signature,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -18,6 +18,7 @@ const MAX_FRAMES: usize = 64;
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum ContractSite {
     Parameter(usize),
+    Binding(usize),
     Return,
 }
 
@@ -31,6 +32,7 @@ pub(crate) struct VerifiedPublicProgram {
     bounds: HashMap<usize, (usize, usize)>,
     param_bounds: HashMap<(usize, usize), Bounds>,
     return_bounds: HashMap<usize, Bounds>,
+    binding_types: HashMap<usize, Signature>,
     result: i128,
     result_rep: IntRep,
     semantic_digest: [u8; 32],
@@ -52,6 +54,10 @@ impl VerifiedPublicProgram {
     pub(crate) fn return_bounds(&self) -> &HashMap<usize, Bounds> {
         &self.return_bounds
     }
+    #[cfg(test)]
+    pub(crate) fn binding_types(&self) -> &HashMap<usize, Signature> {
+        &self.binding_types
+    }
     pub(crate) fn result(&self) -> i128 {
         self.result
     }
@@ -69,6 +75,7 @@ pub(crate) struct AdmittedProgram<'a> {
     subject: Vec<u8>,
     param_bounds: HashMap<(usize, usize), Bounds>,
     return_bounds: HashMap<usize, Bounds>,
+    binding_types: HashMap<usize, Signature>,
     result: i128,
     result_rep: IntRep,
     semantic_digest: [u8; 32],
@@ -86,6 +93,9 @@ impl<'a> AdmittedProgram<'a> {
     }
     pub(crate) fn return_bounds(&self) -> &HashMap<usize, Bounds> {
         &self.return_bounds
+    }
+    pub(crate) fn binding_types(&self) -> &HashMap<usize, Signature> {
+        &self.binding_types
     }
     pub(crate) fn result(&self) -> i128 {
         self.result
@@ -114,6 +124,7 @@ pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
         subject: bytes,
         param_bounds: verified.param_bounds,
         return_bounds: verified.return_bounds,
+        binding_types: verified.binding_types,
         result: verified.result,
         result_rep: verified.result_rep,
         semantic_digest: verified.semantic_digest,
@@ -188,6 +199,8 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     }
     let mut declarations: HashSet<_> = table.keys().copied().collect();
     let mut edges = HashMap::new();
+    let mut binding_sites = Vec::new();
+    let mut binding_types = HashMap::new();
     for f in &functions {
         let mut locals = HashMap::new();
         let module = modules.get(f.module).ok_or("unknown function module")?;
@@ -196,16 +209,23 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
             if !declarations.insert(id) {
                 return Err("duplicate public parameter identity".into());
             }
-            locals.insert(id, ty.scalar());
+            locals.insert(
+                id,
+                LocalVersion {
+                    ty,
+                    writable_binding: None,
+                },
+            );
         }
-        check_block(
-            &f.body,
-            f.result.scalar(),
-            &mut locals,
-            &table,
-            &mut calls,
-            &mut declarations,
-        )?;
+        Structure {
+            function: f,
+            table: &table,
+            calls: &mut calls,
+            declarations: &mut declarations,
+            binding_types: &mut binding_types,
+            binding_sites: &mut binding_sites,
+        }
+        .block(&f.body, &mut locals)?;
         let mut targets = Vec::new();
         for (id, kind) in calls {
             let callee = table[&id];
@@ -261,10 +281,25 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
             }
         }
     }
-    let verified_domains = ranges::verify(&functions, &table, &obligations, &bounds)?;
+    for (function, version, annotation, ty) in binding_sites {
+        if let Signature::Refined(family, id) = ty {
+            let (module, def_family, conditions, domain) =
+                definitions.get(&id).ok_or("unknown binding refinement")?;
+            if (annotation && *module != table[&function].module) || *def_family != family {
+                return Err("binding refinement belongs to another module or family".into());
+            }
+            obligations.insert(
+                (function, ContractSite::Binding(version)),
+                Obligation { conditions, domain },
+            );
+        }
+    }
+    let verified_domains =
+        ranges::verify(&functions, &table, &obligations, &bounds, &binding_types)?;
     let mut steps = MAX_STEPS;
     let value = run_block(
         &main.body,
+        entry,
         &mut HashMap::new(),
         &table,
         &obligations,
@@ -292,6 +327,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         bounds,
         param_bounds: verified_domains.param_bounds,
         return_bounds: verified_domains.return_bounds,
+        binding_types,
         result,
         result_rep,
         semantic_digest,
@@ -351,15 +387,20 @@ fn call_bounds(
     Ok((depth, count))
 }
 
-fn expr_hint(e: &Expr, locals: &HashMap<usize, Scalar>, table: &Table) -> Option<NumFamily> {
+#[derive(Clone, Copy)]
+struct LocalVersion {
+    ty: Signature,
+    writable_binding: Option<usize>,
+}
+
+type Scope = HashMap<usize, LocalVersion>;
+
+fn expr_hint(e: &Expr, locals: &Scope, table: &Table) -> Option<NumFamily> {
     match e {
         Expr::Constant(n) if *n < 0 => Some(NumFamily::Integer),
         Expr::Constant(_) | Expr::Bool(_) | Expr::Compare(..) => None,
         Expr::Negate(_) => Some(NumFamily::Integer),
-        Expr::Local(id) => match locals.get(id) {
-            Some(Scalar::Num(f)) => Some(*f),
-            _ => None,
-        },
+        Expr::Local(id) => locals.get(id).and_then(|v| v.ty.family()),
         Expr::Call(id, _, _) => table.get(id).and_then(|f| f.result.family()),
         Expr::Binary(_, a, b) => {
             expr_hint(a, locals, table).or_else(|| expr_hint(b, locals, table))
@@ -369,13 +410,16 @@ fn expr_hint(e: &Expr, locals: &HashMap<usize, Scalar>, table: &Table) -> Option
 
 fn check_expr(
     e: &Expr,
-    locals: &HashMap<usize, Scalar>,
+    locals: &Scope,
     table: &Table,
     calls: &mut Vec<(usize, CallKind)>,
     expected: Option<NumFamily>,
 ) -> Result<Scalar> {
     Ok(match e {
         Expr::Constant(n) => {
+            if IntRep::for_bounds(Bounds::singleton(*n)).is_none() {
+                return Err("public literal exceeds supported 64-bit representation".into());
+            }
             if *n < 0 {
                 Scalar::Num(NumFamily::Integer)
             } else {
@@ -391,7 +435,11 @@ fn check_expr(
             }
             Scalar::Num(NumFamily::Integer)
         }
-        Expr::Local(id) => *locals.get(id).ok_or("unknown public local")?,
+        Expr::Local(id) => locals
+            .get(id)
+            .ok_or("unknown or superseded public local version")?
+            .ty
+            .scalar(),
         Expr::Call(id, kind, args) => {
             let f = table.get(id).ok_or("unknown public function")?;
             if args.len() != f.parameters.len() {
@@ -429,60 +477,121 @@ fn check_expr(
     })
 }
 
-fn check_block(
-    b: &Block,
-    result: Scalar,
-    locals: &mut HashMap<usize, Scalar>,
-    table: &Table,
-    calls: &mut Vec<(usize, CallKind)>,
-    declarations: &mut HashSet<usize>,
-) -> Result<()> {
-    for (id, e) in &b.bindings {
-        let ty = check_expr(e, locals, table, calls, None)?;
-        if !declarations.insert(*id) {
-            return Err("duplicate public local identity".into());
-        }
-        locals.insert(*id, ty);
-    }
-    let expected_family = match result {
-        Scalar::Num(f) => Some(f),
-        Scalar::Bool => None,
-    };
-    match &b.exit {
-        Exit::Return(e) => {
-            if check_expr(e, locals, table, calls, expected_family)? != result {
-                return Err("invalid public return type".into());
-            }
-        }
-        Exit::If {
-            local,
-            bound,
-            yes,
-            no,
-            ..
-        } => {
-            match locals.get(local) {
-                Some(Scalar::Num(NumFamily::Natural)) if *bound < 0 => {
-                    return Err("negative bound in natural guard".into())
+struct Structure<'a, 'r> {
+    function: &'a Function,
+    table: &'r Table<'a>,
+    calls: &'r mut Vec<(usize, CallKind)>,
+    declarations: &'r mut HashSet<usize>,
+    binding_types: &'r mut HashMap<usize, Signature>,
+    binding_sites: &'r mut Vec<(usize, usize, bool, Signature)>,
+}
+
+impl Structure<'_, '_> {
+    fn block(&mut self, b: &Block, locals: &mut Scope) -> Result<()> {
+        let mut changes = Vec::new();
+        let mut transitions = 0;
+        for &(id, ref e) in &b.bindings {
+            let transition = b.transitions.get(&id);
+            transitions += usize::from(transition.is_some());
+            let (writable_binding, contract, previous) = match transition {
+                None => (None, None, None),
+                Some(BindingTransition::Declare {
+                    writable,
+                    annotation,
+                }) => {
+                    if !writable && annotation.is_none() {
+                        return Err("redundant public binding declaration transition".into());
+                    }
+                    (writable.then_some(id), *annotation, None)
                 }
-                Some(Scalar::Num(_)) => (),
-                _ => return Err("invalid public numeric guard".into()),
+                Some(BindingTransition::Set { binding, previous }) => {
+                    let old = locals.get(previous)
+                        .filter(|old| old.writable_binding == Some(*binding))
+                        .ok_or("assignment requires an available mutable binding at its current version")?;
+                    (Some(*binding), Some(old.ty), Some(*previous))
+                }
+            };
+            let scalar = check_expr(
+                e,
+                locals,
+                self.table,
+                self.calls,
+                contract.and_then(Signature::family),
+            )?;
+            let ty = if let Some(contract) = contract {
+                if scalar != contract.scalar() {
+                    return Err(format!("incompatible public binding value at version {id}"));
+                }
+                self.binding_sites
+                    .push((self.function.id, id, previous.is_none(), contract));
+                contract
+            } else {
+                match e {
+                    Expr::Local(source) => locals[source].ty,
+                    Expr::Call(callee, ..) => self.table[callee].result,
+                    _ => match scalar {
+                        Scalar::Num(family) => Signature::Num(family),
+                        Scalar::Bool => Signature::Bool,
+                    },
+                }
+            };
+            if !self.declarations.insert(id) {
+                return Err("duplicate public value version identity".into());
             }
-            check_block(yes, result, locals, table, calls, declarations)?;
-            check_block(no, result, locals, table, calls, declarations)?;
+            let old = previous.and_then(|previous| locals.remove_entry(&previous));
+            locals.insert(
+                id,
+                LocalVersion {
+                    ty,
+                    writable_binding,
+                },
+            );
+            changes.push((id, old));
+            self.binding_types.insert(id, ty);
         }
-        Exit::When { condition, yes, no } => {
-            if check_expr(condition, locals, table, calls, None)? != Scalar::Bool {
-                return Err("expected public Boolean guard".into());
+        if transitions != b.transitions.len() {
+            return Err("public transition lacks an ordered value definition".into());
+        }
+        let result = self.function.result;
+        match &b.exit {
+            Exit::Return(e) => {
+                if check_expr(e, locals, self.table, self.calls, result.family())?
+                    != result.scalar()
+                {
+                    return Err("invalid public return type".into());
+                }
             }
-            check_block(yes, result, locals, table, calls, declarations)?;
-            check_block(no, result, locals, table, calls, declarations)?;
+            Exit::If {
+                local,
+                bound,
+                yes,
+                no,
+                ..
+            } => {
+                match locals.get(local).map(|v| v.ty.scalar()) {
+                    Some(Scalar::Num(NumFamily::Natural)) if *bound < 0 => {
+                        return Err("negative bound in natural guard".into());
+                    }
+                    Some(Scalar::Num(_)) => (),
+                    _ => return Err("invalid public numeric guard".into()),
+                }
+                self.block(yes, locals)?;
+                self.block(no, locals)?;
+            }
+            Exit::When { condition, yes, no } => {
+                if check_expr(condition, locals, self.table, self.calls, None)? != Scalar::Bool {
+                    return Err("expected public Boolean guard".into());
+                }
+                self.block(yes, locals)?;
+                self.block(no, locals)?;
+            }
         }
+        for (id, old) in changes.into_iter().rev() {
+            locals.remove(&id);
+            locals.extend(old);
+        }
+        Ok(())
     }
-    for (id, _) in &b.bindings {
-        locals.remove(id);
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -548,9 +657,10 @@ fn check_value(
             if !compare(op, num, bound) {
                 let kind = match site {
                     ContractSite::Parameter(_) => "parameter",
+                    ContractSite::Binding(_) => "binding",
                     ContractSite::Return => "return",
                 };
-                return Err(format!("public call violates recorded {kind} refinement"));
+                return Err(format!("public value violates recorded {kind} refinement"));
             }
         }
     }
@@ -603,7 +713,15 @@ fn run_expr(
                     )?,
                 );
             }
-            let result = run_block(&f.body, &mut frame, table, obligations, steps, depth + 1)?;
+            let result = run_block(
+                &f.body,
+                f.id,
+                &mut frame,
+                table,
+                obligations,
+                steps,
+                depth + 1,
+            )?;
             check_value(
                 result,
                 f.id,
@@ -617,6 +735,7 @@ fn run_expr(
 }
 fn run_block(
     mut b: &Block,
+    function: usize,
     locals: &mut HashMap<usize, Value>,
     table: &Table,
     obligations: &Obligations,
@@ -627,6 +746,14 @@ fn run_block(
         charge(steps, depth)?;
         for (id, e) in &b.bindings {
             let value = run_expr(e, locals, table, obligations, steps, depth + 1)?;
+            let value = check_value(
+                value,
+                function,
+                ContractSite::Binding(*id),
+                obligations,
+                steps,
+                depth,
+            )?;
             locals.insert(*id, value);
         }
         b = match &b.exit {
@@ -674,6 +801,7 @@ mod tests {
                 parameters: vec![],
                 result: Signature::Num(NumFamily::Natural),
                 body: Block {
+                    transitions: Default::default(),
                     bindings: vec![],
                     exit,
                 },
@@ -684,6 +812,7 @@ mod tests {
     }
     fn ret(e: Expr) -> Box<Block> {
         Box::new(Block {
+            transitions: Default::default(),
             bindings: vec![],
             exit: Exit::Return(e),
         })
@@ -764,6 +893,7 @@ mod tests {
                 parameters: vec![],
                 result: Signature::Num(NumFamily::Natural),
                 body: Block {
+                    transitions: Default::default(),
                     bindings: vec![(100 + id, Expr::Call(id - 1, CallKind::Local, vec![]))],
                     exit: Exit::Return(Expr::Call(id - 1, CallKind::Local, vec![])),
                 },
@@ -839,6 +969,7 @@ mod tests {
     fn arithmetic_in_unused_bindings_requires_a_proof_for_every_input() {
         let subject = |op, comparison, bound, guarded| {
             let checked = Block {
+                transitions: Default::default(),
                 bindings: vec![(
                     3,
                     Expr::Binary(op, Box::new(Expr::Constant(20)), Box::new(Expr::Local(2))),
@@ -853,6 +984,7 @@ mod tests {
                 result: Signature::Num(NumFamily::Natural),
                 body: if guarded {
                     Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::If {
                             local: 2,

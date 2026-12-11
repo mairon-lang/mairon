@@ -463,7 +463,6 @@ impl SymArena {
         path_bounds: &mut HashMap<usize, Bounds>,
         table: &HashMap<usize, &Function>,
         return_bounds: &HashMap<usize, Bounds>,
-        expected: Option<NumFamily>,
     ) -> Result<SymVal, String> {
         Ok(match expr {
             Expr::Constant(n) => {
@@ -477,14 +476,7 @@ impl SymArena {
             }
             Expr::Local(id) => *env.get(id).ok_or("unbound semantic local")?,
             Expr::Negate(inner) => {
-                let a = self.eval_semantic(
-                    inner,
-                    env,
-                    path_bounds,
-                    table,
-                    return_bounds,
-                    Some(NumFamily::Integer),
-                )?;
+                let a = self.eval_semantic(inner, env, path_bounds, table, return_bounds)?;
                 let SymVal::Int(aid) = a else {
                     return Err("negation requires integer".into());
                 };
@@ -500,8 +492,8 @@ impl SymArena {
                 SymVal::Int(id)
             }
             Expr::Binary(op, a, b) => {
-                let a = self.eval_semantic(a, env, path_bounds, table, return_bounds, expected)?;
-                let b = self.eval_semantic(b, env, path_bounds, table, return_bounds, expected)?;
+                let a = self.eval_semantic(a, env, path_bounds, table, return_bounds)?;
+                let b = self.eval_semantic(b, env, path_bounds, table, return_bounds)?;
                 let (SymVal::Int(aid), SymVal::Int(bid)) = (a, b) else {
                     return Err("arithmetic requires number".into());
                 };
@@ -511,13 +503,11 @@ impl SymArena {
                 let bb = *path_bounds
                     .get(&bid)
                     .ok_or("missing right arithmetic operand bounds")?;
-                let family = expected.unwrap_or(if ab.lo < 0 || bb.lo < 0 {
-                    NumFamily::Integer
-                } else {
-                    NumFamily::Natural
-                });
+                // Public semantic replay has already checked the numerical family.
+                // Native correspondence needs the mathematical result even when
+                // two nonnegative integer operands produce a negative value.
                 let rb = Range::from_bounds(ab)
-                    .arithmetic(*op, Range::from_bounds(bb), family)
+                    .arithmetic(*op, Range::from_bounds(bb), NumFamily::Integer)
                     .ok_or("semantic arithmetic exceeds 64-bit bounds")?
                     .bounds();
                 let id = self.semantic_operation(SymExpr::Binary(*op, aid, bid), rb);
@@ -525,8 +515,8 @@ impl SymArena {
                 SymVal::Int(id)
             }
             Expr::Compare(op, a, b) => {
-                let a = self.eval_semantic(a, env, path_bounds, table, return_bounds, None)?;
-                let b = self.eval_semantic(b, env, path_bounds, table, return_bounds, None)?;
+                let a = self.eval_semantic(a, env, path_bounds, table, return_bounds)?;
+                let b = self.eval_semantic(b, env, path_bounds, table, return_bounds)?;
                 let (Some(aid), Some(bid)) = (a.id(), b.id()) else {
                     return Err("invalid comparison operand".into());
                 };
@@ -550,15 +540,8 @@ impl SymArena {
             Expr::Call(id, _, args) => {
                 let callee = table.get(id).ok_or("unknown semantic callee")?;
                 let mut sym_args = Vec::with_capacity(args.len());
-                for (arg, &(_, sig)) in args.iter().zip(&callee.parameters) {
-                    let av = self.eval_semantic(
-                        arg,
-                        env,
-                        path_bounds,
-                        table,
-                        return_bounds,
-                        sig.family(),
-                    )?;
+                for arg in args {
+                    let av = self.eval_semantic(arg, env, path_bounds, table, return_bounds)?;
                     sym_args.push(av.id().ok_or("unresolved semantic call argument")?);
                 }
                 match callee.result.family() {
@@ -1262,7 +1245,6 @@ impl<'a> FunctionVerifier<'a> {
                 path_bounds,
                 self.func_table,
                 self.return_bounds,
-                None,
             )?;
             sem_env.insert(*id, val);
             bound.push(*id);
@@ -1276,7 +1258,6 @@ impl<'a> FunctionVerifier<'a> {
                     path_bounds,
                     self.func_table,
                     self.return_bounds,
-                    self.func.result.family(),
                 )?
                 .id()
                 .ok_or("unresolved semantic return expression")?,
@@ -1288,7 +1269,6 @@ impl<'a> FunctionVerifier<'a> {
                     path_bounds,
                     self.func_table,
                     self.return_bounds,
-                    None,
                 )?
                 .id()
                 .ok_or("unresolved semantic branch condition")?,
@@ -1756,6 +1736,184 @@ mod tests {
     }
 
     #[test]
+    fn cl02_replay_checks_binding_versions_contracts_and_snapshot_storage() {
+        use crate::check::native::BindingTransition::{Declare, Set};
+        let ty = Signature::Num(NumFamily::Natural);
+        let refinements = [NumRefinement {
+            id: 1,
+            module: 0,
+            family: NumFamily::Natural,
+            conditions: vec![(Comparison::LessEqual, 255), (Comparison::Unequal, 42)],
+        }];
+        let add = |a, b| Expr::Binary(Arithmetic::Add, Box::new(a), Box::new(b));
+        let limit = Signature::Refined(NumFamily::Natural, 1);
+        let mut functions = [
+            Function {
+                id: 10,
+                module: 0,
+                exported: false,
+                parameters: vec![(11, limit)],
+                result: ty,
+                body: Block {
+                    bindings: vec![
+                        (12, Expr::Local(11)),
+                        (13, Expr::Local(12)),
+                        (14, add(Expr::Local(12), Expr::Constant(1))),
+                    ],
+                    transitions: [
+                        (
+                            12,
+                            Declare {
+                                writable: true,
+                                annotation: Some(ty),
+                            },
+                        ),
+                        (
+                            14,
+                            Set {
+                                binding: 12,
+                                previous: 12,
+                            },
+                        ),
+                    ]
+                    .into(),
+                    exit: Exit::Return(add(Expr::Local(14), Expr::Local(13))),
+                },
+            },
+            Function {
+                id: 20,
+                module: 0,
+                exported: false,
+                parameters: vec![],
+                result: ty,
+                body: Block {
+                    bindings: vec![],
+                    transitions: Default::default(),
+                    exit: Exit::Return(Expr::Call(10, CallKind::Local, vec![Expr::Constant(0)])),
+                },
+            },
+        ];
+        let replay = |functions: &[Function]| {
+            let bytes =
+                serde_json::to_vec(&(20, [Module { imports: vec![] }], functions, &refinements))
+                    .unwrap();
+            council::public::replay_program(&bytes)
+        };
+        let verified = replay(&functions).unwrap();
+        assert_eq!(verified.result(), 1);
+        assert_eq!(verified.return_bounds()[&10], Bounds::new(1, 511).unwrap());
+        let ir = shaper::Functions::lower_verified(&verified).unwrap();
+        for windows in [false, true] {
+            let compiled = ir.compile(windows).unwrap();
+            verify_module(&compiled.code, windows, &verified, &compiled.functions).unwrap();
+            let layout = &compiled.functions[1];
+            let start = layout.offset as usize;
+            let mut pc = start;
+            let mut loads = Vec::new();
+            while pc < start + layout.size as usize {
+                let end = start + layout.size as usize;
+                let (inst, len) = decode_inst(
+                    &compiled.code[start..end],
+                    pc - start,
+                    layout.offset,
+                    compiled.code.len(),
+                    windows,
+                )
+                .unwrap();
+                if let Inst::LoadRep(_, rep, displacement) = inst {
+                    loads.push((pc, len, rep, displacement));
+                }
+                pc += len;
+            }
+            // Replace the snapshot byte load with an overlapping slot read.
+            // Only the original program is ever eligible for execution.
+            let &(pc, len, _, snapshot) = loads
+                .iter()
+                .rev()
+                .find(|&&(_, _, rep, _)| rep == IntRep::U8)
+                .unwrap();
+            let &(_, _, _, next) = loads
+                .iter()
+                .find(|&&(_, _, rep, _)| rep == IntRep::U16)
+                .unwrap();
+            assert_ne!(snapshot, next);
+            let mut changed = compiled.code.clone();
+            assert_eq!(changed[pc + len - 1], snapshot as u8);
+            changed[pc + len - 1] = next as u8;
+            assert!(verify_module(&changed, windows, &verified, &compiled.functions).is_err());
+        }
+
+        functions[0].body.transitions.insert(
+            12,
+            Declare {
+                writable: false,
+                annotation: Some(ty),
+            },
+        );
+        assert!(replay(&functions)
+            .err()
+            .unwrap()
+            .contains("mutable binding"));
+        functions[0].body.transitions.insert(
+            12,
+            Declare {
+                writable: true,
+                annotation: Some(limit),
+            },
+        );
+        assert!(replay(&functions)
+            .err()
+            .unwrap()
+            .contains("binding refinement"));
+        functions[0].body.transitions.insert(
+            12,
+            Declare {
+                writable: true,
+                annotation: Some(ty),
+            },
+        );
+        functions[0].body.exit = Exit::Return(add(Expr::Local(14), Expr::Local(12)));
+        assert!(replay(&functions)
+            .err()
+            .unwrap()
+            .contains("superseded public local"));
+
+        let body = &mut functions[0].body;
+        body.bindings.truncate(1);
+        body.transitions.remove(&14);
+        body.exit = Exit::If {
+            local: 12,
+            comparison: Comparison::Unequal,
+            bound: 0,
+            yes: Box::new(Block {
+                bindings: vec![(14, Expr::Constant(0))],
+                transitions: [(
+                    14,
+                    Set {
+                        binding: 12,
+                        previous: 12,
+                    },
+                )]
+                .into(),
+                exit: Exit::Return(Expr::Binary(
+                    Arithmetic::Divide,
+                    Box::new(Expr::Constant(100)),
+                    Box::new(Expr::Local(14)),
+                )),
+            }),
+            no: Box::new(Block {
+                bindings: vec![],
+                transitions: Default::default(),
+                exit: Exit::Return(Expr::Constant(1)),
+            }),
+        };
+        assert!(replay(&functions)
+            .err()
+            .unwrap()
+            .contains("cannot prove public arithmetic"));
+    }
+
+    #[test]
     fn universal_correspondence_rejects_single_result_preserving_and_abi_mutations() {
         let refinements = vec![NumRefinement {
             id: 1,
@@ -1771,6 +1929,7 @@ mod tests {
                 parameters: vec![(11, Signature::Refined(NumFamily::Natural, 1))],
                 result: Signature::Num(NumFamily::Natural),
                 body: Block {
+                    transitions: Default::default(),
                     bindings: vec![],
                     exit: Exit::Return(Expr::Binary(
                         Arithmetic::Add,
@@ -1786,6 +1945,7 @@ mod tests {
                 parameters: vec![],
                 result: Signature::Num(NumFamily::Natural),
                 body: Block {
+                    transitions: Default::default(),
                     bindings: vec![],
                     exit: Exit::Return(Expr::Call(10, CallKind::Local, vec![Expr::Constant(41)])),
                 },
@@ -1904,6 +2064,7 @@ mod tests {
                     ],
                     result: Signature::Refined(NumFamily::Natural, 1),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Binary(
                             Arithmetic::Divide,
@@ -1927,6 +2088,7 @@ mod tests {
                     ],
                     result: Signature::Num(NumFamily::Integer),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Binary(
                             Arithmetic::Divide,
@@ -1946,6 +2108,7 @@ mod tests {
                     ],
                     result: Signature::Num(NumFamily::Integer),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Binary(
                             Arithmetic::Remainder,
@@ -1964,6 +2127,7 @@ mod tests {
                         .collect(),
                     result: Signature::Num(NumFamily::Natural),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(sum7_expr),
                     },
@@ -1976,6 +2140,7 @@ mod tests {
                     parameters: vec![],
                     result: Signature::Num(NumFamily::Integer),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![
                             (
                                 51,
@@ -2173,6 +2338,7 @@ mod tests {
                 ],
                 result: Signature::Num(NumFamily::Natural),
                 body: Block {
+                    transitions: Default::default(),
                     bindings: vec![],
                     exit: Exit::Return(Expr::Binary(
                         Arithmetic::Add,
@@ -2188,6 +2354,7 @@ mod tests {
                 parameters: vec![],
                 result: Signature::Num(NumFamily::Natural),
                 body: Block {
+                    transitions: Default::default(),
                     bindings: vec![],
                     exit: Exit::Return(Expr::Call(
                         10,
@@ -2267,12 +2434,14 @@ mod tests {
                     parameters: vec![(11, Signature::Refined(NumFamily::Natural, 1))],
                     result: Signature::Num(NumFamily::Natural),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![(12, Expr::Local(11))],
                         exit: Exit::If {
                             local: 12,
                             comparison: Comparison::Unequal,
                             bound: 0,
                             yes: Box::new(Block {
+                                transitions: Default::default(),
                                 bindings: vec![],
                                 exit: Exit::Return(Expr::Binary(
                                     Arithmetic::Divide,
@@ -2281,6 +2450,7 @@ mod tests {
                                 )),
                             }),
                             no: Box::new(Block {
+                                transitions: Default::default(),
                                 bindings: vec![],
                                 exit: Exit::Return(Expr::Constant(0)),
                             }),
@@ -2295,12 +2465,14 @@ mod tests {
                     parameters: vec![(21, Signature::Refined(NumFamily::Integer, 2))],
                     result: Signature::Num(NumFamily::Integer),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::If {
                             local: 21,
                             comparison: Comparison::GreaterEqual,
                             bound: 1,
                             yes: Box::new(Block {
+                                transitions: Default::default(),
                                 bindings: vec![],
                                 exit: Exit::Return(Expr::Binary(
                                     Arithmetic::Divide,
@@ -2309,12 +2481,14 @@ mod tests {
                                 )),
                             }),
                             no: Box::new(Block {
+                                transitions: Default::default(),
                                 bindings: vec![],
                                 exit: Exit::If {
                                     local: 21,
                                     comparison: Comparison::LessEqual,
                                     bound: -1,
                                     yes: Box::new(Block {
+                                        transitions: Default::default(),
                                         bindings: vec![],
                                         exit: Exit::Return(Expr::Binary(
                                             Arithmetic::Divide,
@@ -2323,6 +2497,7 @@ mod tests {
                                         )),
                                     }),
                                     no: Box::new(Block {
+                                        transitions: Default::default(),
                                         bindings: vec![],
                                         exit: Exit::Return(Expr::Constant(0)),
                                     }),
@@ -2339,6 +2514,7 @@ mod tests {
                     parameters: vec![(31, Signature::Refined(NumFamily::Integer, 3))],
                     result: Signature::Bool,
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Compare(
                             Comparison::GreaterEqual,
@@ -2358,6 +2534,7 @@ mod tests {
                     ],
                     result: Signature::Bool,
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Compare(
                             Comparison::Less,
@@ -2375,6 +2552,7 @@ mod tests {
                     parameters: vec![],
                     result: Signature::Num(NumFamily::Natural),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Constant(i128::from(u64::MAX))),
                     },
@@ -2387,6 +2565,7 @@ mod tests {
                     parameters: vec![],
                     result: Signature::Num(NumFamily::Integer),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Constant(i128::from(i64::MIN))),
                     },
@@ -2399,6 +2578,7 @@ mod tests {
                     parameters: vec![],
                     result: Signature::Num(NumFamily::Natural),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![
                             (71, Expr::Call(10, CallKind::Local, vec![Expr::Constant(5)])),
                             (
@@ -2512,6 +2692,7 @@ mod tests {
                     ],
                     result: Signature::Bool,
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Compare(
                             cmp,
@@ -2527,6 +2708,7 @@ mod tests {
                     parameters: vec![],
                     result: Signature::Num(NumFamily::Natural),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Constant(0)),
                     },
@@ -2555,16 +2737,19 @@ mod tests {
                     parameters: vec![(11, Signature::Refined(NumFamily::Integer, 2))],
                     result: Signature::Num(NumFamily::Natural),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::If {
                             local: 11,
                             comparison: cmp,
                             bound: -1,
                             yes: Box::new(Block {
+                                transitions: Default::default(),
                                 bindings: vec![],
                                 exit: Exit::Return(Expr::Constant(1)),
                             }),
                             no: Box::new(Block {
+                                transitions: Default::default(),
                                 bindings: vec![],
                                 exit: Exit::Return(Expr::Constant(0)),
                             }),
@@ -2578,6 +2763,7 @@ mod tests {
                     parameters: vec![],
                     result: Signature::Num(NumFamily::Natural),
                     body: Block {
+                        transitions: Default::default(),
                         bindings: vec![],
                         exit: Exit::Return(Expr::Constant(0)),
                     },
