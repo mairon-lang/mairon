@@ -74,7 +74,9 @@ Theorem i64_output (v : Z) :
   Forall (fun d => d < 10) (snd (format_signed v)) /\
   (1 <= length (snd (format_signed v)) <= 19)%nat.
 Proof.
-  intro H. unfold format_signed, decode_signed_decimal. simpl.
+  intro H. unfold format_signed, decode_signed_decimal.
+  (* Keep digit generation symbolic for the roundtrip and length lemmas. *)
+  cbn [fst snd].
   assert (Hmag : (Z.to_N (Z.abs v) < capacity 19)%N).
   { change (Z.to_N (Z.abs v) < 10000000000000000000)%N. lia. }
   split.

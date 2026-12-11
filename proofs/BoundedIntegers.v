@@ -209,7 +209,8 @@ Proof.
     split; reflexivity || lia. }
   destruct Hdiv as [k [Hk Hpos]].
   pose proof (Z.div_mod x (2 ^ 64) ltac:(lia)) as Hdm.
-  assert (Hx : x = x mod 2 ^ 64 + (x / 2 ^ 64 * k) * 2 ^ n) by nia.
+  assert (Hx : x = x mod 2 ^ 64 + (x / 2 ^ 64 * k) * 2 ^ n).
+  { rewrite Hdm at 1. rewrite Hk at 1. ring. }
   rewrite Hx at 2.
   rewrite Z.mod_add by lia.
   reflexivity.
@@ -293,9 +294,35 @@ Theorem interval_mul_sound : forall a b x y,
 Proof.
   intros [al ah] [bl bh] x y [H1 H2] [H3 H4].
   unfold in_bounds in *. simpl in *.
+  set (lo_m := Z.min (Z.min (al * bl) (al * bh)) (Z.min (ah * bl) (ah * bh))).
+  set (hi_m := Z.max (Z.max (al * bl) (al * bh)) (Z.max (ah * bl) (ah * bh))).
+  assert (Hlo1 : lo_m <= al * bl) by (unfold lo_m; lia).
+  assert (Hlo2 : lo_m <= al * bh) by (unfold lo_m; lia).
+  assert (Hlo3 : lo_m <= ah * bl) by (unfold lo_m; lia).
+  assert (Hlo4 : lo_m <= ah * bh) by (unfold lo_m; lia).
+  assert (Hhi1 : al * bl <= hi_m) by (unfold hi_m; lia).
+  assert (Hhi2 : al * bh <= hi_m) by (unfold hi_m; lia).
+  assert (Hhi3 : ah * bl <= hi_m) by (unfold hi_m; lia).
+  assert (Hhi4 : ah * bh <= hi_m) by (unfold hi_m; lia).
   split.
-  - repeat apply Z.min_case_strong; nia.
-  - repeat apply Z.max_case_strong; nia.
+  - destruct (Z_le_gt_dec 0 x) as [Hx | Hx].
+    + assert (Hxy : x * bl <= x * y) by (apply Z.mul_le_mono_nonneg_l; lia).
+      destruct (Z_le_gt_dec 0 bl) as [Hb | Hb].
+      * assert (Hax : al * bl <= x * bl) by (apply Z.mul_le_mono_nonneg_r; lia). lia.
+      * assert (Hax : ah * bl <= x * bl) by (apply Z.mul_le_mono_nonpos_r; lia). lia.
+    + assert (Hxy : x * bh <= x * y) by (apply Z.mul_le_mono_nonpos_l; lia).
+      destruct (Z_le_gt_dec 0 bh) as [Hb | Hb].
+      * assert (Hax : al * bh <= x * bh) by (apply Z.mul_le_mono_nonneg_r; lia). lia.
+      * assert (Hax : ah * bh <= x * bh) by (apply Z.mul_le_mono_nonpos_r; lia). lia.
+  - destruct (Z_le_gt_dec 0 x) as [Hx | Hx].
+    + assert (Hxy : x * y <= x * bh) by (apply Z.mul_le_mono_nonneg_l; lia).
+      destruct (Z_le_gt_dec 0 bh) as [Hb | Hb].
+      * assert (Hax : x * bh <= ah * bh) by (apply Z.mul_le_mono_nonneg_r; lia). lia.
+      * assert (Hax : x * bh <= al * bh) by (apply Z.mul_le_mono_nonpos_r; lia). lia.
+    + assert (Hxy : x * y <= x * bl) by (apply Z.mul_le_mono_nonpos_l; lia).
+      destruct (Z_le_gt_dec 0 bl) as [Hb | Hb].
+      * assert (Hax : x * bl <= ah * bl) by (apply Z.mul_le_mono_nonneg_r; lia). lia.
+      * assert (Hax : x * bl <= al * bl) by (apply Z.mul_le_mono_nonpos_r; lia). lia.
 Qed.
 
 (* 5. Euclidean signed and unsigned division and remainder *)
@@ -335,8 +362,10 @@ Proof.
   pose proof (rem_abs_lt a b Hnz) as Habs.
   destruct (Z.rem a b <? 0) eqn:Hr.
   - apply Z.ltb_lt in Hr.
-    destruct (0 <? b) eqn:Hb; [apply Z.ltb_lt in Hb | apply Z.ltb_ge in Hb]; split; lia.
-  - apply Z.ltb_ge in Hr. split; lia.
+    destruct (0 <? b) eqn:Hb.
+    + apply Z.ltb_lt in Hb. split; [rewrite Hqr at 1; ring | lia].
+    + apply Z.ltb_ge in Hb. split; [rewrite Hqr at 1; ring | lia].
+  - apply Z.ltb_ge in Hr. split; [exact Hqr | lia].
 Qed.
 
 Theorem euclid_unique : forall a b q r,
@@ -347,10 +376,17 @@ Theorem euclid_unique : forall a b q r,
 Proof.
   intros a b q r Hnz Heq Hrem.
   destruct (euclid_div_rem_spec a b Hnz) as [Heq2 Hrem2].
-  assert (Hdiff : b * (q - euclid_div a b) = euclid_rem a b - r) by lia.
-  assert (Habs : Z.abs (b * (q - euclid_div a b)) < Z.abs b) by lia.
+  assert (Hdiff : b * (q - euclid_div a b) = euclid_rem a b - r).
+  { rewrite Z.mul_sub_distr_l. lia. }
+  assert (Habs : Z.abs (b * (q - euclid_div a b)) < Z.abs b) by (rewrite Hdiff; lia).
   rewrite Z.abs_mul in Habs.
-  assert (Hq : q - euclid_div a b = 0) by nia.
+  assert (Hq : q - euclid_div a b = 0).
+  { destruct (Z.eq_dec (q - euclid_div a b) 0) as [H0 | Hneq]; [exact H0|].
+    assert (Hge1 : 1 <= Z.abs (q - euclid_div a b)) by lia.
+    assert (Hmul : Z.abs b * 1 <= Z.abs b * Z.abs (q - euclid_div a b))
+      by (apply Z.mul_le_mono_nonneg_l; lia).
+    lia. }
+  rewrite Hq, Z.mul_0_r in Hdiff.
   lia.
 Qed.
 
@@ -393,8 +429,10 @@ Theorem unsigned_cmp_preserves_math : forall op a b x y,
 Proof.
   intros op a b x y Ha Hb Hx Hy.
   unfold eval_u64_cmp.
-  rewrite (zext_preserves_value U64 x eq_refl (rep_contains_member U64 a x Ha Hx)).
-  rewrite (zext_preserves_value U64 y eq_refl (rep_contains_member U64 b y Hb Hy)).
+  pose proof (zext_preserves_value U64 x eq_refl (rep_contains_member U64 a x Ha Hx)) as Hdx.
+  pose proof (zext_preserves_value U64 y eq_refl (rep_contains_member U64 b y Hb Hy)) as Hdy.
+  cbn [rep_bits] in Hdx, Hdy.
+  rewrite Hdx, Hdy.
   reflexivity.
 Qed.
 
@@ -405,8 +443,10 @@ Theorem signed_cmp_preserves_math : forall op a b x y,
 Proof.
   intros op a b x y Ha Hb Hx Hy.
   unfold eval_i64_cmp.
-  rewrite (sext_preserves_value I64 x eq_refl (rep_contains_member I64 a x Ha Hx)).
-  rewrite (sext_preserves_value I64 y eq_refl (rep_contains_member I64 b y Hb Hy)).
+  pose proof (sext_preserves_value I64 x eq_refl (rep_contains_member I64 a x Ha Hx)) as Hdx.
+  pose proof (sext_preserves_value I64 y eq_refl (rep_contains_member I64 b y Hb Hy)) as Hdy.
+  cbn [rep_bits] in Hdx, Hdy.
+  rewrite Hdx, Hdy.
   reflexivity.
 Qed.
 
