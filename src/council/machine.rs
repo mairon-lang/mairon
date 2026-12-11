@@ -1376,6 +1376,192 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verify_module_rejects_mr023_mr024_mr025_on_both_abis() {
+        for windows in [false, true] {
+            // MR-023: discarded division-by-zero in `increment(n)` while preserving `n + 1`.
+            let (verified, _, code, layouts) = compile_and_admit(
+                20,
+                vec![
+                    Function {
+                        id: 10,
+                        module: 0,
+                        exported: false,
+                        parameters: vec![(11, Signature::RefinedWord(1))],
+                        result: Signature::Word,
+                        body: Block {
+                            bindings: vec![],
+                            exit: Exit::Return(Expr::Binary(
+                                Arithmetic::Add,
+                                Box::new(Expr::Local(11)),
+                                Box::new(Expr::Constant(1)),
+                            )),
+                        },
+                    },
+                    Function {
+                        id: 20,
+                        module: 0,
+                        exported: false,
+                        parameters: vec![],
+                        result: Signature::Word,
+                        body: Block {
+                            bindings: vec![],
+                            exit: Exit::Return(Expr::Call(
+                                10,
+                                CallKind::Local,
+                                vec![Expr::Constant(41)],
+                            )),
+                        },
+                    },
+                ],
+                vec![WordRefinement {
+                    id: 1,
+                    module: 0,
+                    conditions: vec![(Comparison::LessEqual, 65534)],
+                }],
+                windows,
+            );
+            verify_module(&code, windows, &verified, &layouts).unwrap();
+            let tail: &[u8] = &[
+                0x8b, 0x44, 0x24, 0x08, 0xe9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x18, 0xc3,
+            ];
+            let inc_start = layouts[1].offset as usize;
+            let mut inc = code[inc_start..].to_vec();
+            assert!(inc.ends_with(tail));
+            let split = inc.len() - tail.len();
+            inc.splice(
+                split..split,
+                [
+                    0xb8, 0, 0, 0, 0, // MOV EAX, 0
+                    0x89, 0x44, 0x24, 0x10, // MOV [RSP+16], EAX
+                    0xb8, 1, 0, 0, 0, // MOV EAX, 1
+                    0x8b, 0x4c, 0x24, 0x10, // MOV ECX, [RSP+16]
+                    0x31, 0xd2, 0xf7, 0xf1, // XOR EDX, EDX; DIV ECX (1 / 0)
+                ],
+            );
+            let mut mutated = code[..inc_start].to_vec();
+            mutated.extend_from_slice(&inc);
+            let mut mutated_layouts = layouts.clone();
+            mutated_layouts[1].size = inc.len() as u32;
+            let err = verify_module(&mutated, windows, &verified, &mutated_layouts).unwrap_err();
+            assert!(
+                err.contains("machine arithmetic lacks a matching verified semantic obligation"),
+                "windows={windows}: {err}"
+            );
+
+            // MR-024: discarded `invert(2)` mutated to `invert(0)` (NonZero violation)
+            // while `main()` still returns 7.
+            let (verified_nz, _, code_nz, layouts_nz) = compile_and_admit(
+                20,
+                vec![
+                    Function {
+                        id: 10,
+                        module: 0,
+                        exported: false,
+                        parameters: vec![(11, Signature::RefinedWord(1))],
+                        result: Signature::Word,
+                        body: Block {
+                            bindings: vec![],
+                            exit: Exit::Return(Expr::Binary(
+                                Arithmetic::Divide,
+                                Box::new(Expr::Constant(100)),
+                                Box::new(Expr::Local(11)),
+                            )),
+                        },
+                    },
+                    Function {
+                        id: 20,
+                        module: 0,
+                        exported: false,
+                        parameters: vec![],
+                        result: Signature::Word,
+                        body: Block {
+                            bindings: vec![(
+                                21,
+                                Expr::Call(10, CallKind::Local, vec![Expr::Constant(2)]),
+                            )],
+                            exit: Exit::Return(Expr::Constant(7)),
+                        },
+                    },
+                ],
+                vec![WordRefinement {
+                    id: 1,
+                    module: 0,
+                    conditions: vec![(Comparison::GreaterEqual, 1)],
+                }],
+                windows,
+            );
+            verify_module(&code_nz, windows, &verified_nz, &layouts_nz).unwrap();
+            let mut bad_call = code_nz.clone();
+            let pos = bad_call[..layouts_nz[0].size as usize]
+                .windows(5)
+                .position(|w| w == [0xb8, 2, 0, 0, 0])
+                .expect("MOV EAX, 2");
+            bad_call[pos + 1] = 0;
+            let err = verify_module(&bad_call, windows, &verified_nz, &layouts_nz).unwrap_err();
+            assert!(
+                err.contains("CALL operands lack a matching verified semantic precondition"),
+                "windows={windows}: {err}"
+            );
+
+            // MR-025: 64-bit store at [RSP+local0] clobbering 32-bit local at [RSP+local0+4].
+            let (verified_stk, _, code_stk, layouts_stk) = compile_and_admit(
+                20,
+                vec![
+                    Function {
+                        id: 10,
+                        module: 0,
+                        exported: false,
+                        parameters: vec![(11, Signature::Word)],
+                        result: Signature::Word,
+                        body: Block {
+                            bindings: vec![],
+                            exit: Exit::Return(Expr::Local(11)),
+                        },
+                    },
+                    Function {
+                        id: 20,
+                        module: 0,
+                        exported: false,
+                        parameters: vec![],
+                        result: Signature::Word,
+                        body: Block {
+                            bindings: vec![(21, Expr::Constant(10)), (22, Expr::Constant(20))],
+                            exit: Exit::Return(Expr::Call(
+                                10,
+                                CallKind::Local,
+                                vec![Expr::Local(22)],
+                            )),
+                        },
+                    },
+                ],
+                vec![],
+                windows,
+            );
+            verify_module(&code_stk, windows, &verified_stk, &layouts_stk).unwrap();
+            let local0: u8 = if windows { 32 } else { 0 };
+            let local1: u8 = local0 + 4;
+            let main_len = layouts_stk[0].size as usize;
+            let mut main_code = code_stk[..main_len].to_vec();
+            let pos = main_code
+                .windows(4)
+                .position(|w| w == [0x89, 0x44, 0x24, local1])
+                .expect("store local b");
+            main_code.splice(pos + 4..pos + 4, [0x48, 0x89, 0x44, 0x24, local0]);
+            let mut mutated_stk = main_code.clone();
+            mutated_stk.extend_from_slice(&code_stk[main_len..]);
+            let mut mutated_stk_layouts = layouts_stk.clone();
+            mutated_stk_layouts[0].size = main_code.len() as u32;
+            mutated_stk_layouts[1].offset = main_code.len() as u32;
+            let err = verify_module(&mutated_stk, windows, &verified_stk, &mutated_stk_layouts)
+                .unwrap_err();
+            assert!(
+                err.contains("load from uninitialized or incompatible stack slot"),
+                "windows={windows}: {err}"
+            );
+        }
+    }
+
     #[cfg(all(target_arch = "x86_64", windows))]
     extern "system" {
         fn VirtualAlloc(addr: *const u8, size: usize, kind: u32, protect: u32) -> *mut u8;

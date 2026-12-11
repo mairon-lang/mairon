@@ -2528,3 +2528,509 @@ function main() -> u16 {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TestFunctionLayout {
+    id: usize,
+    offset: u32,
+    size: u32,
+    frame_size: u32,
+}
+
+/// Rebuild a Rule 6 native executable and its Inscription after mutating one
+/// or more function code slices, updating PE/ELF section extents, canonical
+/// function layouts, image length, padding, and the SHA-256 footer so that
+/// integrity and loader checks pass and Council's semantic validation runs.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn rewrite_rule6_artifact(
+    original: &[u8],
+    mutate: impl FnOnce(&mut Vec<Vec<u8>>, &mut Vec<TestFunctionLayout>),
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+
+    let footer_start = original.len() - 56;
+    let mut header: [u8; 24] = original[footer_start..footer_start + 24]
+        .try_into()
+        .unwrap();
+    let old_img_len = u64::from_le_bytes(header[16..24].try_into().unwrap()) as usize;
+    let old_aligned = old_img_len.next_multiple_of(4096);
+    let proof = &original[old_aligned..footer_start];
+    let source_and_semantic = &proof[0..64];
+    let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let mut layouts: Vec<TestFunctionLayout> =
+        serde_json::from_slice(&proof[68..68 + layout_len]).unwrap();
+    let semantic_subject = &proof[68 + layout_len..];
+
+    let (leaf, old_size) = if cfg!(windows) {
+        (
+            0x400usize,
+            u32::from_le_bytes(original[0x1b8..0x1bc].try_into().unwrap()) as usize,
+        )
+    } else {
+        (
+            0x2000usize,
+            u64::from_le_bytes(original[208..216].try_into().unwrap()) as usize,
+        )
+    };
+    let old_code = &original[leaf..leaf + old_size];
+    let mut funcs: Vec<Vec<u8>> = layouts
+        .iter()
+        .map(|l| old_code[l.offset as usize..(l.offset + l.size) as usize].to_vec())
+        .collect();
+
+    mutate(&mut funcs, &mut layouts);
+
+    let mut new_code = Vec::new();
+    for (func, layout) in funcs.iter().zip(layouts.iter_mut()) {
+        layout.offset = u32::try_from(new_code.len()).unwrap();
+        layout.size = u32::try_from(func.len()).unwrap();
+        new_code.extend_from_slice(func);
+    }
+
+    let mut new_image = if cfg!(windows) {
+        let old_raw = old_size.next_multiple_of(512);
+        let rdata = &original[0x400 + old_raw..0x400 + old_raw + 0x200];
+        let new_raw = new_code.len().next_multiple_of(512);
+        let extra = new_raw - 512;
+        let mut img = vec![0u8; 0x400 + new_raw + 0x200];
+        img[..0x400].copy_from_slice(&original[..0x400]);
+        img[0x400..0x400 + new_code.len()].copy_from_slice(&new_code);
+        img[0x400 + new_raw..0x400 + new_raw + 0x200].copy_from_slice(rdata);
+        img[0x1b8..0x1bc].copy_from_slice(&(new_code.len() as u32).to_le_bytes());
+        img[0x1c0..0x1c4].copy_from_slice(&(new_raw as u32).to_le_bytes());
+        img[0x9c..0xa0].copy_from_slice(&((0x200 + new_raw) as u32).to_le_bytes());
+        img[0x1ec..0x1f0].copy_from_slice(&((0x600 + extra) as u32).to_le_bytes());
+        img
+    } else {
+        let mut img = vec![0u8; 0x2000 + new_code.len()];
+        img[..0x2000].copy_from_slice(&original[..0x2000]);
+        img[0x2000..].copy_from_slice(&new_code);
+        for offset in [208usize, 216, 672] {
+            img[offset..offset + 8].copy_from_slice(&(new_code.len() as u64).to_le_bytes());
+        }
+        img
+    };
+
+    let new_layout_json = serde_json::to_vec(&layouts).unwrap();
+    let mut new_proof = Vec::new();
+    new_proof.extend_from_slice(source_and_semantic);
+    new_proof.extend_from_slice(&(new_layout_json.len() as u32).to_le_bytes());
+    new_proof.extend_from_slice(&new_layout_json);
+    new_proof.extend_from_slice(semantic_subject);
+
+    header[16..24].copy_from_slice(&(new_image.len() as u64).to_le_bytes());
+    let new_aligned = new_image.len().next_multiple_of(4096);
+    new_image.resize(new_aligned, 0);
+    new_image.extend_from_slice(&new_proof);
+    new_image.extend_from_slice(&header);
+    let digest = Sha256::digest(&new_image);
+    new_image.extend_from_slice(&digest);
+    new_image
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn mr023_executable_rejects_discarded_unsafe_arithmetic() {
+    let dir = std::env::temp_dir().join(format!("forge-mr023-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let mutated = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
+    let source = "\
+type SafeInput = u16 where itself <= 65534
+
+function increment(n: SafeInput) -> u16 {
+    return n + 1
+}
+
+function main() -> u16 {
+    return increment(41)
+}
+";
+    fs::write(&entry, source).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+
+    let built = Command::new(binary)
+        .args(["build"])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // Unmodified executable must pass standalone `forge verify`.
+    let baseline = Command::new(binary)
+        .arg("verify")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let original = fs::read(&image).unwrap();
+
+    // `increment` (index 1, frame_size = 24) ends with:
+    // MOV EAX, [RSP+8]; JMP +0; ADD RSP, 24; RET
+    // Slot [RSP+16] is within the 24-byte frame and unused.
+    let expected_tail: &[u8] = &[
+        0x8b, 0x44, 0x24, 0x08, 0xe9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x18, 0xc3,
+    ];
+
+    // 1. Discarded division-by-zero (`1 / 0`) whose EAX result is overwritten by
+    //    `MOV EAX, [RSP+8]`, preserving the exact final symbolic return `n + 1`.
+    let div_zero_artifact = rewrite_rule6_artifact(&original, |funcs, layouts| {
+        assert_eq!(layouts[1].frame_size, 24);
+        let inc = &mut funcs[1];
+        assert!(inc.ends_with(expected_tail));
+        let split = inc.len() - expected_tail.len();
+        let injected: &[u8] = &[
+            0xb8, 0x00, 0x00, 0x00, 0x00, // MOV EAX, 0
+            0x89, 0x44, 0x24, 0x10, // MOV [RSP+16], EAX
+            0xb8, 0x01, 0x00, 0x00, 0x00, // MOV EAX, 1
+            0x8b, 0x4c, 0x24, 0x10, // MOV ECX, [RSP+16]
+            0x31, 0xd2, 0xf7, 0xf1, // XOR EDX, EDX; DIV ECX (1 / 0!)
+        ];
+        inc.splice(split..split, injected.iter().copied());
+    });
+    fs::write(&mutated, &div_zero_artifact).unwrap();
+    let rejected_div = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    let div_err = String::from_utf8_lossy(&rejected_div.stderr);
+    assert!(!rejected_div.status.success(), "must reject discarded 1/0");
+    assert!(
+        div_err.contains("machine arithmetic lacks a matching verified semantic obligation"),
+        "unexpected rejection reason for discarded div-by-zero: {div_err}"
+    );
+
+    // 2. Discarded unjustified overflowing addition (`65535 + 65535`) whose EAX
+    //    result is overwritten by `MOV EAX, [RSP+8]`, preserving `n + 1`.
+    let extra_add_artifact = rewrite_rule6_artifact(&original, |funcs, layouts| {
+        assert_eq!(layouts[1].frame_size, 24);
+        let inc = &mut funcs[1];
+        assert!(inc.ends_with(expected_tail));
+        let split = inc.len() - expected_tail.len();
+        let injected: &[u8] = &[
+            0xb8, 0xff, 0xff, 0x00, 0x00, // MOV EAX, 65535
+            0x89, 0x44, 0x24, 0x10, // MOV [RSP+16], EAX
+            0x8b, 0x4c, 0x24, 0x10, // MOV ECX, [RSP+16]
+            0x01, 0xc8, // ADD EAX, ECX (unjustified 65535 + 65535!)
+        ];
+        inc.splice(split..split, injected.iter().copied());
+    });
+    fs::write(&mutated, &extra_add_artifact).unwrap();
+    let rejected_add = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    let add_err = String::from_utf8_lossy(&rejected_add.stderr);
+    assert!(
+        !rejected_add.status.success(),
+        "must reject discarded extra addition"
+    );
+    assert!(
+        add_err.contains("machine arithmetic lacks a matching verified semantic obligation"),
+        "unexpected rejection reason for discarded extra addition: {add_err}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn mr024_executable_rejects_invalid_native_call_preconditions() {
+    let dir = std::env::temp_dir().join(format!("forge-mr024-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let mutated = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
+    let source = "\
+type NonZero = u16 where itself >= 1
+
+function invert(d: NonZero) -> u16 {
+    return 100 / d
+}
+
+function main() -> u16 {
+    bind ignored to invert(2)
+    return 7
+}
+";
+    fs::write(&entry, source).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+
+    let built = Command::new(binary)
+        .args(["build"])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // Unmodified executable must pass standalone `forge verify`.
+    let baseline = Command::new(binary)
+        .arg("verify")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let original = fs::read(&image).unwrap();
+
+    // 1. Modify the discarded call argument `invert(2)` -> `invert(0)` while
+    //    `main()` still returns the constant 7.
+    let modified_arg_artifact = rewrite_rule6_artifact(&original, |funcs, _| {
+        let main = &mut funcs[0];
+        let pos = main
+            .windows(5)
+            .position(|w| w == [0xb8, 2, 0, 0, 0])
+            .expect("MOV EAX, 2 for invert(2)");
+        main[pos + 1] = 0; // MOV EAX, 0
+    });
+    fs::write(&mutated, &modified_arg_artifact).unwrap();
+    let rejected_mod = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    let mod_err = String::from_utf8_lossy(&rejected_mod.stderr);
+    assert!(
+        !rejected_mod.status.success(),
+        "must reject zero argument to NonZero parameter"
+    );
+    assert!(
+        mod_err.contains("CALL operands lack a matching verified semantic precondition"),
+        "unexpected rejection reason for modified call arg: {mod_err}"
+    );
+
+    // 2. Insert an additional discarded `CALL invert(0)` right after `main()`'s
+    //    prologue (before `invert(2)` and `return 7`). Because it is inserted
+    //    before the original `CALL invert`, the original CALL's relative offset
+    //    to `invert` remains unchanged while `invert`'s offset shifts by +delta.
+    let extra_call_artifact = rewrite_rule6_artifact(&original, |funcs, _| {
+        let main = &mut funcs[0];
+        // Prologue is SUB RSP, imm8 (4 bytes) + ProbeFrame (4 bytes).
+        assert_eq!(&main[4..8], &[0xc6, 0x04, 0x24, 0x00]);
+        let local0: u8 = if cfg!(windows) { 32 } else { 0 };
+        let load_param0_modrm: u8 = if cfg!(windows) { 0x4c } else { 0x7c }; // ECX vs EDI
+        let injected_len = 5 + 4 + 4 + 5; // 18 bytes
+        let new_invert_offset = (main.len() + injected_len) as i32;
+        let call_next_ip = (8 + injected_len) as i32;
+        let rel = new_invert_offset - call_next_ip;
+        let mut injected = vec![
+            0xb8,
+            0x00,
+            0x00,
+            0x00,
+            0x00, // MOV EAX, 0
+            0x89,
+            0x44,
+            0x24,
+            local0, // MOV [RSP+local0], EAX
+            0x8b,
+            load_param0_modrm,
+            0x24,
+            local0, // MOV ECX/EDI, [RSP+local0]
+            0xe8,   // CALL invert
+        ];
+        injected.extend_from_slice(&rel.to_le_bytes());
+        assert_eq!(injected.len(), injected_len);
+        main.splice(8..8, injected);
+    });
+    fs::write(&mutated, &extra_call_artifact).unwrap();
+    let rejected_extra = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated)
+        .output()
+        .unwrap();
+    let extra_err = String::from_utf8_lossy(&rejected_extra.stderr);
+    assert!(
+        !rejected_extra.status.success(),
+        "must reject additional discarded CALL invert(0)"
+    );
+    assert!(
+        extra_err.contains("CALL operands lack a matching verified semantic precondition"),
+        "unexpected rejection reason for extra discarded call: {extra_err}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn mr025_executable_rejects_overlapping_stack_widths() {
+    let dir = std::env::temp_dir().join(format!("forge-mr025-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+
+    // Case 1: Mixed-width overlapping local write.
+    // A 64-bit store at [RSP + local0] overwrites [local0..local0+8], which
+    // overlaps the 32-bit local at [RSP + local0 + 4]. The subsequent 32-bit
+    // load of [RSP + local0 + 4] would previously have obtained a stale value.
+    let entry1 = dir.join("mixed.mai");
+    let image1 = dir.join(format!("mixed{}", std::env::consts::EXE_SUFFIX));
+    let mutated1 = dir.join(format!("mixed_mut{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        &entry1,
+        "\
+function id(x: u16) -> u16 {
+    return x
+}
+
+function main() -> u16 {
+    bind a to 10
+    bind b to 20
+    return id(b)
+}
+",
+    )
+    .unwrap();
+    let built1 = Command::new(binary)
+        .args(["build"])
+        .arg(&entry1)
+        .arg("-o")
+        .arg(&image1)
+        .output()
+        .unwrap();
+    assert!(
+        built1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built1.stderr)
+    );
+    assert!(Command::new(binary)
+        .arg("verify")
+        .arg(&image1)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let original1 = fs::read(&image1).unwrap();
+
+    let mixed_width_artifact = rewrite_rule6_artifact(&original1, |funcs, _| {
+        let main = &mut funcs[0];
+        let local0: u8 = if cfg!(windows) { 32 } else { 0 };
+        let local1: u8 = local0 + 4;
+        // Find `MOV [RSP+local1], EAX` (stores `b = 20`) and immediately follow
+        // it with a 64-bit `MOV [RSP+local0], RAX` overlapping [local0..local0+8]
+        // before the original 32-bit load of `[RSP+local1]` for `id(b)`.
+        let store_b = [0x89, 0x44, 0x24, local1];
+        let pos = main
+            .windows(4)
+            .position(|w| w == store_b)
+            .expect("store of local b");
+        let insert_at = pos + 4;
+        let injected = [0x48, 0x89, 0x44, 0x24, local0]; // MOV [RSP+local0], RAX
+        main.splice(insert_at..insert_at, injected);
+    });
+    fs::write(&mutated1, &mixed_width_artifact).unwrap();
+    let rejected1 = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated1)
+        .output()
+        .unwrap();
+    let err1 = String::from_utf8_lossy(&rejected1.stderr);
+    assert!(
+        !rejected1.status.success(),
+        "must reject 32-bit load after overlapping 64-bit write"
+    );
+    assert!(
+        err1.contains("load from uninitialized or incompatible stack slot"),
+        "unexpected rejection reason for mixed-width overlap: {err1}"
+    );
+
+    // Case 2: Overlapping outgoing stack argument storage.
+    // `main()` writes the first stack argument via 64-bit `MOV [RSP+arg_off], RAX`.
+    // Inject a 32-bit `MOV [RSP+arg_off+4], EAX` overlapping its upper half before
+    // `CALL sum7`, invalidating the full-width 64-bit outgoing argument cell.
+    let entry2 = dir.join("outgoing.mai");
+    let image2 = dir.join(format!("outgoing{}", std::env::consts::EXE_SUFFIX));
+    let mutated2 = dir.join(format!("outgoing_mut{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        &entry2,
+        "\
+type Small = u16 where itself <= 1000
+
+function sum7(a: Small, b: Small, c: Small, d: Small, e: Small, f: Small, g: Small) -> u16 {
+    return a + b + c + d + e + f + g
+}
+
+function main() -> u16 {
+    return sum7(1, 2, 3, 4, 5, 6, 7)
+}
+",
+    )
+    .unwrap();
+    let built2 = Command::new(binary)
+        .args(["build"])
+        .arg(&entry2)
+        .arg("-o")
+        .arg(&image2)
+        .output()
+        .unwrap();
+    assert!(
+        built2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built2.stderr)
+    );
+    assert!(Command::new(binary)
+        .arg("verify")
+        .arg(&image2)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let original2 = fs::read(&image2).unwrap();
+
+    let outgoing_overlap_artifact = rewrite_rule6_artifact(&original2, |funcs, _| {
+        let main = &mut funcs[0];
+        let arg_off: u8 = if cfg!(windows) { 32 } else { 0 };
+        let store_arg64 = [0x48, 0x89, 0x44, 0x24, arg_off];
+        let pos = main
+            .windows(5)
+            .position(|w| w == store_arg64)
+            .expect("64-bit outgoing stack argument store");
+        let insert_at = pos + 5;
+        // 32-bit store to upper half [arg_off+4..arg_off+8] before CALL sum7.
+        let injected = [0x89, 0x44, 0x24, arg_off + 4];
+        main.splice(insert_at..insert_at, injected);
+    });
+    fs::write(&mutated2, &outgoing_overlap_artifact).unwrap();
+    let rejected2 = Command::new(binary)
+        .arg("verify")
+        .arg(&mutated2)
+        .output()
+        .unwrap();
+    let err2 = String::from_utf8_lossy(&rejected2.stderr);
+    assert!(
+        !rejected2.status.success(),
+        "must reject CALL with partially overwritten outgoing 64-bit stack argument"
+    );
+    assert!(
+        err2.contains("CALL missing initialized full-width stack argument"),
+        "unexpected rejection reason for outgoing stack arg overlap: {err2}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
