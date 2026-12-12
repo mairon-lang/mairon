@@ -15,8 +15,8 @@ pub(crate) struct Range(pub(crate) i128, pub(crate) i128);
 
 /// A scoped map from logical versions to mathematical facts. A direct read
 /// copies the current value and can share its fact entry with the original.
-/// A computed value has its own entry. Scope cleanup follows definition order
-/// in reverse so a copied value never outlives its entry.
+/// A computed value has its own entry. Branches fork the map so that arm-local
+/// facts and aliases only survive through checked continuation inputs.
 #[derive(Clone)]
 pub(crate) struct ValueFacts<T> {
     versions: HashMap<usize, usize>,
@@ -33,6 +33,17 @@ impl<T> Default for ValueFacts<T> {
 }
 
 impl<T> ValueFacts<T> {
+    pub(crate) fn retain_refinements(&mut self, edge: &Self)
+    where
+        T: Copy,
+    {
+        for (origin, fact) in &mut self.facts {
+            if let Some(incoming) = edge.facts.get(origin) {
+                *fact = *incoming;
+            }
+        }
+    }
+
     pub(crate) fn define(&mut self, version: usize, source: Option<usize>, value: T) {
         let origin = source
             .and_then(|id| self.versions.get(&id).copied())
@@ -49,12 +60,6 @@ impl<T> ValueFacts<T> {
 
     pub(crate) fn get_mut(&mut self, version: &usize) -> Option<&mut T> {
         self.facts.get_mut(self.versions.get(version)?)
-    }
-
-    pub(crate) fn remove(&mut self, version: usize) {
-        if self.versions.remove(&version) == Some(version) {
-            self.facts.remove(&version);
-        }
     }
 }
 

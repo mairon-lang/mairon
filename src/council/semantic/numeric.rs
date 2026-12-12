@@ -386,7 +386,7 @@ impl Replay<'_, '_> {
                 self.note(c, term.site, "arithmetic", result.is_some());
                 result
             }
-            TermKind::Bool(_) | TermKind::Borrow(..) => None,
+            TermKind::Bool(_) | TermKind::Unit | TermKind::Borrow(..) => None,
             TermKind::Read(local) => locals.get(&local.version).copied(),
             TermKind::Compare(_, left, right) => {
                 self.term(left, c, locals);
@@ -464,8 +464,7 @@ impl Replay<'_, '_> {
         c: &Contract<'_>,
         locals: &mut Locals,
         ret_range: &mut Option<Range>,
-    ) {
-        let mut defined = Vec::new();
+    ) -> bool {
         for statement in &body.statements {
             let (id, binding, value, obligation) = match statement {
                 Instruction::Bind(binding, value) => (
@@ -481,6 +480,59 @@ impl Replay<'_, '_> {
                     Some((target.site, "assignment")),
                 ),
                 Instruction::Close { .. } => continue,
+                Instruction::Branch {
+                    site,
+                    branch,
+                    joins,
+                } => {
+                    let edges = self.branch(branch, c, locals, ret_range);
+                    match &edges {
+                        [None, None] => return false,
+                        [Some(edge), None] | [None, Some(edge)] => locals.retain_refinements(edge),
+                        _ => {}
+                    }
+                    for join in joins {
+                        let Some(family) = join.family else { continue };
+                        let mut range: Option<Range> = None;
+                        let mut known = true;
+                        for (edge, incoming) in edges.iter().zip(join.incoming) {
+                            let Some(edge) = edge else { continue };
+                            match incoming.and_then(|id| edge.get(&id)) {
+                                Some(word) if word.family == family => {
+                                    range = Some(range.map_or(word.range, |r| r.join(word.range)));
+                                }
+                                _ => known = false,
+                            }
+                        }
+                        if let Some(range) = range.filter(|range| known && range.fits_native()) {
+                            let word = Word::ranged(family, range)
+                                .with_origin(Origin::Local(join.version));
+                            let word = Word {
+                                contract: edges
+                                    .iter()
+                                    .zip(join.incoming)
+                                    .filter_map(|(edge, version)| {
+                                        edge.as_ref().map(|edge| {
+                                            version
+                                                .and_then(|id| edge.get(&id))
+                                                .and_then(|word| word.contract)
+                                        })
+                                    })
+                                    .reduce(|left, right| if left == right { left } else { None })
+                                    .flatten(),
+                                ..word
+                            };
+                            locals.define(join.version, None, word);
+                        } else if self.coverage.unproved_binding.is_none() {
+                            self.coverage.unproved_binding = Some(site.property(
+                                "F1105",
+                                "bounds",
+                                "Council cannot independently establish a finite numerical domain for a joined binding",
+                            ));
+                        }
+                    }
+                    continue;
+                }
             };
             let before = self.coverage.forge_checked.len();
             let word = self.term(value, c, locals);
@@ -505,10 +557,10 @@ impl Replay<'_, '_> {
                     _ => None,
                 };
                 locals.define(id, source, word.with_origin(Origin::Local(id)));
-                defined.push(id);
             }
         }
         match &body.exit {
+            End::Fallthrough { .. } => return true,
             End::Return { value, trusted } => {
                 let word = self.term(value, c, locals);
                 if let Some(w) = word {
@@ -527,50 +579,41 @@ impl Replay<'_, '_> {
                     self.contract(c, value.site, "return", c.result, word);
                 }
             }
-            End::Open {
-                success, failure, ..
-            } => {
-                self.block(success, c, locals, ret_range);
-                self.block(failure, c, locals, ret_range);
+            branch => {
+                self.branch(branch, c, locals, ret_range);
             }
+        }
+        false
+    }
+
+    fn branch(
+        &mut self,
+        branch: &End<'_>,
+        c: &Contract<'_>,
+        locals: &Locals,
+        ret_range: &mut Option<Range>,
+    ) -> [Option<Locals>; 2] {
+        let Some(arms) = branch.arms() else {
+            return [None, None];
+        };
+        let guard = match branch {
             End::If {
                 local,
                 comparison,
                 bound,
-                yes,
-                no,
-            } => {
-                self.branches(
-                    [yes, no],
-                    c,
-                    locals,
-                    Some(Guard::Literal(local.version, *comparison, *bound)),
-                    ret_range,
-                );
-            }
-            End::When { condition, yes, no } => {
-                let guard = self.guard(condition, c, locals);
-                self.branches([yes, no], c, locals, guard, ret_range);
-            }
-        }
-        for id in defined.into_iter().rev() {
-            locals.remove(id);
-        }
-    }
-
-    fn branches(
-        &mut self,
-        arms: [&Body<'_>; 2],
-        c: &Contract<'_>,
-        locals: &mut Locals,
-        guard: Option<Guard>,
-        ret_range: &mut Option<Range>,
-    ) {
+                ..
+            } => Some(Guard::Literal(local.version, *comparison, *bound)),
+            End::When { condition, .. } => self.guard(condition, c, locals),
+            _ => None,
+        };
         let narrowed = match guard {
             Some(Guard::Literal(id, op, k)) => locals.get(&id).map(|&w| (id, op, k, w)),
             _ => None,
         };
-        for (arm, outcome) in arms.into_iter().zip([true, false]) {
+        let mut edges = [None, None];
+        for (index, arm) in arms.into_iter().enumerate() {
+            let outcome = index == 0;
+            let mut locals = locals.clone();
             if let Some((id, op, k, original)) = narrowed {
                 let range = original
                     .range
@@ -595,12 +638,14 @@ impl Replay<'_, '_> {
                 let op = if outcome { op } else { op.negated() };
                 self.relations.assume(difference, op);
             }
-            self.block(arm, c, locals, ret_range);
+            if self.block(arm, c, &mut locals, ret_range)
+                && branch.literal_arm().is_none_or(|taken| taken == index)
+            {
+                edges[index] = Some(locals);
+            }
             self.relations.restore(outer);
         }
-        if let Some((id, _, _, original)) = narrowed {
-            *locals.get_mut(&id).unwrap() = original;
-        }
+        edges
     }
 }
 

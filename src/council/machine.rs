@@ -395,6 +395,7 @@ enum SymExpr {
 enum SymVal {
     Int(usize),
     Bool(usize),
+    Unit,
     /// Unresolved 64-bit immediate with bit 63 set (`bits > i64::MAX as u64`).
     /// Its mathematical value is resolved deterministically by a
     /// representation-bearing machine consumer or exact head obligation.
@@ -405,7 +406,7 @@ impl SymVal {
     fn id(self) -> Option<usize> {
         match self {
             Self::Int(id) | Self::Bool(id) => Some(id),
-            Self::RawImm64(_) => None,
+            Self::RawImm64(_) | Self::Unit => None,
         }
     }
 
@@ -413,6 +414,7 @@ impl SymVal {
         match (self, s) {
             (Self::Int(_), Scalar::Num(_)) => true,
             (Self::Bool(_), Scalar::Bool) => true,
+            (Self::Unit, Scalar::Unit) => true,
             (Self::Int(id), Scalar::Bool) => {
                 path_bounds.get(&id).is_some_and(|b| b.lo >= 0 && b.hi <= 1)
             }
@@ -429,7 +431,7 @@ impl SymVal {
 struct SymArena {
     exprs: Vec<SymExpr>,
     index: HashMap<SymExpr, usize>,
-    obligations: VecDeque<(usize, Bounds)>,
+    obligations: VecDeque<(usize, Option<Bounds>)>,
 }
 
 impl SymArena {
@@ -444,6 +446,15 @@ impl SymArena {
     }
 
     fn require_operation(&mut self, id: usize, diagnostic: &'static str) -> Result<Bounds, String> {
+        self.take_operation(id, diagnostic)?
+            .ok_or_else(|| diagnostic.into())
+    }
+
+    fn take_operation(
+        &mut self,
+        id: usize,
+        diagnostic: &'static str,
+    ) -> Result<Option<Bounds>, String> {
         match self.obligations.pop_front() {
             Some((expected_id, bounds)) if expected_id == id => Ok(bounds),
             _ => Err(diagnostic.into()),
@@ -452,7 +463,7 @@ impl SymArena {
 
     fn semantic_operation(&mut self, expr: SymExpr, bounds: Bounds) -> usize {
         let id = self.intern(expr);
-        self.obligations.push_back((id, bounds));
+        self.obligations.push_back((id, Some(bounds)));
         id
     }
 
@@ -465,6 +476,7 @@ impl SymArena {
         return_bounds: &HashMap<usize, Bounds>,
     ) -> Result<SymVal, String> {
         Ok(match expr {
+            Expr::Unit => SymVal::Unit,
             Expr::Constant(n) => {
                 let id = self.intern(SymExpr::Const(*n));
                 path_bounds.insert(id, Bounds::singleton(*n));
@@ -540,9 +552,15 @@ impl SymArena {
             Expr::Call(id, _, args) => {
                 let callee = table.get(id).ok_or("unknown semantic callee")?;
                 let mut sym_args = Vec::with_capacity(args.len());
-                for arg in args {
+                for (arg, (_, sig)) in args.iter().zip(&callee.parameters) {
                     let av = self.eval_semantic(arg, env, path_bounds, table, return_bounds)?;
-                    sym_args.push(av.id().ok_or("unresolved semantic call argument")?);
+                    if *sig == crate::check::native::Signature::Unit {
+                        if av != SymVal::Unit {
+                            return Err("semantic call requires a unit argument".into());
+                        }
+                    } else {
+                        sym_args.push(av.id().ok_or("unresolved semantic call argument")?);
+                    }
                 }
                 match callee.result.family() {
                     Some(_) => {
@@ -552,6 +570,11 @@ impl SymArena {
                         let cid = self.semantic_operation(SymExpr::Call(*id, sym_args), rb);
                         path_bounds.insert(cid, rb);
                         SymVal::Int(cid)
+                    }
+                    None if callee.result == crate::check::native::Signature::Unit => {
+                        let cid = self.intern(SymExpr::Call(*id, sym_args));
+                        self.obligations.push_back((cid, None));
+                        SymVal::Unit
                     }
                     None => {
                         let cid = self.semantic_operation(
@@ -596,11 +619,19 @@ impl Stack {
 
 enum StepEvent {
     Return(SymVal),
+    Jump(usize),
     Branch {
         cond: SymVal,
         yes_pc: usize,
         no_pc: usize,
     },
+}
+
+struct Incoming {
+    pc: usize,
+    state: MachState,
+    env: HashMap<usize, SymVal>,
+    bounds: HashMap<usize, Bounds>,
 }
 
 struct FunctionVerifier<'a> {
@@ -617,6 +648,7 @@ struct FunctionVerifier<'a> {
     return_bounds: &'a HashMap<usize, Bounds>,
     arena: SymArena,
     budget: usize,
+    continuations: HashMap<*const Block, usize>,
 }
 
 fn bounds_fit_width(bounds: Bounds, width: Width) -> bool {
@@ -688,6 +720,7 @@ impl<'a> FunctionVerifier<'a> {
         mut pc: usize,
         state: &mut MachState,
         path_bounds: &mut HashMap<usize, Bounds>,
+        stop_at_jump: bool,
     ) -> Result<StepEvent, String> {
         let shadow = abi_shadow_space(self.windows);
         let param_regs = abi_param_regs(self.windows);
@@ -818,6 +851,9 @@ impl<'a> FunctionVerifier<'a> {
                             }
                         }
                         SymVal::Bool(_) => {}
+                        SymVal::Unit => {
+                            return Err("unit cannot occupy a machine stack slot".into())
+                        }
                     }
                     state.regs.insert(reg, val);
                     pc = next_pc;
@@ -1133,7 +1169,12 @@ impl<'a> FunctionVerifier<'a> {
                         return Err("CALL violates acyclic call-graph rank".into());
                     }
                     let mut sym_args = Vec::with_capacity(callee.parameters.len());
-                    for (i, &(_, sig)) in callee.parameters.iter().enumerate() {
+                    let value_params = callee
+                        .parameters
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, sig))| *sig != crate::check::native::Signature::Unit);
+                    for (i, (semantic, &(_, sig))) in value_params.enumerate() {
                         let raw_val = if let Some(&reg) = param_regs.get(i) {
                             *state
                                 .regs
@@ -1152,7 +1193,7 @@ impl<'a> FunctionVerifier<'a> {
                         };
                         let val = match raw_val {
                             SymVal::RawImm64(bits) => {
-                                let rep = callee_layout.param_reps[i].ok_or(
+                                let rep = callee_layout.param_reps[semantic].ok_or(
                                     "CALL passed 64-bit integer immediate to non-integer parameter",
                                 )?;
                                 let (id, _) =
@@ -1166,19 +1207,27 @@ impl<'a> FunctionVerifier<'a> {
                         }
                         sym_args.push(val.id().ok_or("unresolved CALL argument")?);
                     }
+                    let physical_count = sym_args.len();
                     let id = self.arena.intern(SymExpr::Call(callee.id, sym_args));
-                    let rb = self.arena.require_operation(
+                    let rb = self.arena.take_operation(
                         id,
                         "CALL operands lack a matching verified semantic precondition",
                     )?;
                     state.regs.clear();
-                    let outgoing_end = shadow
-                        + (callee.parameters.len().saturating_sub(param_regs.len()) as u32) * 8;
+                    let outgoing_end =
+                        shadow + (physical_count.saturating_sub(param_regs.len()) as u32) * 8;
                     state.stack.invalidate(0, outgoing_end);
                     let ret_val = match callee.result.family() {
                         Some(_) => {
-                            path_bounds.insert(id, rb);
+                            path_bounds.insert(id, rb.ok_or("numeric call evidence lacks bounds")?);
                             SymVal::Int(id)
+                        }
+                        None if callee.result == crate::check::native::Signature::Unit => {
+                            if rb.is_some() {
+                                return Err("unit call carries unexpected scalar evidence".into());
+                            }
+                            pc = next_pc;
+                            continue;
                         }
                         None => SymVal::Bool(id),
                     };
@@ -1186,6 +1235,12 @@ impl<'a> FunctionVerifier<'a> {
                     pc = next_pc;
                 }
                 Inst::Jmp(target) => {
+                    if stop_at_jump {
+                        if state.rsp_allocated != self.frame_size {
+                            return Err("continuation jump has an unbalanced stack".into());
+                        }
+                        return Ok(StepEvent::Jump(target));
+                    }
                     pc = target;
                 }
                 Inst::TestJz(no_pc) => {
@@ -1208,6 +1263,9 @@ impl<'a> FunctionVerifier<'a> {
                 Inst::Ret => {
                     if state.rsp_allocated != 0 {
                         return Err("RET reached without restoring RSP".into());
+                    }
+                    if self.func.result == crate::check::native::Signature::Unit {
+                        return Ok(StepEvent::Return(SymVal::Unit));
                     }
                     let raw_val = *state
                         .regs
@@ -1232,41 +1290,129 @@ impl<'a> FunctionVerifier<'a> {
     fn verify_block(
         &mut self,
         block: &Block,
-        pc: usize,
-        mut state: MachState,
-        sem_env: &mut HashMap<usize, SymVal>,
-        path_bounds: &mut HashMap<usize, Bounds>,
-    ) -> Result<(), String> {
-        let mut bound = Vec::new();
+        mut input: Incoming,
+    ) -> Result<Vec<Incoming>, String> {
         for (id, expr) in &block.bindings {
-            let val = self.arena.eval_semantic(
+            let value = self.arena.eval_semantic(
                 expr,
-                sem_env,
-                path_bounds,
+                &input.env,
+                &mut input.bounds,
                 self.func_table,
                 self.return_bounds,
             )?;
-            sem_env.insert(*id, val);
-            bound.push(*id);
+            input.env.insert(*id, value);
         }
-        let expected = match &block.exit {
-            Exit::Return(expr) => self
-                .arena
-                .eval_semantic(
+        match &block.exit {
+            Exit::Resume => {
+                let StepEvent::Jump(target) =
+                    self.step_until_event(input.pc, &mut input.state, &mut input.bounds, true)?
+                else {
+                    return Err(
+                        "native fallthrough does not transfer control to a continuation".into(),
+                    );
+                };
+                self.complete_segment()?;
+                input.pc = target;
+                Ok(vec![input])
+            }
+            Exit::Return(expr) => {
+                let expected = self.arena.eval_semantic(
                     expr,
-                    sem_env,
-                    path_bounds,
+                    &input.env,
+                    &mut input.bounds,
                     self.func_table,
                     self.return_bounds,
-                )?
-                .id()
-                .ok_or("unresolved semantic return expression")?,
+                )?;
+                let StepEvent::Return(actual) =
+                    self.step_until_event(input.pc, &mut input.state, &mut input.bounds, false)?
+                else {
+                    return Err("native function exit disagrees with semantic return".into());
+                };
+                let agrees = matches!((actual, expected), (SymVal::Unit, SymVal::Unit))
+                    || (actual.id().is_some() && actual.id() == expected.id());
+                if !agrees || !actual.matches_scalar(self.func.result.scalar(), &input.bounds) {
+                    return Err("machine return expression disagrees with semantic function".into());
+                }
+                self.complete_segment()?;
+                Ok(Vec::new())
+            }
+            Exit::Join {
+                branch,
+                joins,
+                next,
+            } => {
+                if let Some(taken) = branch.terminating_literal_arm(joins, next) {
+                    let arm = branch.arms().ok_or("missing literal branch arms")?[taken];
+                    return self.verify_block(arm, input);
+                }
+                let edges = self.verify_branch(branch, input)?;
+                let mut outgoing = Vec::new();
+                for (index, predecessors) in edges.into_iter().enumerate() {
+                    for mut incoming in predecessors {
+                        let previous = self
+                            .continuations
+                            .entry(next.as_ref())
+                            .or_insert(incoming.pc);
+                        if *previous != incoming.pc {
+                            return Err(
+                                "native edges disagree on the destination of a joined continuation"
+                                    .into(),
+                            );
+                        }
+                        for join in joins {
+                            let value = join.incoming[index]
+                                .and_then(|id| incoming.env.get(&id))
+                                .copied()
+                                .ok_or("missing semantic value on a native continuation edge")?;
+                            incoming.env.insert(join.version, value);
+                        }
+                        let remaining = self.verify_block(next, incoming)?;
+                        if outgoing.len() + remaining.len() > 128 {
+                            return Err(
+                                "native continuation verification path budget exhausted".into()
+                            );
+                        }
+                        outgoing.extend(remaining);
+                    }
+                }
+                Ok(outgoing)
+            }
+            branch => {
+                if self
+                    .verify_branch(branch, input)?
+                    .iter()
+                    .any(|edges| !edges.is_empty())
+                {
+                    return Err("terminal native branch reaches a continuation".into());
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn complete_segment(&self) -> Result<(), String> {
+        if self.arena.obligations.is_empty() {
+            Ok(())
+        } else {
+            Err("machine segment omitted a verified semantic operation".into())
+        }
+    }
+
+    fn verify_branch(
+        &mut self,
+        branch: &Exit,
+        mut input: Incoming,
+    ) -> Result<[Vec<Incoming>; 2], String> {
+        let arms = branch
+            .arms()
+            .ok_or("expected semantic branch for native execution")?;
+        let expected = match branch {
             Exit::When { condition, .. } => self
                 .arena
                 .eval_semantic(
                     condition,
-                    sem_env,
-                    path_bounds,
+                    &input.env,
+                    &mut input.bounds,
                     self.func_table,
                     self.return_bounds,
                 )?
@@ -1278,114 +1424,65 @@ impl<'a> FunctionVerifier<'a> {
                 bound,
                 ..
             } => {
-                let SymVal::Int(lhs_id) =
-                    *sem_env.get(local).ok_or("unbound semantic guard local")?
-                else {
+                let Some(SymVal::Int(lhs_id)) = input.env.get(local).copied() else {
                     return Err("semantic guard local is not a whole number".into());
                 };
-                let lhs_b = *path_bounds
+                let lhs_bound = *input
+                    .bounds
                     .get(&lhs_id)
                     .ok_or("missing path bounds for guard local")?;
-                let rhs_b = Bounds::singleton(*bound);
-                crate::check::native::compare_strategy(lhs_b, rhs_b).ok_or(
+                let rhs_bound = Bounds::singleton(*bound);
+                crate::check::native::compare_strategy(lhs_bound, rhs_bound).ok_or(
                     "guard comparison operands exceed common 64-bit signed or unsigned range",
                 )?;
                 let rhs_id = self.arena.intern(SymExpr::Const(*bound));
-                path_bounds.insert(rhs_id, rhs_b);
+                input.bounds.insert(rhs_id, rhs_bound);
                 self.arena.semantic_operation(
                     SymExpr::Compare(*comparison, lhs_id, rhs_id),
                     Bounds::new(0, 1).unwrap(),
                 )
             }
+            _ => return Err("expected native conditional guard".into()),
         };
-        let event = self.step_until_event(pc, &mut state, path_bounds)?;
-        let branch = match (&block.exit, event) {
-            (Exit::Return(_), StepEvent::Return(actual)) => {
-                if actual.id() != Some(expected)
-                    || !actual.matches_scalar(self.func.result.scalar(), path_bounds)
-                {
-                    return Err("machine return expression disagrees with semantic function".into());
+        let StepEvent::Branch {
+            cond,
+            yes_pc,
+            no_pc,
+        } = self.step_until_event(input.pc, &mut input.state, &mut input.bounds, false)?
+        else {
+            return Err("machine control-flow structure disagrees with semantic function".into());
+        };
+        if cond.id() != Some(expected) {
+            return Err("machine branch condition disagrees with semantic guard".into());
+        }
+        self.complete_segment()?;
+        let mut edges = [Vec::new(), Vec::new()];
+        for (index, (arm, pc)) in arms.into_iter().zip([yes_pc, no_pc]).enumerate() {
+            let mut bounds = input.bounds.clone();
+            if let Some((local, operation, limit)) = branch.narrow() {
+                if let Some(SymVal::Int(symbol)) = input.env.get(&local) {
+                    if let Some(bound) = bounds.get_mut(symbol) {
+                        if let Some(range) =
+                            Range::from_bounds(*bound).branch(operation, limit, index == 0)
+                        {
+                            *bound = range.bounds();
+                        }
+                    }
                 }
-                None
             }
-            (
-                Exit::When { yes, no, .. } | Exit::If { yes, no, .. },
-                StepEvent::Branch {
-                    cond,
-                    yes_pc,
-                    no_pc,
+            edges[index] = self.verify_block(
+                arm,
+                Incoming {
+                    pc,
+                    state: input.state.clone(),
+                    env: input.env.clone(),
+                    bounds,
                 },
-            ) => {
-                if cond.id() != Some(expected) {
-                    return Err("machine branch condition disagrees with semantic guard".into());
-                }
-                Some((yes, no, yes_pc, no_pc))
-            }
-            _ => {
-                return Err(
-                    "machine control-flow structure disagrees with semantic function".into(),
-                )
-            }
-        };
-        if !self.arena.obligations.is_empty() {
-            return Err("machine segment omitted a verified semantic operation".into());
+            )?;
         }
-        if let Some((yes, no, yes_pc, no_pc)) = branch {
-            let narrowed = match &block.exit {
-                Exit::If {
-                    local,
-                    comparison,
-                    bound,
-                    ..
-                } => Some((*local, *comparison, *bound)),
-                Exit::When { condition, .. } => {
-                    if let Expr::Compare(op, a, b) = condition {
-                        match (&**a, &**b) {
-                            (Expr::Local(id), Expr::Constant(k)) => Some((*id, *op, *k)),
-                            (Expr::Constant(k), Expr::Local(id)) => {
-                                let flipped = match op {
-                                    Comparison::Equal => Comparison::Equal,
-                                    Comparison::Unequal => Comparison::Unequal,
-                                    Comparison::Less => Comparison::Greater,
-                                    Comparison::LessEqual => Comparison::GreaterEqual,
-                                    Comparison::Greater => Comparison::Less,
-                                    Comparison::GreaterEqual => Comparison::LessEqual,
-                                };
-                                Some((*id, flipped, *k))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }
-                Exit::Return(_) => None,
-            };
-            let target_sym = narrowed.and_then(|(id, _, _)| match sem_env.get(&id).copied() {
-                Some(SymVal::Int(sym_id)) => Some(sym_id),
-                _ => None,
-            });
-            for ((arm, arm_pc), taken) in
-                [(yes, yes_pc), (no, no_pc)].into_iter().zip([true, false])
-            {
-                let mut arm_bounds = path_bounds.clone();
-                if let (Some((_, op, k)), Some(sym_id)) = (narrowed, target_sym) {
-                    if let Some(&b) = arm_bounds.get(&sym_id) {
-                        if let Some(nr) = Range::from_bounds(b).branch(op, k, taken) {
-                            arm_bounds.insert(sym_id, nr.bounds());
-                        }
-                    }
-                }
-                self.verify_block(arm, arm_pc, state.clone(), sem_env, &mut arm_bounds)?;
-            }
-        }
-        for id in bound {
-            sem_env.remove(&id);
-        }
-        Ok(())
+        Ok(edges)
     }
 }
-
 /// Independently verify that every function in `program` is faithfully
 /// implemented by its native x86-64 code slice in `code` across all permitted
 /// inputs under the target ABI, with modular call-contract composition.
@@ -1529,7 +1626,12 @@ pub(crate) fn verify_module(
         let mut stack = Stack::default();
         let mut sem_env = HashMap::new();
         let mut path_bounds = HashMap::new();
+        let mut physical = 0;
         for (i, &(param_id, sig)) in func.parameters.iter().enumerate() {
+            if sig == crate::check::native::Signature::Unit {
+                sem_env.insert(param_id, SymVal::Unit);
+                continue;
+            }
             let id = arena.intern(SymExpr::Param(i));
             let val = match sig.family() {
                 Some(_) => {
@@ -1539,13 +1641,14 @@ pub(crate) fn verify_module(
                 None => SymVal::Bool(id),
             };
             sem_env.insert(param_id, val);
-            if let Some(&reg) = param_regs.get(i) {
+            if let Some(&reg) = param_regs.get(physical) {
                 regs.insert(reg, val);
             } else {
-                let stack_idx = (i - param_regs.len()) as u32;
+                let stack_idx = (physical - param_regs.len()) as u32;
                 let off = layout.frame_size + 8 + shadow + stack_idx * 8;
                 stack.store(off, Width::Qword, val);
             }
+            physical += 1;
         }
         let state = MachState {
             rsp_allocated: layout.frame_size,
@@ -1567,14 +1670,22 @@ pub(crate) fn verify_module(
             return_bounds: program.return_bounds(),
             arena,
             budget: MAX_VERIFY_STEPS,
+            continuations: HashMap::new(),
         };
-        verifier.verify_block(
-            &func.body,
-            body_start,
-            state,
-            &mut sem_env,
-            &mut path_bounds,
-        )?;
+        if !verifier
+            .verify_block(
+                &func.body,
+                Incoming {
+                    pc: body_start,
+                    state,
+                    env: sem_env,
+                    bounds: path_bounds,
+                },
+            )?
+            .is_empty()
+        {
+            return Err("native function ran into a continuation outside its scope".into());
+        }
 
         for (idx, entry) in verifier.steps.iter().enumerate() {
             if entry.is_some() && !verifier.visited[idx] {
@@ -1736,6 +1847,72 @@ mod tests {
     }
 
     #[test]
+    fn cl03_rejects_bad_join_inputs_and_native_destinations() {
+        let text = "
+            function select(flag: bool) -> natural {
+                start result at 10
+                if flag { set result to 1000 }
+                return result
+            }
+            function main() -> natural { return select(false) }
+        ";
+        let parsed = [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let project =
+            crate::project::AdmittedProject::untrusted_fixture(&parsed, &imports).unwrap();
+        let checked = crate::check::check(&project).unwrap();
+        let native = checked.native().unwrap();
+        let admitted = council::public::admit(&native).unwrap();
+        let ir = shaper::Functions::lower(&admitted).unwrap();
+        let verified = council::public::replay_program(admitted.subject()).unwrap();
+
+        let (entry, modules, mut functions, refinements): (
+            usize,
+            Vec<Module>,
+            Vec<Function>,
+            Vec<NumRefinement>,
+        ) = serde_json::from_slice(admitted.subject()).unwrap();
+        let Exit::Join { joins, .. } = &mut functions[0].body.exit else {
+            panic!("expected shared continuation");
+        };
+        joins[0].incoming.swap(0, 1);
+        let forged = serde_json::to_vec(&(entry, modules, functions, refinements)).unwrap();
+        assert!(council::public::replay_program(&forged).is_err());
+
+        for windows in [false, true] {
+            let compiled = ir.compile(windows).unwrap();
+            verify_module(&compiled.code, windows, &verified, &compiled.functions).unwrap();
+            let layout = compiled
+                .functions
+                .iter()
+                .find(|f| f.id == verified.functions()[0].id)
+                .unwrap();
+            let start = layout.offset as usize;
+            let function = &compiled.code[start..start + layout.size as usize];
+            let mut jumps = Vec::new();
+            let mut pc = 0;
+            while pc < function.len() {
+                let (inst, len) =
+                    decode_inst(function, pc, layout.offset, compiled.code.len(), windows).unwrap();
+                if let Inst::Jmp(target) = inst {
+                    jumps.push((pc, target));
+                }
+                pc += len;
+            }
+            let [(first, destination), (_, second_destination), (_, epilogue)] = jumps.as_slice()
+            else {
+                panic!("expected two continuation edges and the return edge");
+            };
+            assert_eq!(destination, second_destination);
+            let mut changed = compiled.code.clone();
+            let displacement = u32::try_from(epilogue - (first + 5)).unwrap();
+            changed[start + first + 1..start + first + 5]
+                .copy_from_slice(&displacement.to_le_bytes());
+            assert!(verify_module(&changed, windows, &verified, &compiled.functions).is_err());
+        }
+    }
+
+    #[test]
     fn cl02_replay_checks_binding_versions_contracts_and_snapshot_storage() {
         use crate::check::native::BindingTransition::{Declare, Set};
         let ty = Signature::Num(NumFamily::Natural);
@@ -1800,7 +1977,7 @@ mod tests {
             council::public::replay_program(&bytes)
         };
         let verified = replay(&functions).unwrap();
-        assert_eq!(verified.result(), 1);
+        assert_eq!(verified.result().number().unwrap().0, 1);
         assert_eq!(verified.return_bounds()[&10], Bounds::new(1, 511).unwrap());
         let ir = shaper::Functions::lower_verified(&verified).unwrap();
         for windows in [false, true] {
@@ -2189,7 +2366,7 @@ mod tests {
             assert_eq!(layouts.len(), 5);
             verify_module(&code, windows, &verified, &layouts).unwrap();
             // (-7).div_euclid(-3) = 3, (-7).rem_euclid(-3) = 2 => 3 + 2 = 5!
-            assert_eq!(ir.closed_result().unwrap(), 5);
+            assert_eq!(ir.closed_result().unwrap(), Some(5));
 
             // Adversarial CL-01 mutation: replace MOVSX I8 (48 0F BE) with MOVZX U8 (0F B6)
             // inside `euclid_div` — Council MUST reject wrong sign extension!
@@ -2615,7 +2792,7 @@ mod tests {
             let (entry, functions, refinements) = make_program();
             let (verified, _ir, code, layouts) =
                 compile_and_admit(entry, functions, refinements, windows);
-            assert_eq!(verified.result(), 20);
+            assert_eq!(verified.result().number().unwrap().0, 20);
             assert!(
                 verify_module(&code, windows, &verified, &layouts).is_ok(),
                 "MR-030/031/032 positive validation failed on windows={windows}"

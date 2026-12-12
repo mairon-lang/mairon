@@ -1,8 +1,8 @@
 //! Reconstruct a project's public semantic program directly from parsed
 //! source. Declaration offsets bind each use to its lexical declaration.
 use crate::check::native::{
-    Arithmetic, BindingTransition, Block, CallKind, Comparison, Exit, Expr, Function, Module,
-    NumFamily, NumRefinement, Scalar, Signature,
+    Arithmetic, BindingTransition, Block, CallKind, Comparison, Exit, Expr, Function, JoinValue,
+    Module, NumFamily, NumRefinement, Scalar, Signature,
 };
 use crate::parser;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,6 +17,7 @@ fn signature(
     }
     match ty.name.text {
         "bool" => Ok(Signature::Bool),
+        "unit" => Ok(Signature::Unit),
         "natural" => Ok(Signature::Num(NumFamily::Natural)),
         "integer" => Ok(Signature::Num(NumFamily::Integer)),
         name => refinements
@@ -32,8 +33,11 @@ struct Names<'a, 'p> {
     exports: &'p [HashMap<&'a str, usize>],
     functions: HashMap<&'a str, usize>,
     refinements: HashMap<&'a str, (NumFamily, usize)>,
-    locals: HashMap<&'a str, (usize, usize)>,
+    locals: Locals<'a>,
+    join_version: &'p mut usize,
 }
+
+type Locals<'a> = HashMap<&'a str, (usize, usize)>;
 
 impl<'a> Names<'a, '_> {
     fn call(&self, id: usize, kind: CallKind, args: &[parser::Expression<'a>]) -> Result<Expr> {
@@ -101,10 +105,18 @@ impl<'a> Names<'a, '_> {
     }
 
     fn block(&mut self, source: &parser::Block<'a>) -> Result<Block> {
+        self.region(&source.statements, &source.exit, 0)
+    }
+
+    fn region(
+        &mut self,
+        statements: &[parser::Statement<'a>],
+        exit: &parser::Exit<'a>,
+        depth: usize,
+    ) -> Result<Block> {
         let mut bindings = Vec::new();
         let mut transitions = BTreeMap::new();
-        let mut changes = Vec::new();
-        for stmt in &source.statements {
+        for (index, stmt) in statements.iter().enumerate() {
             match stmt {
                 parser::Statement::Bind {
                     name,
@@ -117,7 +129,6 @@ impl<'a> Names<'a, '_> {
                     if self.locals.insert(name.text, (id, id)).is_some() {
                         return Err("duplicate source local".into());
                     }
-                    changes.push((name.text, None));
                     if *mutable || annotation.is_some() {
                         transitions.insert(
                             id,
@@ -138,26 +149,92 @@ impl<'a> Names<'a, '_> {
                         .ok_or("unknown source assignment target")?;
                     bindings.push((id, self.expr(value)?));
                     transitions.insert(id, BindingTransition::Set { binding, previous });
-                    changes.push((name.text, self.locals.insert(name.text, (binding, id))));
+                    self.locals.insert(name.text, (binding, id));
                 }
-                parser::Statement::Close(..) => {
+                parser::Statement::Branch { branch, .. } => {
+                    if depth >= 64 {
+                        return Err("public source continuation exceeds nesting limit".into());
+                    }
+                    let (branch, incoming) = self.exit(branch, depth + 1)?;
+                    let mut visible: Vec<_> = self.locals.iter_mut().collect();
+                    visible.sort_unstable_by_key(|(_, (binding, _))| *binding);
+                    let mut joins = Vec::new();
+                    for (&name, (binding, version)) in visible {
+                        let incoming = incoming.each_ref().map(|edge| {
+                            edge.as_ref()
+                                .and_then(|edge| edge.get(name))
+                                .map(|(_, version)| *version)
+                        });
+                        if incoming
+                            .iter()
+                            .flatten()
+                            .any(|incoming| incoming != version)
+                        {
+                            let joined = *self.join_version;
+                            *self.join_version += 1;
+                            joins.push(JoinValue {
+                                version: joined,
+                                binding: *binding,
+                                incoming,
+                            });
+                            *version = joined;
+                        }
+                    }
+                    return Ok(Block {
+                        bindings,
+                        transitions,
+                        exit: Exit::Join {
+                            branch: Box::new(branch),
+                            joins,
+                            next: Box::new(self.region(
+                                &statements[index + 1..],
+                                exit,
+                                depth + 1,
+                            )?),
+                        },
+                    });
+                }
+                parser::Statement::Close(..) | parser::Statement::While { .. } => {
                     return Err("unsupported public source statement".into())
                 }
             }
         }
-        let exit = match &source.exit {
-            parser::Exit::Return(e) => Exit::Return(self.expr(e)?),
-            parser::Exit::When { condition, yes, no } => Exit::When {
+        Ok(Block {
+            bindings,
+            transitions,
+            exit: self.exit(exit, depth)?.0,
+        })
+    }
+
+    fn exit(
+        &mut self,
+        source: &parser::Exit<'a>,
+        depth: usize,
+    ) -> Result<(Exit, [Option<Locals<'a>>; 2])> {
+        let Some([yes, no]) = source.arms() else {
+            return Ok((
+                match source {
+                    parser::Exit::Fallthrough(_) => Exit::Resume,
+                    parser::Exit::ReturnUnit(_) => Exit::Return(Expr::Unit),
+                    parser::Exit::Return(e) => Exit::Return(self.expr(e)?),
+                    _ => return Err("unsupported public source exit".into()),
+                },
+                [None, None],
+            ));
+        };
+        let outer = self.locals.clone();
+        let first = Box::new(self.region(&yes.statements, &yes.exit, depth + 1)?);
+        let yes_locals = std::mem::replace(&mut self.locals, outer.clone());
+        let second = Box::new(self.region(&no.statements, &no.exit, depth + 1)?);
+        let no_locals = std::mem::replace(&mut self.locals, outer);
+        let exit = match source {
+            parser::Exit::When { condition, .. } => Exit::When {
                 condition: self.expr(condition)?,
-                yes: Box::new(self.block(yes)?),
-                no: Box::new(self.block(no)?),
+                yes: first,
+                no: second,
             },
             parser::Exit::If {
-                name,
-                op,
-                bound,
-                yes,
-                no,
+                name, op, bound, ..
             } => Exit::If {
                 local: self
                     .locals
@@ -166,27 +243,20 @@ impl<'a> Names<'a, '_> {
                     .1,
                 comparison: Comparison::resolve(*op).map_err(|_| "invalid source comparison")?,
                 bound: *bound,
-                yes: Box::new(self.block(yes)?),
-                no: Box::new(self.block(no)?),
+                yes: first,
+                no: second,
             },
             _ => return Err("unsupported source exit".into()),
         };
-        for (name, previous) in changes.into_iter().rev() {
-            if let Some(previous) = previous {
-                self.locals.insert(name, previous);
-            } else {
-                self.locals.remove(name);
-            }
-        }
-        Ok(Block {
-            bindings,
-            transitions,
-            exit,
-        })
+        let incoming = [
+            matches!(yes.exit, parser::Exit::Fallthrough(_)).then_some(yes_locals),
+            matches!(no.exit, parser::Exit::Fallthrough(_)).then_some(no_locals),
+        ];
+        Ok((exit, incoming))
     }
 }
 
-pub(super) fn check(
+pub(crate) fn check(
     programs: &[parser::Program],
     imports: &[HashMap<String, usize>],
     proof: &[u8],
@@ -210,6 +280,7 @@ pub(super) fn check(
         })
         .collect();
     let mut functions = Vec::new();
+    let mut join_version = crate::budget::SOURCE_BYTES + crate::budget::MODULES;
     for (module, (p, aliases)) in programs.iter().zip(imports).enumerate() {
         if !p.resources.is_empty() {
             return Err("unsupported source resource".into());
@@ -233,6 +304,7 @@ pub(super) fn check(
                 .collect(),
             refinements,
             locals: HashMap::new(),
+            join_version: &mut join_version,
         };
 
         for f in &p.functions {

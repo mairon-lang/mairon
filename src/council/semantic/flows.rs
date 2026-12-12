@@ -41,6 +41,7 @@ enum Definition<'a, 'r> {
     Parameter,
     Expression(&'r Term<'a>),
     File(usize),
+    Join([Option<usize>; 2]),
 }
 
 enum Dependency<'a, 'r> {
@@ -48,8 +49,8 @@ enum Dependency<'a, 'r> {
     Expression(&'r Term<'a>),
 }
 
-// Collect binding definitions and seed the observable dependencies. All exits
-// are terminal, so every enclosing selector is part of the return's origin.
+// Collect definitions and conservatively include every selector in the
+// function's observable origins, including selectors before a shared return.
 fn index<'a, 'r>(
     mut pending: Vec<&'r Body<'a>>,
     definitions: &mut HashMap<usize, Definition<'a, 'r>>,
@@ -57,39 +58,50 @@ fn index<'a, 'r>(
     origins: &mut Origins,
 ) {
     while let Some(body) = pending.pop() {
+        let mut exits = vec![&body.exit];
         for statement in &body.statements {
             let (version, value) = match statement {
                 Instruction::Bind(binding, value) => (binding.name.offset, value),
                 Instruction::Set(target, value) => (target.site.offset, value),
                 Instruction::Close { .. } => continue,
+                Instruction::Branch { branch, joins, .. } => {
+                    exits.push(branch);
+                    for join in joins {
+                        definitions.insert(join.version, Definition::Join(join.incoming));
+                    }
+                    continue;
+                }
             };
             definitions.insert(version, Definition::Expression(value));
         }
-        match &body.exit {
-            End::Return { value, trusted } => {
-                origins.assumption |= trusted.is_some();
-                work.push(Dependency::Expression(value));
-            }
-            End::When { condition, yes, no } => {
-                work.push(Dependency::Expression(condition));
-                pending.extend([yes.as_ref(), no]);
-            }
-            End::If { local, yes, no, .. } => {
-                work.push(Dependency::Local(local.version));
-                pending.extend([yes.as_ref(), no]);
-            }
-            End::Open {
-                result,
-                permit,
-                success,
-                failure,
-                ..
-            } => {
-                let permit_id = permit.declaration.name.offset;
-                definitions.insert(result.name.offset, Definition::File(permit_id));
-                origins.external = true;
-                work.push(Dependency::Local(permit_id));
-                pending.extend([success.as_ref(), failure]);
+        for exit in exits {
+            match exit {
+                End::Fallthrough { .. } => (),
+                End::Return { value, trusted } => {
+                    origins.assumption |= trusted.is_some();
+                    work.push(Dependency::Expression(value));
+                }
+                End::When { condition, yes, no } => {
+                    work.push(Dependency::Expression(condition));
+                    pending.extend([yes.as_ref(), no]);
+                }
+                End::If { local, yes, no, .. } => {
+                    work.push(Dependency::Local(local.version));
+                    pending.extend([yes.as_ref(), no]);
+                }
+                End::Open {
+                    result,
+                    permit,
+                    success,
+                    failure,
+                    ..
+                } => {
+                    let permit_id = permit.declaration.name.offset;
+                    definitions.insert(result.name.offset, Definition::File(permit_id));
+                    origins.external = true;
+                    work.push(Dependency::Local(permit_id));
+                    pending.extend([success.as_ref(), failure]);
+                }
             }
         }
     }
@@ -126,6 +138,9 @@ fn trace(
                             origins.external = true;
                             work.push(Dependency::Local(*permit));
                         }
+                        Some(Definition::Join(incoming)) => {
+                            work.extend(incoming.iter().flatten().map(|&id| Dependency::Local(id)));
+                        }
                         None => {
                             return Err(f
                                 .contract
@@ -138,7 +153,7 @@ fn trace(
             }
         };
         match &term.kind {
-            TermKind::Literal(_) | TermKind::Bool(_) => (),
+            TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Unit => (),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => work.push(Dependency::Expression(arg)),
             TermKind::Read(local) | TermKind::Borrow(local, _) => {
                 work.push(Dependency::Local(local.version))

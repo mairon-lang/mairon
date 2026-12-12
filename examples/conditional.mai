@@ -1,0 +1,13 @@
+type Percentage = natural where itself <= 100
+
+function calculate(advance: bool) -> Percentage {
+    start progress: Percentage at 80
+    if advance {
+        set progress to progress + 10
+    }
+    return progress
+}
+
+function main() -> natural {
+    return calculate(true)
+}

@@ -346,7 +346,7 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
         let mut record = if let Some(entry) = verified.credential_entry() {
             build_credential(&entry, &programs, output)?
         } else {
-            build_native(&verified.native().map_err(report)?, output)?
+            build_native(&verified.native().map_err(report)?, &admitted, output)?
         };
         record["modules"] = modules.into();
         if crate::json_errors() {
@@ -428,78 +428,96 @@ fn build_credential(
 
 fn build_native(
     native: &check::native::Program,
+    source: &AdmittedProject<'_>,
     output: &Path,
 ) -> Result<serde_json::Value, String> {
     if cfg!(all(
         target_arch = "x86_64",
         any(windows, target_os = "linux")
     )) {
-        return build_machine(native, output);
+        return build_machine(native, source, output);
     }
-    let generated = crate::council::check_rust(native, shaper::lower(native))?;
+    let generated = crate::council::check_rust(native, shaper::lower(native)?)?;
     crate::bootstrap::compile(&generated, output)
 }
 
 fn build_machine(
     native: &check::native::Program,
+    source: &AdmittedProject<'_>,
     output: &Path,
 ) -> Result<serde_json::Value, String> {
-    use crate::council::inscription::Rule;
+    use crate::council::inscription::{PublicFormat, Rule};
+    use crate::council::public::EntryResult;
     let admitted = crate::council::public::admit(native)?;
+    if native.has_continuations() || native.uses_unit() {
+        if native.source_digest() != &source.source_digest() {
+            return Err("native source identity disagrees with the admitted project".into());
+        }
+        crate::council::source::check(source.programs(), source.imports(), admitted.subject())?;
+    }
     let result = admitted.result();
-    let result_rep = admitted.result_rep();
     let ir = shaper::Functions::lower(&admitted)?;
     let computed = ir.closed_result()?;
-    if let Some(expr) = native.entry_expression() {
-        if let check::native::Expr::Constant(n) = expr {
-            let word = crate::council::check_word_with_rep(
-                *n,
-                result_rep,
-                &shaper::load_public_result(computed, result_rep),
-            )?;
-            return publish_public(
-                &word,
-                &[],
-                Rule::Literal,
-                &shaper::image::literal(computed, result_rep, cfg!(windows)),
-                output,
-                false,
-            );
-        }
-        if let Some((first, addends)) = ir.immediate_add() {
-            let mut proof = vec![0];
-            proof.extend(first.to_le_bytes());
-            for n in &addends {
-                proof.push(0);
-                proof.extend(n.to_le_bytes());
-                proof.push(1);
+    if let EntryResult::Number(value, result_rep) = result {
+        let computed = computed.ok_or("numeric entry did not produce a machine result")?;
+        if let Some(expr) = native.entry_expression() {
+            if let check::native::Expr::Constant(n) = expr {
+                let word = crate::council::check_word_with_rep(
+                    *n,
+                    result_rep,
+                    &shaper::load_public_result(computed, result_rep),
+                )?;
+                return publish_public(
+                    EntryResult::Number(word.value(), word.rep()),
+                    &[],
+                    Rule::Literal,
+                    &shaper::image::literal(computed, result_rep, cfg!(windows)),
+                    output,
+                    PublicFormat::Entry,
+                );
             }
-            crate::council::inscription::match_expression(expr, &proof)?;
-            let expected = i128::from(crate::council::inscription::replay_expression(&proof)?);
-            let word = crate::council::check_word_with_rep(
-                expected,
-                result_rep,
-                &shaper::load_public_result(computed, result_rep),
-            )?;
-            return publish_public(
-                &word,
-                &proof,
-                Rule::NativeAdd,
-                &shaper::image::addition(first, &addends, cfg!(windows)),
-                output,
-                false,
-            );
+            if let Some((first, addends)) = ir.immediate_add() {
+                let mut proof = vec![0];
+                proof.extend(first.to_le_bytes());
+                for n in &addends {
+                    proof.push(0);
+                    proof.extend(n.to_le_bytes());
+                    proof.push(1);
+                }
+                crate::council::inscription::match_expression(expr, &proof)?;
+                let expected = i128::from(crate::council::inscription::replay_expression(&proof)?);
+                let word = crate::council::check_word_with_rep(
+                    expected,
+                    result_rep,
+                    &shaper::load_public_result(computed, result_rep),
+                )?;
+                return publish_public(
+                    EntryResult::Number(word.value(), word.rep()),
+                    &proof,
+                    Rule::NativeAdd,
+                    &shaper::image::addition(first, &addends, cfg!(windows)),
+                    output,
+                    PublicFormat::Entry,
+                );
+            }
         }
+        crate::council::check_word_with_rep(
+            value,
+            result_rep,
+            &shaper::load_public_result(computed, result_rep),
+        )?;
+    } else if computed.is_some() {
+        return Err("unit entry unexpectedly produced a machine value".into());
     }
-    let word = crate::council::check_word_with_rep(
-        result,
-        result_rep,
-        &shaper::load_public_result(computed, result_rep),
-    )?;
     let (rule, image, proof, fallback) = match ir.compile(cfg!(windows)) {
         Ok(compiled) => (
             Rule::Machine,
-            shaper::image::public_leaf(&compiled.code, result_rep.signed(), cfg!(windows)),
+            match result {
+                EntryResult::Number(_, rep) => {
+                    shaper::image::public_leaf(&compiled.code, rep.signed(), cfg!(windows))
+                }
+                EntryResult::Unit => shaper::image::unit_leaf(&compiled.code, cfg!(windows)),
+            },
             crate::council::inscription::encode_machine_proof(
                 native.source_digest(),
                 admitted.semantic_digest(),
@@ -519,23 +537,34 @@ fn build_machine(
                     "cannot encode verified assignments for native validation: {reason}"
                 ));
             }
+            if native.has_continuations() {
+                return Err(format!(
+                    "cannot encode conditional continuations for native validation: {reason}"
+                ));
+            }
+            if native.uses_unit() {
+                return Err(format!(
+                    "cannot encode unit for native validation: {reason}"
+                ));
+            }
+            let (value, result_rep) = result.number()?;
             // Deliberate constant evaluation of the independently admitted
             // pure closed program. The literal is Council's result.
             (
                 Rule::PublicProgram,
-                shaper::image::literal(result, result_rep, cfg!(windows)),
+                shaper::image::literal(value, result_rep, cfg!(windows)),
                 [native.source_digest().as_slice(), admitted.subject()].concat(),
                 Some(serde_json::json!({"category":category,"reason":reason})),
             )
         }
     };
     let mut record = publish_public(
-        &word,
+        result,
         &proof,
         rule,
         &image,
         output,
-        native.has_transitions(),
+        PublicFormat::of(native.functions()),
     )?;
     if let Some(reason) = fallback {
         record["constant_evaluation"] = reason;
@@ -543,12 +572,12 @@ fn build_machine(
     Ok(record)
 }
 fn publish_public(
-    word: &crate::council::CheckedWord,
+    result: crate::council::public::EntryResult,
     proof: &[u8],
     rule: crate::council::inscription::Rule,
     image: &[u8],
     output: &Path,
-    has_binding_transitions: bool,
+    format: crate::council::inscription::PublicFormat,
 ) -> Result<serde_json::Value, String> {
     use sha2::{Digest, Sha256};
     use std::io::{Seek, Write};
@@ -565,17 +594,17 @@ fn publish_public(
         let mut file = options.open(&path).map_err(|e| e.to_string())?;
         file.write_all(image).map_err(|e| e.to_string())?;
         file.rewind().map_err(|e| e.to_string())?;
-        crate::council::inscription::append(&mut file, word, proof, rule, has_binding_transitions)?;
+        crate::council::inscription::append(&mut file, result, proof, rule, format)?;
     }
     let file = crate::staging::locked_file(&path, true).map_err(|e| e.to_string())?;
     let bytes = crate::council::inscription::read(&file)?;
     let claim = crate::council::inscription::replay(&bytes)?;
     if claim.rule != rule
-        || claim.value != word.value()
+        || claim.result != result
         || claim.proof != proof
         || claim.windows != cfg!(windows)
     {
-        return Err("Inscription does not establish the admitted literal entry".into());
+        return Err("Inscription does not establish the admitted entry".into());
     }
     let record = serde_json::json!({"schema":"forge.native-build.v1","pipeline":"shaper","validation_boundary":if rule == crate::council::inscription::Rule::NativeAdd {"x86-64-public-add"} else if rule == crate::council::inscription::Rule::Machine {"x86-64-public-machine"} else {"x86-64-literal-program"},"verification":rule.name(),"artifact_sha256":format!("{:x}",Sha256::digest(&bytes))});
     crate::staging::publish(&file, &path, output)
@@ -689,7 +718,7 @@ mod tests {
         let output = dir.join(format!("snapshot{}", std::env::consts::EXE_SUFFIX));
         let native = verified.native().unwrap();
         assert_eq!(native.source_digest(), &digest);
-        let record = build_native(&native, &output).unwrap();
+        let record = build_native(&native, &admitted, &output).unwrap();
         if cfg!(all(
             target_arch = "x86_64",
             any(windows, target_os = "linux")
@@ -703,7 +732,7 @@ mod tests {
             let mut image = fs::read(&output).unwrap();
             let at = crate::council::linked::check(&image, &word).unwrap();
             let claim = crate::council::inscription::replay(&image).unwrap();
-            assert_eq!(claim.value, 7);
+            assert_eq!(claim.result.number().unwrap().0, 7);
             assert_eq!(claim.windows, cfg!(windows));
             let end = image.len();
             assert!(crate::council::inscription::replay(&image[..end - 64]).is_err());
@@ -741,10 +770,10 @@ mod tests {
             let verified = check::check(&admitted).unwrap();
             fs::write(&path, "function main() -> natural { bind x to 8 return 8 }").unwrap();
             let distinct = dir.join(format!("bound{}", std::env::consts::EXE_SUFFIX));
-            build_native(&verified.native().unwrap(), &distinct).unwrap();
+            build_native(&verified.native().unwrap(), &admitted, &distinct).unwrap();
             let bytes = fs::read(&distinct).unwrap();
             let claim = crate::council::inscription::replay(&bytes).unwrap();
-            assert_eq!(claim.value, 7);
+            assert_eq!(claim.result.number().unwrap().0, 7);
             assert_eq!(&claim.proof[..32], &digest);
             assert!(verify_with_source(&distinct, &path).is_err());
             fs::write(&path, &source.text).unwrap();

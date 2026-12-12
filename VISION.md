@@ -41,7 +41,7 @@ Forge should establish required security properties automatically wherever possi
 
 Not all properties can be decided statically. Mandatory runtime enforcement is acceptable when the compiler can establish that every relevant execution is subject to the enforcement, that the protected property holds, and that failures are handled without violating required invariants. A checked operation is not a weaker security profile. Unchecked execution is not an acceptable fallback.
 
-Mairon should prefer simple, auditable verification mechanisms when they suffice, and more expressive proof systems when necessary. Automatic inference, modular contracts, compositional reasoning and actionable counterexamples should minimize the need for manual proof annotations.
+Mairon should prefer simple, auditable verification mechanisms when they suffice, and more expressive proof systems when necessary. Automatic inference, modular contracts, compositional reasoning and actionable diagnostics must allow application authors to express their intended functionality without being responsible for mathematical proof construction. Insufficient automated reasoning capabilities must be addressed through compiler development rather than mandatory application-level proof annotations.
 
 Resource exhaustion, solver uncertainty, unsupported semantics and missing evidence must prevent successful verification of the affected operation. Verification must remain sound even when this requires conservatively rejecting a safe program. Improving acceptance of safe programs is a usability objective, not a justification for accepting unproven ones.
 
@@ -73,7 +73,41 @@ Indefinitely running programs are permitted, provided their numerical state and 
 
 Externally imposed binary representations, including hardware interfaces, binary formats and calling conventions, must be established through explicit representation contracts independently of ordinary mathematical type semantics.
 
-### 5.3 Information flow and external input
+### 5.3 Language stability and compiler evolution
+
+Mairon's public language design must be guided by its intended long-term mathematical, security and usability objectives rather than temporary limitations of its compiler implementation.
+
+Where mathematical facts can be derived from program semantics and established contracts, their discovery is a responsibility of the compiler. Public syntax must not be introduced merely to compensate for insufficient automated reasoning capabilities.
+
+Forge may conservatively reject safe programs when its current verification capabilities cannot establish their applicable obligations. Such limitations must be addressed through progressively improved analysis, proof discovery and independently verifiable evidence rather than weakened guarantees or unnecessary application-language complexity.
+
+Improvements to compiler reasoning should expand the set of accepted safe programs without requiring application authors to rewrite otherwise valid source code.
+
+Programmers remain responsible for expressing application intent and application-specific contracts. Forge remains responsible for establishing the mathematical facts necessary to verify them.
+
+### 5.4 Inductive verification and indefinite execution
+
+Mairon permits programs to execute indefinitely. Program termination is not a universal prerequisite for security or correctness.
+
+Every repeated state transition must preserve all applicable mathematical, ownership, confidentiality, integrity and resource obligations, regardless of the number of iterations executed.
+
+The discovery of inductive invariants, including numerical bounds and mathematical relationships between changing values, is the responsibility of Forge. Application programmers must not be required to discover, formulate or supply loop invariants or proof annotations to compensate for limitations in compiler reasoning.
+
+Forge must progressively improve its automatic invariant discovery capabilities through sound mathematical analysis, relational reasoning, automated proof discovery and independently verifiable evidence. Programmers remain responsible for expressing intended application behavior and application-specific contracts, not for providing the mathematical derivations necessary to verify them.
+
+Inability to establish a required invariant must prevent compilation. Forge must distinguish demonstrated violations from limitations in its current verification capabilities wherever possible. Safe programs that cannot currently be verified should inform the continued development of the compiler rather than motivate unnecessary additions to public language syntax.
+
+Forge must not automatically impose iteration limits, termination conditions, numerical limits or other changes to intended application behavior to make verification succeed.
+
+Indefinite execution must not imply unbounded numerical state or unbounded accumulation of live resources. Applicable numerical representations, live storage requirements and resource lifetimes must remain within independently established contracts.
+
+Shaper must support verified repeated computation through native cyclic control flow, bounded storage reuse and sound optimizations. Council must independently validate the initialization, preservation and exit obligations of repeated computation and its correspondence to the actual executable.
+
+Inscription must carry independently checkable inductive evidence whose validity does not depend on observing or enumerating every runtime iteration.
+
+Termination, progress and execution-time guarantees may constitute additional verification obligations where required by applicable contracts, but must remain distinct from the universal safety obligations of repeated computation.
+
+### 5.5 Information flow and external input
 
 - Track confidentiality, integrity and provenance as distinct properties. Default application data to restricted disclosure unless public release is established by its intended contract or authorized origin.
 - Treat external input as untrusted. Validation establishes specific predicates; it does not erase provenance or grant arbitrary trust.
@@ -82,7 +116,7 @@ Externally imposed binary representations, including hardware interfaces, binary
 - Require scoped authority for declassification and endorsement. Ordinary casts or annotations must not manufacture this authority.
 - Protect ordinary private information through the universal information flow and authority model. Reserve `Unseen<T>` for genuine secrets requiring additional concealment guarantees, as defined in Section 6.
 
-### 5.4 Authority, authentication and authorization
+### 5.6 Authority, authentication and authorization
 
 - Distinguish an effect (what may occur), a capability (authority to perform it), and authorization (the basis for granting that authority).
 - Require unforgeable, scoped capabilities for external operations. A declaration of an effect must not grant filesystem, network, process or other ambient privileges.
@@ -90,7 +124,7 @@ Externally imposed binary representations, including hardware interfaces, binary
 - Represent authentication and authorization evidence through protected abstractions rather than freely constructible flags. Bind evidence to the relevant principal, operation, resource and policy context.
 - Enforce application-defined ownership, access control, tenant isolation and state invariants using a common security model. Use mandatory runtime checks for changing external state, revocation and other dynamic conditions.
 
-### 5.5 Secure interfaces and protocols
+### 5.7 Secure interfaces and protocols
 
 The standard library and ecosystem must make ordinary insecure API usage unrepresentable or reject it. This includes structured SQL and command interfaces, context-aware output encoding, scoped filesystem access, validated decoding, authenticated transport, secure randomness, password hashing and authenticated encryption.
 
@@ -98,7 +132,7 @@ Use protocol and typestate abstractions to require valid operation sequences, su
 
 A new general-purpose escape hatch must not be introduced simply to make a secure API easier to implement or an existing insecure convention easier to port.
 
-### 5.6 Application invariants and dependencies
+### 5.8 Application invariants and dependencies
 
 Support machine-checkable contracts for application-specific requirements, including relational invariants, transactions and access policies. Provide reusable, verified abstractions so common requirements do not have to be reinvented by each author.
 

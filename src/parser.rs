@@ -73,10 +73,29 @@ pub enum Statement<'a> {
         value: Expression<'a>,
     },
     Close(Token<'a>, Token<'a>),
+    Branch {
+        site: Token<'a>,
+        branch: Box<Exit<'a>>,
+    },
+    While {
+        site: Token<'a>,
+        condition: Expression<'a>,
+        body: Box<Block<'a>>,
+    },
 }
 
 #[derive(Debug)]
 pub enum Exit<'a> {
+    Fallthrough(Token<'a>),
+    ReturnUnit(Token<'a>),
+    Break {
+        site: Token<'a>,
+        header: Token<'a>,
+    },
+    Continue {
+        site: Token<'a>,
+        header: Token<'a>,
+    },
     Return(Expression<'a>),
     Shadow(Token<'a>, Expression<'a>),
     Open {
@@ -100,6 +119,23 @@ pub enum Exit<'a> {
     },
 }
 
+impl<'a> Exit<'a> {
+    pub(crate) fn arms(&self) -> Option<[&Block<'a>; 2]> {
+        match self {
+            Self::If { yes, no, .. } | Self::When { yes, no, .. } => Some([yes, no]),
+            Self::Open {
+                success, failure, ..
+            } => Some([success, failure]),
+            Self::Return(_)
+            | Self::ReturnUnit(_)
+            | Self::Shadow(..)
+            | Self::Fallthrough(_)
+            | Self::Break { .. }
+            | Self::Continue { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Expression<'a> {
     Atom(Token<'a>),
@@ -121,6 +157,7 @@ pub struct Program<'a> {
 struct Parser<'a> {
     tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
     end: usize,
+    enclosing_loop: Option<Token<'a>>,
 }
 
 impl<'a> Parser<'a> {
@@ -256,7 +293,7 @@ impl<'a> Parser<'a> {
             return Err(open.error("block nesting exceeds 64 levels"));
         }
         let mut statements = Vec::new();
-        loop {
+        let exit = loop {
             let mutable = self.take_if("start");
             if mutable || self.take_if("bind") {
                 let name = self.name()?;
@@ -286,30 +323,77 @@ impl<'a> Parser<'a> {
                 let handle = self.name()?;
                 self.symbol(")")?;
                 statements.push(Statement::Close(disk, handle));
+            } else if let Some(site) = self
+                .tokens
+                .next_if(|t| t.kind == "keyword" && t.text == "while")
+            {
+                let condition = self.expression(0, 0)?;
+                let enclosing = self.enclosing_loop.replace(site);
+                let body = self.block(depth + 1);
+                self.enclosing_loop = enclosing;
+                statements.push(Statement::While {
+                    site,
+                    condition,
+                    body: Box::new(body?),
+                });
+            } else if let Some(site) = self
+                .tokens
+                .next_if(|t| t.kind == "keyword" && matches!(t.text, "break" | "continue"))
+            {
+                let header = self.enclosing_loop.ok_or_else(|| {
+                    site.error(format!("{} requires an enclosing while", site.text))
+                })?;
+                break if site.text == "break" {
+                    Exit::Break { site, header }
+                } else {
+                    Exit::Continue { site, header }
+                };
+            } else if let Some(site) = self
+                .tokens
+                .next_if(|t| t.kind == "keyword" && t.text == "if")
+            {
+                let branch = self.branch(depth, site)?;
+                let terminal = branch.arms().is_some_and(|arms| {
+                    arms.iter()
+                        .all(|arm| !matches!(arm.exit, Exit::Fallthrough(_)))
+                });
+                if terminal && self.tokens.peek().is_some_and(|t| t.text == "}") {
+                    break branch;
+                }
+                statements.push(Statement::Branch {
+                    site,
+                    branch: Box::new(branch),
+                });
+            } else if let Some(shadow) = self
+                .tokens
+                .next_if(|t| t.kind == "keyword" && t.text == "shadow")
+            {
+                self.symbol("{")?;
+                self.symbol("return")?;
+                let expression = self.expression(0, 0)?;
+                self.symbol("}")?;
+                break Exit::Shadow(shadow, expression);
+            } else if let Some(site) = self
+                .tokens
+                .next_if(|t| t.kind == "keyword" && t.text == "return")
+            {
+                if self.tokens.peek().is_some_and(|t| t.text == "}") {
+                    break Exit::ReturnUnit(site);
+                }
+                break Exit::Return(self.expression(0, 0)?);
+            } else if let Some(&close) = self.tokens.peek().filter(|t| t.text == "}") {
+                break Exit::Fallthrough(close);
             } else {
-                break;
+                return self
+                    .expect("return, statement or '}'", |_| false)
+                    .map(|_| unreachable!());
             }
-        }
-        let exit = if let Some(shadow) = self
-            .tokens
-            .next_if(|t| t.kind == "keyword" && t.text == "shadow")
-        {
-            self.symbol("{")?;
-            self.symbol("return")?;
-            let expression = self.expression(0, 0)?;
-            self.symbol("}")?;
-            Exit::Shadow(shadow, expression)
-        } else if self.take_if("if") {
-            self.branch(depth)?
-        } else {
-            self.symbol("return")?;
-            Exit::Return(self.expression(0, 0)?)
         };
         self.symbol("}")?;
         Ok(Block { statements, exit })
     }
 
-    fn branch(&mut self, depth: usize) -> Result<Exit<'a>, Diagnostic> {
+    fn branch(&mut self, depth: usize, site: Token<'a>) -> Result<Exit<'a>, Diagnostic> {
         if self.take_if("bind") {
             let name = self.name()?;
             self.contextual("to")?;
@@ -332,8 +416,14 @@ impl<'a> Parser<'a> {
         } else {
             let condition = self.expression(0, 0)?;
             let yes = Box::new(self.block(depth + 1)?);
-            self.symbol("else")?;
-            let no = Box::new(self.block(depth + 1)?);
+            let no = if self.take_if("else") {
+                Box::new(self.block(depth + 1)?)
+            } else {
+                Box::new(Block {
+                    statements: Vec::new(),
+                    exit: Exit::Fallthrough(site),
+                })
+            };
             if let Expression::Binary(op, lhs, rhs) = &condition {
                 if let Expression::Atom(name) = &**lhs {
                     if op.comparison() && name.kind == "identifier" {
@@ -500,6 +590,7 @@ pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnost
     let mut p = Parser {
         tokens: tokens.into_iter().peekable(),
         end,
+        enclosing_loop: None,
     };
     let mut program = Program::default();
     while let Some(t) = p.tokens.next() {

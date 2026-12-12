@@ -30,10 +30,14 @@ fn rust_type(s: Scalar) -> &'static str {
     match s {
         Scalar::Num(NumFamily::Natural) | Scalar::Num(NumFamily::Integer) => "i128",
         Scalar::Bool => "bool",
+        Scalar::Unit => "()",
     }
 }
 
-pub fn lower(program: &Program) -> String {
+pub fn lower(program: &Program) -> Result<String, String> {
+    if program.has_continuations() || program.uses_unit() {
+        return Err("native conditional continuations and unit require an x86-64 target".into());
+    }
     let mut out = String::from("#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables)]\n");
     for f in program.functions() {
         let params = f
@@ -54,7 +58,7 @@ pub fn lower(program: &Program) -> String {
         "fn main() {{ println!(\"{{}}\", f{}()); }}\n",
         program.entry()
     ));
-    out
+    Ok(out)
 }
 
 fn emit_block(out: &mut String, block: &Block) {
@@ -62,6 +66,7 @@ fn emit_block(out: &mut String, block: &Block) {
         out.push_str(&format!("let v{id} = {};\n", expression(value)));
     }
     match &block.exit {
+        Exit::Resume | Exit::Join { .. } => unreachable!("checked bootstrap subset"),
         Exit::Return(value) => out.push_str(&expression(value)),
         Exit::When { condition, yes, no } => {
             out.push_str(&format!("if {} {{\n", expression(condition)));
@@ -97,6 +102,7 @@ fn emit_block(out: &mut String, block: &Block) {
 
 fn expression(expr: &Expr) -> String {
     match expr {
+        Expr::Unit => "()".into(),
         Expr::Constant(n) => format!("{n}i128"),
         Expr::Bool(value) => value.to_string(),
         Expr::Negate(inner) => format!(

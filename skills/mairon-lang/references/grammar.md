@@ -9,12 +9,13 @@ signed_num  = [ "-" ] number ;
 function    = [ "export" ] "function" name "(" [ parameter { "," parameter } ] ")"
               "->" type_name [ "!" "{" [ name { "," name } ] "}" ]
               block ;
-block       = "{" { statement } ( "return" expr | conditional | "shadow" "{" "return" expr "}" ) "}" ;
+block       = "{" { statement } [ "return" [ expr ] | "shadow" "{" "return" expr "}" ] "}" ;
 statement   = "bind" name [ ":" scalar_type ] "to" expr
             | "start" name [ ":" scalar_type ] "at" expr
-            | "set" name "to" expr | "Disk" "." "close" "(" name ")" ;
-conditional = "if" ( expr | "bind" name "to" "Disk" "." "open" "(" path ")" )
-              block "else" block ;
+            | "set" name "to" expr | "Disk" "." "close" "(" name ")"
+            | conditional ;
+conditional = "if" expr block [ "else" block ]
+            | "if" "bind" name "to" "Disk" "." "open" "(" name ")" block "else" block ;
 relop       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
 expr        = sum { relop sum } ;
 sum         = product { ( "+" | "-" ) product } ;
@@ -31,13 +32,17 @@ scalar_type = "natural" | "integer" | "bool" | name ;
 
 The host-issued `UnseenSource<T>` is linear and requires `T` to be a named `natural` refinement admitting the complete two-byte acquisition domain `0..=65535` with no excluded values inside `0..=65535` (narrower domains and domains with exclusions fail closed). Call `UnseenSource.read(input)` once per source or transfer the owned source. The result is protected (`Unseen<T>`) and preserves the established `0..=65535` acquisition domain across subsequent secret contracts. The hosted native subset starts with acquisition, permits a chain of protected moves or comparisons with public literals, and ends with a public `natural` literal.
 
-A type name resolves to `bool`, `natural` (non-negative mathematical integers $\ge 0$), `integer` (signed mathematical integers), a named refinement over `natural` or `integer`, or a resource declared with `linear resource Name`. Public fixed-width integer types (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`) do not exist in the surface language. Every whole-number function parameter (including `Unseen<T>`) must carry finite mathematical bounds via a refinement type; unrefined `natural` or `integer` parameters fail closed. Unrefined `natural` or `integer` return types are permitted when the compiler can infer finite bounds from the function body.
+A type name resolves to `unit`, `bool`, `natural` (non-negative mathematical integers $\ge 0$), `integer` (signed mathematical integers), a named refinement over `natural` or `integer`, or a resource declared with `linear resource Name`. Public fixed-width integer types (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`) do not exist in the surface language. Every whole-number function parameter (including `Unseen<T>`) must carry finite mathematical bounds via a refinement type; unrefined `natural` or `integer` parameters fail closed. Unrefined `natural` or `integer` return types are permitted when the compiler can infer finite bounds from the function body.
+
+Continuing arms of a public Boolean conditional reach the following statement. An omitted `else` leaves the preceding state on the false path. Branch-local bindings end at the closing brace of their arm. Every reachable completion requires an explicit `return`. A bare `return` requires `-> unit`. Unit has a single value and no literal syntax. Use an ordinary call to obtain a unit value for a binding, argument, or return expression. A returning `main() -> unit` exits successfully without printing a result.
+
+The parser recognizes `while condition { ... }` and binds `break` and `continue` to the nearest enclosing `while`. Forge rejects loops during verification pending independent inductive checking and native correspondence.
 
 Division (`/`) and remainder (`%`) use Euclidean semantics ($a = b \cdot q + r$, $0 \le r < |b|$) with zero divisors and signed `i64::MIN / -1` rejected statically. Mixing already typed `natural` and `integer` values in arithmetic or comparisons is rejected; non-negative literals adapt to the expected family, while negative literals and unary `-` belong exclusively to `integer`. Numerical comparisons require both operands to share a common 64-bit signed or unsigned domain. Forge automatically selects compact 8/16/32/64-bit signed or unsigned internal storage representations and widens intermediate arithmetic to 64 bits. `main()` may return any bounded `natural` or `integer` value up to 64-bit unsigned or signed range.
 
 A bare value name refers to a parameter or a local in scope. A name followed by parentheses calls a function declared anywhere in the same file. Arguments must satisfy the callee's parameter types, and its result type must satisfy the caller's return type.
 
-An annotation on `bind` or `start` names a public scalar type, including a named whole-number refinement. Without an annotation, the initializer supplies the type. The initializer is mandatory. `bind` establishes an immutable local. `set` takes an available public scalar local declared with `start` and evaluates its expression before replacing the value. The binding's contract stays fixed. Each assignment has its own bounds and must satisfy every refinement predicate. Assignment is available inside the same terminal branch structure as declarations. Guard facts describe the value tested, and scalar copies retain their sampled values. The grammar has no assignment expressions, compound assignments, dereferenced targets or source-level width annotations.
+An annotation on `bind` or `start` names a public whole-number or Boolean type, including a named whole-number refinement. Without an annotation, the initializer supplies the type. The initializer is mandatory. `bind` establishes an immutable local. `set` takes an available mutable public whole number or Boolean and evaluates its expression before replacing the value. The binding's contract stays fixed. Each assignment has its own bounds and must satisfy every refinement predicate. A continuation uses the joined values established by the continuing arms. Guard facts describe the value tested, and scalar copies retain their sampled values. The grammar has no assignment expressions, compound assignments, dereferenced targets or source-level width annotations.
 
 Supported capabilities are `Console`, `Disk`, `Network`, `Clock`, `Random`, `Env`, and `Shadow`. Each may occur once in a signature. An omitted or empty list declares a pure function. `Shadow` requires module approval bound to a distributor-authorized project snapshot. In `shadow { return expr }`, Forge trusts the return refinement and still checks the expression and its underlying type.
 

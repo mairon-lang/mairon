@@ -27,6 +27,7 @@ pub(crate) struct Resource<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Type<'a> {
+    Unit,
     Num(native::NumFamily, Domain<'a>),
     Bool,
     SecretBool,
@@ -242,7 +243,15 @@ pub fn check<'a>(
             let value = state.fresh(declaration.name, declaration.ty, None);
             state.bind(declaration, value)?;
         }
-        checker.block(&function.contract, &function.body, state)?;
+        if checker
+            .block(&function.contract, &function.body, state)?
+            .is_some()
+        {
+            return Err(function
+                .contract
+                .name
+                .error("reachable function fallthrough requires an explicit return"));
+        }
     }
     numeric.require_binding_proofs()?;
     crate::council::semantic::replay(&typed, project, &trusted)?;
@@ -395,7 +404,18 @@ mod call_bound_tests {
     }
 }
 fn shadow_sites<'a>(block: &Block<'a>, sites: &mut Vec<Token<'a>>) {
-    match &block.exit {
+    for statement in &block.statements {
+        match statement {
+            Statement::Branch { branch, .. } => shadow_exit_sites(branch, sites),
+            Statement::While { body, .. } => shadow_sites(body, sites),
+            _ => {}
+        }
+    }
+    shadow_exit_sites(&block.exit, sites);
+}
+
+fn shadow_exit_sites<'a>(exit: &Exit<'a>, sites: &mut Vec<Token<'a>>) {
+    match exit {
         Exit::Shadow(site, _) => sites.push(*site),
         Exit::If { yes, no, .. } | Exit::When { yes, no, .. } => {
             shadow_sites(yes, sites);
@@ -407,7 +427,11 @@ fn shadow_sites<'a>(block: &Block<'a>, sites: &mut Vec<Token<'a>>) {
             shadow_sites(success, sites);
             shadow_sites(failure, sites);
         }
-        Exit::Return(_) => {}
+        Exit::Return(_)
+        | Exit::ReturnUnit(_)
+        | Exit::Fallthrough(_)
+        | Exit::Break { .. }
+        | Exit::Continue { .. } => {}
     }
 }
 fn collect<'a>(
@@ -418,6 +442,7 @@ fn collect<'a>(
         ("natural", Type::Num(native::NumFamily::Natural, None)),
         ("integer", Type::Num(native::NumFamily::Integer, None)),
         ("bool", Type::Bool),
+        ("unit", Type::Unit),
         (FILE_HANDLE.name, Type::Resource(FILE_HANDLE)),
         (FILE_READ.name, Type::Resource(FILE_READ)),
     ]);
@@ -485,6 +510,7 @@ fn collect<'a>(
 
 #[derive(Clone)]
 enum Value<'a> {
+    Unit,
     Num(native::NumFamily, String),
     Bool(String),
     SecretBool,
@@ -515,7 +541,9 @@ impl Type<'_> {
 
     fn ownership(self) -> Ownership {
         match self {
-            Self::Num(..) | Self::Bool | Self::Reference(_, BorrowKind::Shared) => Ownership::Copy,
+            Self::Num(..) | Self::Bool | Self::Unit | Self::Reference(_, BorrowKind::Shared) => {
+                Ownership::Copy
+            }
             Self::Reference(_, BorrowKind::Exclusive) | Self::Secret(..) | Self::SecretBool => {
                 Ownership::Affine
             }
@@ -535,6 +563,7 @@ impl Type<'_> {
             (Self::Secret(..) | Self::SecretBool, _) | (_, Type::Secret(..) | Type::SecretBool) => {
                 ("F1302", "confidentiality")
             }
+            (Self::Unit, _) | (_, Type::Unit) => ("F1104", "type"),
             _ => ("F1203", "ownership"),
         };
         let actual = match self {
@@ -542,6 +571,7 @@ impl Type<'_> {
             Self::Secret(f, _) => format!("Unseen<{}>", f.name()),
             Self::SecretSource(r) => format!("UnseenSource<{}>", r.name.text),
             Self::Bool => "bool".into(),
+            Self::Unit => "unit".into(),
             Self::SecretBool => "Unseen<bool>".into(),
             Self::Resource(r) => r.name.into(),
             Self::Reference(r, k) => format!("{}{}", k.prefix(), r.name),
@@ -559,6 +589,8 @@ impl Type<'_> {
                 b.name()
             )),
             (Type::Bool, Type::Bool) | (Type::SecretBool, Type::SecretBool) => None,
+            (Type::Unit, Type::Unit) => None,
+            (Type::Unit, _) | (_, Type::Unit) => Some("unit requires the unit value".into()),
             (Type::SecretBool, Type::Secret(..)) | (Type::Secret(..), Type::SecretBool) => {
                 Some("protected scalar types differ".into())
             }
@@ -626,6 +658,7 @@ impl<'a> Value<'a> {
             Self::Secret(f, d) => Type::Secret(*f, *d),
             Self::SecretSource(r) => Type::SecretSource(r),
             Self::Bool(_) => Type::Bool,
+            Self::Unit => Type::Unit,
             Self::SecretBool => Type::SecretBool,
         }
     }
@@ -651,13 +684,66 @@ struct Binding<'a> {
 }
 
 #[derive(Clone, Default)]
+struct Facts {
+    declarations: Vec<String>,
+    assertions: Vec<String>,
+}
+
+impl Facts {
+    fn is_empty(&self) -> bool {
+        self.declarations.is_empty() && self.assertions.is_empty()
+    }
+
+    fn declare(&mut self, name: &str, sort: &str) {
+        self.declarations
+            .push(format!("(declare-const {name} {sort})"));
+    }
+
+    fn assume(&mut self, expression: String) {
+        self.assertions.push(expression);
+    }
+
+    fn join(&mut self, other: Self, site: Token<'_>) -> Result<(), Diagnostic> {
+        fn common(left: &[String], right: &[String]) -> usize {
+            left.iter().zip(right).take_while(|(a, b)| a == b).count()
+        }
+        let declarations = common(&self.declarations, &other.declarations);
+        self.declarations
+            .extend(other.declarations.into_iter().skip(declarations));
+        let assertions = common(&self.assertions, &other.assertions);
+        let mut arms = [self.assertions.split_off(assertions), other.assertions];
+        arms[1].drain(..assertions);
+        let expression = crate::budget::smt(format_args!(
+            "(or (and true {}) (and true {}))",
+            arms[0].join(" "),
+            arms[1].join(" "),
+        ))
+        .map_err(|error| site.property("F1502", "resource-limit", error))?;
+        self.assume(expression);
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Facts {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for declaration in &self.declarations {
+            writeln!(out, "{declaration}")?;
+        }
+        for assertion in &self.assertions {
+            writeln!(out, "(assert {assertion})")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
 struct State<'a> {
     budget: std::rc::Rc<crate::budget::Verification>,
     locals: HashMap<usize, Binding<'a>>,
     // Owner binding offsets borrowed by calls whose arguments are still being evaluated.
     loans: Vec<(usize, BorrowKind)>,
     // Generated solver names use unique source offsets. Source identifiers never enter SMT.
-    facts: String,
+    facts: Facts,
 }
 
 impl<'a> State<'a> {
@@ -668,26 +754,24 @@ impl<'a> State<'a> {
         inferred: Option<native::Bounds>,
     ) -> Value<'a> {
         match ty {
+            Type::Unit => Value::Unit,
             Type::Resource(name) => Value::Resource(name),
             Type::SecretSource(r) => Value::SecretSource(r),
             Type::Secret(family, domain) => Value::Secret(family, domain),
             Type::SecretBool => Value::SecretBool,
             Type::Bool => {
                 let var = format!("v{}", site.offset);
-                self.facts
-                    .push_str(&format!("(declare-const {var} Bool)\n"));
+                self.facts.declare(&var, "Bool");
                 Value::Bool(var)
             }
             Type::Reference(name, kind) => Value::Reference(name, kind),
             Type::Num(family, domain) => {
                 let var = format!("v{}", site.offset);
-                self.facts.push_str(&format!(
-                    "(declare-const {var} Int)\n(assert {})\n",
-                    solver::domain(family, domain, &var)
-                ));
+                self.facts.declare(&var, "Int");
+                self.facts.assume(solver::domain(family, domain, &var));
                 if let Some(b) = inferred {
-                    self.facts.push_str(&format!(
-                        "(assert (and (<= {} {var}) (<= {var} {})))\n",
+                    self.facts.assume(format!(
+                        "(and (<= {} {var}) (<= {var} {}))",
                         solver::smt_int(b.lo),
                         solver::smt_int(b.hi)
                     ));
@@ -695,12 +779,11 @@ impl<'a> State<'a> {
                     // Callee already verified its return fits supported 64-bit representation.
                     match family {
                         native::NumFamily::Natural => {
-                            self.facts
-                                .push_str(&format!("(assert (<= {var} {}))\n", u64::MAX));
+                            self.facts.assume(format!("(<= {var} {})", u64::MAX));
                         }
                         native::NumFamily::Integer => {
-                            self.facts.push_str(&format!(
-                                "(assert (and (<= {} {var}) (<= {var} {})))\n",
+                            self.facts.assume(format!(
+                                "(and (<= {} {var}) (<= {var} {}))",
                                 solver::smt_int(i128::from(i64::MIN)),
                                 u64::MAX
                             ));
@@ -819,7 +902,7 @@ impl<'a> State<'a> {
             Type::Reference(_, BorrowKind::Shared) => {
                 return Err(site.error("a shared reference cannot grant exclusive access"))
             }
-            Type::Num(..) | Type::Bool => {
+            Type::Num(..) | Type::Bool | Type::Unit => {
                 return Err(site.error("borrowing currently requires a linear resource"))
             }
             Type::Secret(..) | Type::SecretBool => {
@@ -1004,7 +1087,7 @@ impl<'a> Checker<'a, '_> {
         function: &Contract<'a>,
         block: &Body<'a>,
         mut state: State<'a>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<Option<State<'a>>, Diagnostic> {
         for statement in &block.statements {
             match statement {
                 Instruction::Bind(declaration, value) => {
@@ -1047,52 +1130,86 @@ impl<'a> Checker<'a, '_> {
                         return Err(handle.site.error("Disk.close requires an owned FileHandle"));
                     }
                 }
+                Instruction::Branch {
+                    site,
+                    branch,
+                    joins,
+                } => {
+                    let mut edges = self.branch(function, branch, state.clone())?;
+                    for (edge_index, edge) in edges.iter_mut().enumerate() {
+                        let Some(edge) = edge else { continue };
+                        if let Some(binding) = edge
+                            .locals
+                            .values()
+                            .filter(|binding| {
+                                !state.locals.contains_key(&binding.declaration.name.offset)
+                                    && !binding.moved
+                                    && binding.declaration.ty.ownership() == Ownership::Linear
+                            })
+                            .min_by_key(|binding| binding.declaration.name.offset)
+                        {
+                            let name = binding.declaration.name;
+                            return Err(name.error(format!(
+                                "resource '{}' leaves scope without a move",
+                                name.text
+                            )));
+                        }
+                        edge.locals.retain(|id, _| state.locals.contains_key(id));
+                        for join in joins {
+                            let binding = edge
+                                .locals
+                                .get_mut(&join.binding)
+                                .ok_or_else(|| site.error("joined binding is outside its scope"))?;
+                            if Some(binding.version) != join.incoming[edge_index] {
+                                return Err(
+                                    site.error("joined binding disagrees with the incoming value")
+                                );
+                            }
+                            let term = match &mut binding.value {
+                                Value::Bool(term) | Value::Num(_, term) => term,
+                                _ => {
+                                    return Err(site
+                                        .error("only public scalars can join different versions"))
+                                }
+                            };
+                            let joined = format!("j{}", join.version);
+                            edge.facts.assume(format!("(= {joined} {term})"));
+                            *term = joined;
+                            binding.version = join.version;
+                        }
+                    }
+                    let [yes, no] = edges;
+                    state = match (yes, no) {
+                        (None, None) => return Ok(None),
+                        (Some(state), None) | (None, Some(state)) => state,
+                        (Some(mut first), Some(second)) => {
+                            if first.loans != second.loans
+                                || first.locals.iter().any(|(id, binding)| {
+                                    let incoming = &second.locals[id];
+                                    binding.moved != incoming.moved
+                                        || binding.version != incoming.version
+                                })
+                            {
+                                return Err(site.error(
+                                    "incompatible ownership or binding state at conditional join",
+                                ));
+                            }
+                            first.facts.join(second.facts, *site)?;
+                            first
+                        }
+                    };
+                    for join in joins {
+                        let sort = match state.locals[&join.binding].value {
+                            Value::Bool(_) => "Bool",
+                            _ => "Int",
+                        };
+                        state.facts.declare(&format!("j{}", join.version), sort);
+                    }
+                }
             }
         }
-        let (guard, yes, no) = match &block.exit {
-            End::Open {
-                site,
-                permit,
-                result,
-                success,
-                failure,
-            } => {
-                require_disk(function, *site, "Disk.open")?;
-                if !matches!(state.take(*permit)?, Value::Reference(resource, BorrowKind::Shared) if resource == FILE_READ)
-                {
-                    return Err(permit.site.property(
-                        "F1402",
-                        "authority",
-                        "Disk.open requires a shared FileRead authority for the target file",
-                    ));
-                }
-                let mut opened = state.clone();
-                opened.bind(*result, Value::Resource(FILE_HANDLE))?;
-                self.block(function, success, opened)?;
-                return self.block(function, failure, state);
-            }
-            End::When { condition, yes, no } => {
-                let Value::Bool(guard) = self.eval(function, condition, &mut state)? else {
-                    return Err(condition.site.error("guard requires a public bool"));
-                };
-                (guard, yes, no)
-            }
-            End::If {
-                local,
-                comparison,
-                bound,
-                yes,
-                no,
-            } => {
-                let Value::Num(_, term) = state.take(*local)? else {
-                    return Err(local.site.error("guard requires a whole number"));
-                };
-                (
-                    format!("({} {term} {})", comparison.smt(), solver::smt_int(*bound)),
-                    yes,
-                    no,
-                )
-            }
+        match &block.exit {
+            End::Fallthrough { .. } => Ok(Some(state)),
             End::Return { value, trusted } => {
                 let site = value.site;
                 let value = self.eval(function, value, &mut state)?;
@@ -1126,20 +1243,85 @@ help: return a value satisfying the declared result type '{result}'"
                         result,
                     ));
                 }
-                return Ok(());
+                Ok(None)
             }
+            branch => {
+                let edges = self.branch(function, branch, state)?;
+                if edges.iter().any(Option::is_some) {
+                    return Err(function
+                        .name
+                        .error("terminal conditional has a continuing arm"));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn branch(
+        &self,
+        function: &Contract<'a>,
+        branch: &End<'a>,
+        mut state: State<'a>,
+    ) -> Result<[Option<State<'a>>; 2], Diagnostic> {
+        let (guard, yes, no) = match branch {
+            End::Open {
+                site,
+                permit,
+                result,
+                success,
+                failure,
+            } => {
+                require_disk(function, *site, "Disk.open")?;
+                if !matches!(state.take(*permit)?, Value::Reference(resource, BorrowKind::Shared) if resource == FILE_READ)
+                {
+                    return Err(permit.site.property(
+                        "F1402",
+                        "authority",
+                        "Disk.open requires a shared FileRead authority for the target file",
+                    ));
+                }
+                let mut opened = state.clone();
+                opened.bind(*result, Value::Resource(FILE_HANDLE))?;
+                return Ok([
+                    self.block(function, success, opened)?,
+                    self.block(function, failure, state)?,
+                ]);
+            }
+            End::When { condition, yes, no } => {
+                let Value::Bool(guard) = self.eval(function, condition, &mut state)? else {
+                    return Err(condition.site.error("guard requires a public bool"));
+                };
+                (guard, yes, no)
+            }
+            End::If {
+                local,
+                comparison,
+                bound,
+                yes,
+                no,
+            } => {
+                let Value::Num(_, term) = state.take(*local)? else {
+                    return Err(local.site.error("guard requires a whole number"));
+                };
+                (
+                    format!("({} {term} {})", comparison.smt(), solver::smt_int(*bound)),
+                    yes,
+                    no,
+                )
+            }
+            _ => return Err(function.name.error("expected a conditional branch")),
         };
         let mut then_state = state.clone();
-        then_state.facts.push_str(&format!(
-            "(assert {guard})
-"
-        ));
-        self.block(function, yes, then_state)?;
-        state.facts.push_str(&format!(
-            "(assert (not {guard}))
-"
-        ));
-        self.block(function, no, state)
+        then_state.facts.assume(guard.clone());
+        state.facts.assume(format!("(not {guard})"));
+        let mut edges = [
+            self.block(function, yes, then_state)?,
+            self.block(function, no, state)?,
+        ];
+        if let Some(taken) = branch.literal_arm() {
+            edges[1 - taken] = None;
+        }
+        Ok(edges)
     }
 
     fn binding_contract(
@@ -1172,6 +1354,7 @@ help: return a value satisfying the declared result type '{result}'"
         let site = expr.site;
         match &expr.kind {
             TermKind::Bool(value) => Ok(Value::Bool(value.to_string())),
+            TermKind::Unit => Ok(Value::Unit),
             TermKind::Literal(value) => {
                 let family = expr.ty.num_family().unwrap_or(native::NumFamily::Natural);
                 Ok(Value::Num(family, solver::smt_int(*value)))
@@ -1204,9 +1387,8 @@ help: return a value satisfying the declared result type '{result}'"
                     ));
                 }
                 let var = format!("v{}", site.offset);
-                state.facts.push_str(&format!(
-                    "(declare-const {var} Int)\n(assert (= {var} {neg_term}))\n"
-                ));
+                state.facts.declare(&var, "Int");
+                state.facts.assume(format!("(= {var} {neg_term})"));
                 Ok(Value::Num(native::NumFamily::Integer, var))
             }
             TermKind::Read(local) => state.take(*local),
@@ -1297,11 +1479,8 @@ help: use a callee whose effects fit the caller's contract",
                 };
                 let cmp = comparison.smt();
                 let var = format!("v{}", site.offset);
-                state.facts.push_str(&format!(
-                    "(declare-const {var} Bool)
-(assert (= {var} ({cmp} {a} {b})))
-"
-                ));
+                state.facts.declare(&var, "Bool");
+                state.facts.assume(format!("(= {var} ({cmp} {a} {b}))"));
                 Ok(Value::Bool(var))
             }
             TermKind::Arithmetic(operation, left, right) => {
@@ -1379,11 +1558,8 @@ help: use a callee whose effects fit the caller's contract",
                         ));
                 }
                 let var = format!("v{}", site.offset);
-                state.facts.push_str(&format!(
-                    "(declare-const {var} Int)
-(assert (= {var} {term}))
-"
-                ));
+                state.facts.declare(&var, "Int");
+                state.facts.assume(format!("(= {var} {term})"));
                 Ok(Value::Num(fa, var))
             }
         }

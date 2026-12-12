@@ -123,12 +123,37 @@ pub(crate) fn addition(left: u16, addends: &[u16], windows: bool) -> Vec<u8> {
     public_leaf(&code, false, windows)
 }
 pub(crate) fn public_leaf(code: &[u8], signed: bool, windows: bool) -> Vec<u8> {
+    let image = if windows { pe(signed) } else { elf(signed) };
+    replace_leaf(code, windows, image)
+}
+
+pub(crate) fn unit_leaf(code: &[u8], windows: bool) -> Vec<u8> {
+    let mut image = if windows { pe(false) } else { elf(false) };
+    let (start, size) = if windows {
+        (0x200, WIN_ENTRY_SIZE)
+    } else {
+        (0x1000, ELF_ENTRY_SIZE)
+    };
+    let mut entry = vec![0x48, 0x83, 0xec, if windows { 88 } else { 96 }, 0xe8];
+    entry.extend((0x1000_i32 - 9).to_le_bytes());
+    if windows {
+        entry.extend([0x31, 0xc9, 0xff, 0x15]); // ExitProcess(0)
+        entry.extend((0x2070_i32 - 17).to_le_bytes());
+    } else {
+        entry.extend([0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]); // exit(0)
+    }
+    entry.extend([0x0f, 0x0b]);
+    entry.resize(size, 0xcc);
+    put(&mut image, start, &entry);
+    replace_leaf(code, windows, image)
+}
+
+fn replace_leaf(code: &[u8], windows: bool, mut image: Vec<u8>) -> Vec<u8> {
     let size = code.len();
     assert!(
         (6..=super::MAX_CODE_SIZE).contains(&size),
         "public native code size out of bounds"
     );
-    let mut image = if windows { pe(signed) } else { elf(signed) };
     let at = if windows {
         let raw_size = size.next_multiple_of(512);
         let extra = raw_size - 512;

@@ -19,20 +19,35 @@ pub(crate) struct Reg(usize);
 pub(crate) enum ValueType {
     Int(IntRep),
     Bool,
+    Unit,
 }
 
 impl ValueType {
-    pub(crate) fn storage_rep(self) -> IntRep {
+    pub(crate) fn storage_rep(self) -> Option<IntRep> {
         match self {
-            Self::Int(rep) => rep,
-            Self::Bool => IntRep::U8,
+            Self::Int(rep) => Some(rep),
+            Self::Bool => Some(IntRep::U8),
+            Self::Unit => None,
         }
     }
 
     pub(crate) fn int_rep(self) -> Option<IntRep> {
         match self {
             Self::Int(rep) => Some(rep),
-            Self::Bool => None,
+            Self::Bool | Self::Unit => None,
+        }
+    }
+
+    fn same_kind(self, other: Self) -> bool {
+        self == other || (self.int_rep().is_some() && other.int_rep().is_some())
+    }
+
+    fn for_signature(sig: Signature, rep: Option<IntRep>) -> Result<Self, String> {
+        match (sig, rep) {
+            (Signature::Num(_) | Signature::Refined(..), Some(rep)) => Ok(Self::Int(rep)),
+            (Signature::Bool, None) => Ok(Self::Bool),
+            (Signature::Unit, None) => Ok(Self::Unit),
+            _ => Err("value type disagrees with ABI representation".into()),
         }
     }
 }
@@ -88,8 +103,7 @@ pub(crate) struct FrameLayout {
     pub(crate) has_calls: bool,
     pub(crate) outgoing_area: u32,
     pub(crate) local_base: u32,
-    pub(crate) local_offsets: Vec<u32>,
-    pub(crate) local_reps: Vec<IntRep>,
+    local_slots: Vec<Option<(u32, IntRep)>>,
     pub(crate) frame_size: u32,
 }
 
@@ -113,19 +127,20 @@ impl FrameLayout {
         };
         let local_base = outgoing_area;
         let mut cursor = local_base;
-        let mut local_offsets = Vec::with_capacity(reg_info.len());
-        let mut local_reps = Vec::with_capacity(reg_info.len());
+        let mut local_slots = Vec::with_capacity(reg_info.len());
         for info in reg_info {
-            let rep = info.ty.storage_rep();
+            let Some(rep) = info.ty.storage_rep() else {
+                local_slots.push(None);
+                continue;
+            };
             let width = rep.bytes();
             let aligned = cursor
                 .checked_next_multiple_of(width)
                 .ok_or("local frame overflow")?;
-            local_offsets.push(aligned);
-            local_reps.push(rep);
+            local_slots.push(Some((aligned, rep)));
             cursor = aligned.checked_add(width).ok_or("local frame overflow")?;
         }
-        let frame_size = if !has_calls && reg_info.is_empty() {
+        let frame_size = if !has_calls && cursor == 0 {
             0
         } else {
             let min = cursor.max(8);
@@ -144,18 +159,25 @@ impl FrameLayout {
             has_calls,
             outgoing_area,
             local_base,
-            local_offsets,
-            local_reps,
+            local_slots,
             frame_size,
         })
     }
 
     pub(crate) fn local_offset(&self, slot: usize) -> Option<u32> {
-        self.local_offsets.get(slot).copied()
+        self.local_slots
+            .get(slot)
+            .copied()
+            .flatten()
+            .map(|(offset, _)| offset)
     }
 
     pub(crate) fn local_rep(&self, slot: usize) -> Option<IntRep> {
-        self.local_reps.get(slot).copied()
+        self.local_slots
+            .get(slot)
+            .copied()
+            .flatten()
+            .map(|(_, rep)| rep)
     }
 
     pub(crate) fn stack_param_offset(&self, param_index: usize) -> Option<u32> {
@@ -199,6 +221,8 @@ impl Immediate {
 }
 enum Op {
     Constant(Immediate),
+    Unit,
+    Copy(Reg),
     Negate(Reg),
     Binary(Arithmetic, Reg, Reg, NumFamily),
     Compare(Comparison, Reg, Reg),
@@ -208,6 +232,7 @@ enum End {
     DestroyInputAndReturn(u16),
     Return(Reg),
     Branch(Reg, usize, usize),
+    Jump(usize),
 }
 struct BasicBlock {
     instructions: Vec<(Reg, Op)>,
@@ -220,7 +245,7 @@ enum Parameters {
 struct Function {
     id: usize,
     parameters: Parameters,
-    result_rep: Option<IntRep>,
+    result_type: ValueType,
     reg_info: Vec<RegInfo>,
     entry: usize,
     blocks: Vec<BasicBlock>,
@@ -236,6 +261,12 @@ struct LowerContext<'a> {
     functions: &'a HashMap<usize, &'a crate::check::native::Function>,
     return_bounds: &'a HashMap<usize, Bounds>,
     binding_types: &'a HashMap<usize, Signature>,
+    joined_bounds: &'a HashMap<usize, Bounds>,
+}
+
+struct Resume {
+    target: usize,
+    copies: Vec<(Reg, usize)>,
 }
 
 impl Function {
@@ -259,7 +290,7 @@ impl Function {
     fn hint(&self, e: &Expr, locals: &Locals, ctx: &LowerContext<'_>) -> Option<NumFamily> {
         match e {
             Expr::Constant(n) if *n < 0 => Some(NumFamily::Integer),
-            Expr::Constant(_) | Expr::Bool(_) | Expr::Compare(..) => None,
+            Expr::Constant(_) | Expr::Bool(_) | Expr::Unit | Expr::Compare(..) => None,
             Expr::Negate(_) => Some(NumFamily::Integer),
             Expr::Local(id) => locals.get(id).and_then(|(_, r)| r.map(|(f, _)| f)),
             Expr::Call(id, _, _) => ctx.functions.get(id).and_then(|f| f.result.family()),
@@ -278,6 +309,7 @@ impl Function {
         expected: Option<NumFamily>,
     ) -> Result<(Reg, Option<(NumFamily, Range)>), String> {
         match e {
+            Expr::Unit => Ok((self.emit(ops, Op::Unit, ValueType::Unit, None), None)),
             Expr::Local(id) => locals
                 .get(id)
                 .copied()
@@ -374,7 +406,7 @@ impl Function {
                             Some((family, Range::from_bounds(b))),
                         )
                     }
-                    None => (ValueType::Bool, None, None),
+                    None => (ValueType::for_signature(callee.result, None)?, None, None),
                 };
                 let r = self.emit(ops, Op::Call(*id, arg_regs), ty, bounds);
                 Ok((r, info))
@@ -389,8 +421,20 @@ impl Function {
         ctx: &LowerContext<'_>,
         ret_family: Option<NumFamily>,
     ) -> Result<usize, String> {
+        self.region(b, locals, ctx, ret_family, None, None)
+            .map(|(entry, _)| entry)
+    }
+
+    fn region(
+        &mut self,
+        b: &Block,
+        locals: &mut Locals,
+        ctx: &LowerContext<'_>,
+        ret_family: Option<NumFamily>,
+        resume: Option<&Resume>,
+        reserve: Option<usize>,
+    ) -> Result<(usize, bool), String> {
         let mut instructions = Vec::new();
-        let mut bound = Vec::new();
         for (id, e) in &b.bindings {
             let r = self.expr(
                 e,
@@ -405,104 +449,188 @@ impl Function {
                 None
             };
             locals.define(*id, source, r);
-            bound.push(*id);
         }
+        let mut reaches_resume = false;
         let end = match &b.exit {
+            Exit::Resume => {
+                let resume = resume.ok_or("machine continuation is missing its destination")?;
+                for &(dest, incoming) in &resume.copies {
+                    let (source, _) = locals.get(&incoming).ok_or("missing machine join input")?;
+                    instructions.push((dest, Op::Copy(*source)));
+                }
+                reaches_resume = true;
+                End::Jump(resume.target)
+            }
+            Exit::Join {
+                branch,
+                joins,
+                next,
+            } if branch.terminating_literal_arm(joins, next).is_some() => {
+                let taken = branch.terminating_literal_arm(joins, next).unwrap();
+                let arm = branch.arms().ok_or("missing literal machine branch arms")?[taken];
+                let (entry, continues) = self.region(arm, locals, ctx, ret_family, None, None)?;
+                if continues {
+                    return Err("literal branch skips a reachable continuation".into());
+                }
+                End::Jump(entry)
+            }
+            Exit::Join {
+                branch,
+                joins,
+                next,
+            } => {
+                let target = self.blocks.len();
+                self.blocks.push(BasicBlock {
+                    instructions: Vec::new(),
+                    end: End::Jump(target),
+                });
+                let mut resumes = [
+                    Resume {
+                        target,
+                        copies: Vec::new(),
+                    },
+                    Resume {
+                        target,
+                        copies: Vec::new(),
+                    },
+                ];
+                let mut outputs = Vec::new();
+                for join in joins {
+                    let bounds = ctx.joined_bounds.get(&join.version).copied();
+                    let family = ctx.binding_types[&join.version].family();
+                    let (ty, range) = match (family, bounds) {
+                        (Some(family), Some(bounds)) => {
+                            let rep = IntRep::for_bounds(bounds)
+                                .ok_or("joined machine value exceeds native representation")?;
+                            (
+                                ValueType::Int(rep),
+                                Some((family, Range::from_bounds(bounds))),
+                            )
+                        }
+                        (None, None) => (ValueType::Bool, None),
+                        _ => return Err("missing verified domain for joined value".into()),
+                    };
+                    let dest = Reg(self.reg_info.len());
+                    self.reg_info.push(RegInfo {
+                        ty,
+                        bounds,
+                        class: Classification::Public,
+                    });
+                    for (edge, incoming) in resumes.iter_mut().zip(join.incoming) {
+                        if let Some(incoming) = incoming {
+                            edge.copies.push((dest, incoming));
+                        }
+                    }
+                    outputs.push((join.version, dest, range));
+                }
+                let (end, edges) = self.branch(
+                    branch,
+                    &mut instructions,
+                    locals,
+                    ctx,
+                    ret_family,
+                    [Some(&resumes[0]), Some(&resumes[1])],
+                )?;
+                match &edges {
+                    [Some(edge), None] | [None, Some(edge)] => locals.retain_refinements(edge),
+                    [None, None] => return Err("machine join has no continuing predecessor".into()),
+                    _ => {}
+                }
+                for (id, dest, range) in outputs {
+                    locals.define(id, None, (dest, range));
+                }
+                (_, reaches_resume) =
+                    self.region(next, locals, ctx, ret_family, resume, Some(target))?;
+                end
+            }
             Exit::Return(e) => {
                 let (r, _) = self.expr(e, &mut instructions, locals, ctx, ret_family)?;
                 End::Return(r)
             }
-            Exit::When { condition, yes, no } => {
-                let (cond_reg, _) = self.expr(condition, &mut instructions, locals, ctx, None)?;
-                let narrowed = if let Expr::Compare(op, a, b) = condition {
-                    match (&**a, &**b) {
-                        (Expr::Local(id), Expr::Constant(k)) => Some((*id, *op, *k)),
-                        (Expr::Constant(k), Expr::Local(id)) => {
-                            let flipped = match op {
-                                Comparison::Equal => Comparison::Equal,
-                                Comparison::Unequal => Comparison::Unequal,
-                                Comparison::Less => Comparison::Greater,
-                                Comparison::LessEqual => Comparison::GreaterEqual,
-                                Comparison::Greater => Comparison::Less,
-                                Comparison::GreaterEqual => Comparison::LessEqual,
-                            };
-                            Some((*id, flipped, *k))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let (yes_idx, no_idx) =
-                    self.lower_branches(yes, no, locals, ctx, ret_family, narrowed)?;
-                End::Branch(cond_reg, yes_idx, no_idx)
+            branch => {
+                self.branch(
+                    branch,
+                    &mut instructions,
+                    locals,
+                    ctx,
+                    ret_family,
+                    [None, None],
+                )?
+                .0
+            }
+        };
+        let block = BasicBlock { instructions, end };
+        let index = if let Some(index) = reserve {
+            self.blocks[index] = block;
+            index
+        } else {
+            let index = self.blocks.len();
+            self.blocks.push(block);
+            index
+        };
+        Ok((index, reaches_resume))
+    }
+
+    fn branch(
+        &mut self,
+        branch: &Exit,
+        instructions: &mut Vec<(Reg, Op)>,
+        locals: &Locals,
+        ctx: &LowerContext<'_>,
+        ret_family: Option<NumFamily>,
+        resumes: [Option<&Resume>; 2],
+    ) -> Result<(End, [Option<Locals>; 2]), String> {
+        let arms = branch.arms().ok_or("expected conditional machine region")?;
+        let cond_reg = match branch {
+            Exit::When { condition, .. } => {
+                let (cond_reg, _) = self.expr(condition, instructions, locals, ctx, None)?;
+                cond_reg
             }
             Exit::If {
                 local,
                 comparison,
                 bound: guard_bound,
-                yes,
-                no,
+                ..
             } => {
                 let (lhs, _) = *locals.get(local).ok_or("missing branch operand")?;
                 let b = Bounds::singleton(*guard_bound);
                 let rep =
                     IntRep::for_bounds(b).ok_or("guard bound exceeds 64-bit representation")?;
                 let rhs = self.emit(
-                    &mut instructions,
+                    instructions,
                     Op::Constant(Immediate::Int(*guard_bound, rep)),
                     ValueType::Int(rep),
                     Some(b),
                 );
-                let cond_reg = self.emit(
-                    &mut instructions,
+                self.emit(
+                    instructions,
                     Op::Compare(*comparison, lhs, rhs),
                     ValueType::Bool,
                     None,
-                );
-                let (yes_idx, no_idx) = self.lower_branches(
-                    yes,
-                    no,
-                    locals,
-                    ctx,
-                    ret_family,
-                    Some((*local, *comparison, *guard_bound)),
-                )?;
-                End::Branch(cond_reg, yes_idx, no_idx)
+                )
             }
+            _ => return Err("expected conditional machine branch".into()),
         };
-        for id in bound.into_iter().rev() {
-            locals.remove(id);
-        }
-        let index = self.blocks.len();
-        self.blocks.push(BasicBlock { instructions, end });
-        Ok(index)
-    }
-
-    fn lower_branches(
-        &mut self,
-        yes: &Block,
-        no: &Block,
-        locals: &mut Locals,
-        ctx: &LowerContext<'_>,
-        ret_family: Option<NumFamily>,
-        narrowed: Option<(usize, Comparison, i128)>,
-    ) -> Result<(usize, usize), String> {
-        let original = narrowed.and_then(|(id, _, _)| locals.get(&id).copied().map(|v| (id, v)));
+        let narrowed = branch.narrow();
         let mut arm_idx = [0usize; 2];
-        for (i, (arm, taken)) in [yes, no].into_iter().zip([true, false]).enumerate() {
-            if let (Some((id, op, k)), Some((_, (reg, Some((fam, orig_range)))))) =
-                (narrowed, original)
-            {
-                let range = orig_range.branch(op, k, taken).unwrap_or(orig_range);
-                *locals.get_mut(&id).unwrap() = (reg, Some((fam, range)));
+        let mut edges = [None, None];
+        for (i, arm) in arms.into_iter().enumerate() {
+            let taken = i == 0;
+            let mut arm_locals = locals.clone();
+            if let Some((id, op, k)) = narrowed {
+                if let Some((reg, Some((fam, orig_range)))) = arm_locals.get(&id).copied() {
+                    let range = orig_range.branch(op, k, taken).unwrap_or(orig_range);
+                    *arm_locals.get_mut(&id).unwrap() = (reg, Some((fam, range)));
+                }
             }
-            arm_idx[i] = self.block(arm, locals, ctx, ret_family)?;
+            let (index, continuing) =
+                self.region(arm, &mut arm_locals, ctx, ret_family, resumes[i], None)?;
+            arm_idx[i] = index;
+            if continuing {
+                edges[i] = Some(arm_locals);
+            }
         }
-        if let Some((id, orig)) = original {
-            *locals.get_mut(&id).unwrap() = orig;
-        }
-        Ok((arm_idx[0], arm_idx[1]))
+        Ok((End::Branch(cond_reg, arm_idx[0], arm_idx[1]), edges))
     }
 }
 impl Functions {
@@ -516,6 +644,7 @@ impl Functions {
             admitted.param_bounds(),
             admitted.return_bounds(),
             admitted.binding_types(),
+            admitted.joined_bounds(),
         )
     }
 
@@ -529,6 +658,7 @@ impl Functions {
             verified.param_bounds(),
             verified.return_bounds(),
             verified.binding_types(),
+            verified.joined_bounds(),
         )
     }
 
@@ -538,12 +668,14 @@ impl Functions {
         param_bounds: &HashMap<(usize, usize), Bounds>,
         return_bounds: &HashMap<usize, Bounds>,
         binding_types: &HashMap<usize, Signature>,
+        joined_bounds: &HashMap<usize, Bounds>,
     ) -> Result<Self, String> {
         let function_table = source_functions.iter().map(|f| (f.id, f)).collect();
         let ctx = LowerContext {
             functions: &function_table,
             return_bounds,
             binding_types,
+            joined_bounds,
         };
         let mut functions = HashMap::new();
         let mut order = Vec::with_capacity(source_functions.len());
@@ -578,7 +710,7 @@ impl Functions {
                     }
                     None => {
                         reg_info.push(RegInfo {
-                            ty: ValueType::Bool,
+                            ty: ValueType::for_signature(sig, None)?,
                             bounds: None,
                             class: Classification::Public,
                         });
@@ -602,7 +734,7 @@ impl Functions {
             let mut f = Function {
                 id: source.id,
                 parameters: Parameters::Public(params),
-                result_rep,
+                result_type: ValueType::for_signature(source.result, result_rep)?,
                 reg_info,
                 entry: 0,
                 blocks: vec![],
@@ -649,11 +781,8 @@ impl Functions {
             {
                 return Err("protected classification disallowed in public machine IR".into());
             }
-            for (i, &(_, _, rep)) in params.iter().enumerate() {
-                let expected = match rep {
-                    Some(r) => ValueType::Int(r),
-                    None => ValueType::Bool,
-                };
+            for (i, &(_, sig, rep)) in params.iter().enumerate() {
+                let expected = ValueType::for_signature(sig, rep)?;
                 if f.reg_info[i].ty != expected {
                     return Err("machine parameter register type mismatch".into());
                 }
@@ -661,7 +790,15 @@ impl Functions {
             let mut callees = Vec::new();
             let mut visiting = HashSet::new();
             let mut init: HashSet<usize> = (0..params.len()).collect();
-            self.validate_block(f, f.entry, &mut init, &mut visiting, &mut callees)?;
+            let mut budget = 32_768;
+            self.validate_block(
+                f,
+                f.entry,
+                &mut init,
+                &mut visiting,
+                &mut callees,
+                &mut budget,
+            )?;
             edges.insert(id, callees);
         }
         let mut depth_memo = HashMap::new();
@@ -678,11 +815,15 @@ impl Functions {
         defined: &mut HashSet<usize>,
         visiting: &mut HashSet<usize>,
         callees: &mut Vec<usize>,
+        budget: &mut usize,
     ) -> Result<(), String> {
         if block_idx >= f.blocks.len() || !visiting.insert(block_idx) {
             return Err("invalid or cyclic machine basic block".into());
         }
         let block = &f.blocks[block_idx];
+        *budget = budget
+            .checked_sub(block.instructions.len() + 1)
+            .ok_or("machine IR control-flow verification budget exhausted")?;
         let mut added = Vec::new();
         let reg_ty = |r: Reg, defined: &HashSet<usize>| -> Result<ValueType, String> {
             if !defined.contains(&r.0) {
@@ -700,9 +841,19 @@ impl Functions {
                 .map(|i| i.ty)
                 .ok_or("out-of-bounds destination register")?;
             match op {
+                Op::Copy(source) => {
+                    if !reg_ty(*source, defined)?.same_kind(expected_dest_ty) {
+                        return Err("machine join copy has incompatible scalar types".into());
+                    }
+                }
                 Op::Constant(imm) => {
                     if imm.ty() != expected_dest_ty {
                         return Err("machine constant type mismatch".into());
+                    }
+                }
+                Op::Unit => {
+                    if expected_dest_ty != ValueType::Unit {
+                        return Err("machine unit must have a unit destination".into());
                     }
                 }
                 Op::Negate(a) => {
@@ -752,21 +903,14 @@ impl Functions {
                     if args.len() != cparams.len() {
                         return Err("machine call arity mismatch".into());
                     }
-                    for (arg, &(_, _, rep)) in args.iter().zip(cparams) {
+                    for (arg, &(_, sig, rep)) in args.iter().zip(cparams) {
                         let arg_ty = reg_ty(*arg, defined)?;
-                        let ok = matches!(
-                            (arg_ty, rep),
-                            (ValueType::Int(_), Some(_)) | (ValueType::Bool, None)
-                        );
+                        let ok = arg_ty.same_kind(ValueType::for_signature(sig, rep)?);
                         if !ok {
                             return Err("machine call argument type mismatch".into());
                         }
                     }
-                    let expected_res = match callee.result_rep {
-                        Some(r) => ValueType::Int(r),
-                        None => ValueType::Bool,
-                    };
-                    if expected_dest_ty != expected_res {
+                    if expected_dest_ty != callee.result_type {
                         return Err("machine call result type mismatch".into());
                     }
                     callees.push(*callee_id);
@@ -783,10 +927,7 @@ impl Functions {
             }
             End::Return(r) => {
                 let rt = reg_ty(r, defined)?;
-                let ok = matches!(
-                    (rt, f.result_rep),
-                    (ValueType::Int(_), Some(_)) | (ValueType::Bool, None)
-                );
+                let ok = rt.same_kind(f.result_type);
                 if !ok {
                     return Err("machine return type mismatch".into());
                 }
@@ -795,8 +936,14 @@ impl Functions {
                 if reg_ty(cond, defined)? != ValueType::Bool {
                     return Err("machine branch requires public bool".into());
                 }
-                self.validate_block(f, yes, defined, visiting, callees)?;
-                self.validate_block(f, no, defined, visiting, callees)?;
+                self.validate_block(f, yes, defined, visiting, callees, budget)?;
+                self.validate_block(f, no, defined, visiting, callees, budget)?;
+            }
+            End::Jump(target) => {
+                if target >= block_idx {
+                    return Err("invalid machine continuation target".into());
+                }
+                self.validate_block(f, target, defined, visiting, callees, budget)?;
             }
         }
         for r in added {
@@ -859,7 +1006,7 @@ impl Functions {
             .then_some((first, addends))
     }
 
-    pub(crate) fn closed_result(&self) -> Result<i128, String> {
+    pub(crate) fn closed_result(&self) -> Result<Option<i128>, String> {
         let mut fuel = 1_000_000;
         self.call(self.entry, &[], &mut fuel, 0)
     }
@@ -867,10 +1014,10 @@ impl Functions {
     fn call(
         &self,
         id: usize,
-        args: &[i128],
+        args: &[Option<i128>],
         fuel: &mut usize,
         depth: usize,
-    ) -> Result<i128, String> {
+    ) -> Result<Option<i128>, String> {
         let f = self.functions.get(&id).ok_or("missing machine function")?;
         let Parameters::Public(parameters) = &f.parameters else {
             return Err("protected input requires the hosted ABI".into());
@@ -878,9 +1025,12 @@ impl Functions {
         if depth > 96 || args.len() != parameters.len() {
             return Err("invalid machine call".into());
         }
-        let mut frame: HashMap<usize, i128> = args.iter().copied().enumerate().collect();
-        let read = |frame: &HashMap<usize, i128>, r: Reg| {
+        let mut frame: HashMap<usize, Option<i128>> = args.iter().copied().enumerate().collect();
+        let read = |frame: &HashMap<usize, Option<i128>>, r: Reg| {
             frame.get(&r.0).copied().ok_or("undefined machine register")
+        };
+        let number = |frame: &HashMap<usize, Option<i128>>, r: Reg| {
+            read(frame, r)?.ok_or("machine operand carries no scalar value")
         };
         let mut pc = f.entry;
         loop {
@@ -890,9 +1040,11 @@ impl Functions {
                 .ok_or("machine execution exceeds budget")?;
             for (dest, op) in &block.instructions {
                 let value = match op {
-                    Op::Constant(v) => v.value(),
+                    Op::Copy(source) => read(&frame, *source)?,
+                    Op::Unit => None,
+                    Op::Constant(v) => Some(v.value()),
                     Op::Negate(a) => {
-                        eval_negate(read(&frame, *a)?).ok_or("undefined machine negation")?
+                        Some(eval_negate(number(&frame, *a)?).ok_or("undefined machine negation")?)
                     }
                     Op::Call(id, regs) => {
                         let args = regs
@@ -902,25 +1054,25 @@ impl Functions {
                         self.call(*id, &args, fuel, depth + 1)?
                     }
                     Op::Compare(op, a, b) => {
-                        let (a, b) = (read(&frame, *a)?, read(&frame, *b)?);
-                        i128::from(match op {
+                        let (a, b) = (number(&frame, *a)?, number(&frame, *b)?);
+                        Some(i128::from(match op {
                             Comparison::Equal => a == b,
                             Comparison::Unequal => a != b,
                             Comparison::Less => a < b,
                             Comparison::LessEqual => a <= b,
                             Comparison::Greater => a > b,
                             Comparison::GreaterEqual => a >= b,
-                        })
+                        }))
                     }
                     Op::Binary(op, a, b, family) => {
-                        let a = read(&frame, *a)?;
-                        let b = read(&frame, *b)?;
+                        let a = number(&frame, *a)?;
+                        let b = number(&frame, *b)?;
                         let res =
                             eval_arithmetic(*op, a, b).ok_or("undefined machine arithmetic")?;
                         if *family == NumFamily::Natural && res < 0 {
                             return Err("negative result in natural arithmetic".into());
                         }
-                        res
+                        Some(res)
                     }
                 };
                 frame.insert(dest.0, value);
@@ -930,7 +1082,8 @@ impl Functions {
                     return Err("protected return in public function".into())
                 }
                 End::Return(r) => return Ok(read(&frame, r)?),
-                End::Branch(r, y, n) => match read(&frame, r)? {
+                End::Jump(target) => target,
+                End::Branch(r, y, n) => match number(&frame, r)? {
                     0 => n,
                     1 => y,
                     _ => return Err("invalid machine guard".into()),
@@ -942,7 +1095,9 @@ impl Functions {
     #[cfg(test)]
     pub(crate) fn eval(&self, id: usize, args: &[i128]) -> Result<i128, String> {
         let mut fuel = 1_000_000;
-        self.call(id, args, &mut fuel, 0)
+        let args: Vec<_> = args.iter().copied().map(Some).collect();
+        self.call(id, &args, &mut fuel, 0)?
+            .ok_or_else(|| "expected a value-bearing test result".into())
     }
 }
 mod encode;
@@ -957,7 +1112,7 @@ pub(super) fn hosted(
     let f = Function {
         id: 0,
         parameters: Parameters::ProtectedPage(super::machine::LockedPage::parameter(windows)),
-        result_rep: Some(IntRep::U16),
+        result_type: ValueType::Int(IntRep::U16),
         reg_info: vec![],
         entry: 0,
         blocks: vec![BasicBlock {
@@ -1050,7 +1205,12 @@ mod tests {
             },
         ];
         let compact = FrameLayout::compute(TargetAbi::SystemVAmd64, &mixed, None).unwrap();
-        assert_eq!(compact.local_offsets, vec![0, 2, 4, 8]);
+        assert_eq!(
+            (0..4)
+                .map(|id| compact.local_offset(id).unwrap())
+                .collect::<Vec<_>>(),
+            vec![0, 2, 4, 8]
+        );
         assert_eq!(compact.frame_size, 24);
     }
 
@@ -1059,7 +1219,7 @@ mod tests {
         let base_func = |id: usize, blocks: Vec<BasicBlock>, reg_info: Vec<RegInfo>| Function {
             id,
             parameters: Parameters::Public(vec![]),
-            result_rep: Some(IntRep::U8),
+            result_type: ValueType::Int(IntRep::U8),
             reg_info,
             entry: 0,
             blocks,

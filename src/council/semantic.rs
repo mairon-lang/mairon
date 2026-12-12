@@ -19,7 +19,7 @@ use crate::{
     project::AdmittedProject,
     Diagnostic,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -99,7 +99,9 @@ fn same(a: Type<'_>, b: Type<'_>) -> bool {
         (Type::Secret(fa, Some(a)), Type::Secret(fb, Some(b))) => fa == fb && std::ptr::eq(a, b),
         (Type::Secret(fa, None), Type::Secret(fb, None)) => fa == fb,
         (Type::SecretSource(a), Type::SecretSource(b)) => std::ptr::eq(a, b),
-        (Type::Bool, Type::Bool) | (Type::SecretBool, Type::SecretBool) => true,
+        (Type::Bool, Type::Bool)
+        | (Type::Unit, Type::Unit)
+        | (Type::SecretBool, Type::SecretBool) => true,
         (Type::Resource(x), Type::Resource(y)) => x == y,
         (Type::Reference(x, a), Type::Reference(y, b)) => x == y && a == b,
         _ => false,
@@ -284,7 +286,11 @@ impl<'a> Validator<'a, '_> {
                 self.bind(&mut frame, parameter)?;
             }
             self.call_cost = 1;
-            self.body(&f.body, &f.contract, frame)?;
+            require(
+                self.body(&f.body, &f.contract, frame)?.is_none(),
+                f.contract.name,
+                "reachable function fallthrough",
+            )?;
             require(
                 self.call_cost <= self.ir.bounds[&f.contract.name.offset].1,
                 f.contract.name,
@@ -318,7 +324,11 @@ impl<'a> Validator<'a, '_> {
                 Some(id) => self.resources.get(&id) == Some(&(module, r)),
                 None => [FILE_READ, FILE_HANDLE].contains(&r),
             },
-            Type::Num(_, None) | Type::Secret(_, None) | Type::Bool | Type::SecretBool => true,
+            Type::Num(_, None)
+            | Type::Secret(_, None)
+            | Type::Bool
+            | Type::Unit
+            | Type::SecretBool => true,
         };
         require(
             valid,
@@ -347,7 +357,12 @@ impl<'a> Validator<'a, '_> {
         Ok(())
     }
 
-    fn body(&mut self, body: &Body<'a>, c: &Contract<'a>, mut frame: Frame<'a>) -> Result<()> {
+    fn body(
+        &mut self,
+        body: &Body<'a>,
+        c: &Contract<'a>,
+        mut frame: Frame<'a>,
+    ) -> Result<Option<Frame<'a>>> {
         for instruction in &body.statements {
             match instruction {
                 Instruction::Bind(declaration, value) => {
@@ -386,9 +401,112 @@ impl<'a> Validator<'a, '_> {
                         "file close requires its owned handle",
                     )?;
                 }
+                Instruction::Branch {
+                    site,
+                    branch,
+                    joins,
+                } => {
+                    let mut edges = self.branch(branch, c, frame.clone())?;
+                    for join in joins {
+                        require(
+                            self.identities.insert(join.version)
+                                && frame.slots.get(&join.binding).is_some_and(|slot| {
+                                    slot.declaration.writable
+                                        && matches!(slot.declaration.ty, Type::Num(..) | Type::Bool)
+                                        && match slot.declaration.ty {
+                                            Type::Num(family, _) => Some(family) == join.family,
+                                            Type::Bool => join.family.is_none(),
+                                            _ => false,
+                                        }
+                                }),
+                            *site,
+                            "invalid joined binding identity or declaration",
+                        )?;
+                    }
+                    for (index, edge) in edges.iter_mut().enumerate() {
+                        let Some(edge) = edge else { continue };
+                        for slot in edge.slots.values() {
+                            if !frame.slots.contains_key(&slot.declaration.name.offset) {
+                                require(
+                                    slot.shared == 0 && !slot.exclusive
+                                        && (!slot.live || !matches!(slot.declaration.ty, Type::Resource(_) | Type::SecretSource(_))),
+                                    slot.declaration.name,
+                                    "branch-local resource leaves scope without a move or has an active loan",
+                                )?;
+                            }
+                        }
+                        edge.slots.retain(|id, _| frame.slots.contains_key(id));
+                        edge.names.clone_from(&frame.names);
+                        for join in joins {
+                            let slot = edge.slots.get_mut(&join.binding).ok_or_else(|| {
+                                site.error(
+                                    "Council semantic replay: joined binding is out of scope",
+                                )
+                            })?;
+                            require(
+                                slot.live
+                                    && slot.shared == 0
+                                    && !slot.exclusive
+                                    && Some(slot.version) == join.incoming[index],
+                                *site,
+                                "joined binding disagrees with its incoming version",
+                            )?;
+                            slot.version = join.version;
+                        }
+                        require(
+                            edge.slots.iter().all(|(id, slot)| {
+                                slot.version == frame.slots[id].version
+                                    || joins.iter().any(|join| {
+                                        join.binding == *id && join.version == slot.version
+                                    })
+                            }),
+                            *site,
+                            "continuing assignment has no joined value",
+                        )?;
+                    }
+                    let [yes, no] = edges;
+                    frame = match (yes, no) {
+                        (None, None) => return Ok(None),
+                        (Some(frame), None) | (None, Some(frame)) => frame,
+                        (Some(first), Some(second)) => {
+                            require(
+                                first.slots.iter().all(|(id, slot)| {
+                                    let other = &second.slots[id];
+                                    (slot.version, slot.live, slot.shared, slot.exclusive)
+                                        == (
+                                            other.version,
+                                            other.live,
+                                            other.shared,
+                                            other.exclusive,
+                                        )
+                                }),
+                                *site,
+                                "incompatible ownership or binding state at conditional join",
+                            )?;
+                            first
+                        }
+                    };
+                }
             }
         }
         match &body.exit {
+            End::Fallthrough { site, versions } => {
+                let expected: BTreeMap<_, _> = frame
+                    .slots
+                    .iter()
+                    .filter_map(|(&id, slot)| {
+                        (slot.declaration.writable
+                            && matches!(slot.declaration.ty, Type::Num(..) | Type::Bool))
+                        .then_some((id, slot.version))
+                    })
+                    .collect();
+                require(
+                    &expected == versions,
+                    *site,
+                    "fallthrough does not carry the current values",
+                )?;
+                Ok(Some(frame))
+            }
             End::Return { value, trusted } => {
                 let ty = self.term(value, c, &mut frame)?;
                 require(compatible(ty, c.result), value.site, "invalid return type")?;
@@ -413,8 +531,28 @@ impl<'a> Validator<'a, '_> {
                     }),
                     value.site,
                     "return leaves an owned resource or active loan",
-                )
+                )?;
+                Ok(None)
             }
+            branch => {
+                let edges = self.branch(branch, c, frame)?;
+                require(
+                    edges.iter().all(Option::is_none),
+                    c.name,
+                    "terminal conditional has a continuing arm",
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn branch(
+        &mut self,
+        branch: &End<'a>,
+        c: &Contract<'a>,
+        mut frame: Frame<'a>,
+    ) -> Result<[Option<Frame<'a>>; 2]> {
+        let mut edges = match branch {
             End::If {
                 local,
                 bound,
@@ -428,8 +566,7 @@ impl<'a> Validator<'a, '_> {
                     local.site,
                     "word guard is not public",
                 )?;
-                self.body(yes, c, frame.clone())?;
-                self.body(no, c, frame)
+                [self.body(yes, c, frame.clone())?, self.body(no, c, frame)?]
             }
             End::When { condition, yes, no } => {
                 let guard = self.term(condition, c, &mut frame)?;
@@ -438,8 +575,7 @@ impl<'a> Validator<'a, '_> {
                     condition.site,
                     "Boolean guard is not public",
                 )?;
-                self.body(yes, c, frame.clone())?;
-                self.body(no, c, frame)
+                [self.body(yes, c, frame.clone())?, self.body(no, c, frame)?]
             }
             End::Open {
                 site,
@@ -464,10 +600,21 @@ impl<'a> Validator<'a, '_> {
                 )?;
                 let mut opened = frame.clone();
                 self.bind(&mut opened, *result)?;
-                self.body(success, c, opened)?;
-                self.body(failure, c, frame)
+                [
+                    self.body(success, c, opened)?,
+                    self.body(failure, c, frame)?,
+                ]
             }
+            _ => {
+                return Err(c
+                    .name
+                    .error("Council semantic replay: expected a conditional branch"))
+            }
+        };
+        if let Some(taken) = branch.literal_arm() {
+            edges[1 - taken] = None;
         }
+        Ok(edges)
     }
 
     fn term(
@@ -503,6 +650,7 @@ impl<'a> Validator<'a, '_> {
                 Type::Num(crate::check::native::NumFamily::Integer, None)
             }
             TermKind::Bool(_) => Type::Bool,
+            TermKind::Unit => Type::Unit,
             TermKind::Read(local) => read(frame, *local)?,
             TermKind::Borrow(..) => {
                 return Err(term

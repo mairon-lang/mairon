@@ -57,7 +57,7 @@ impl Analysis<'_, '_> {
 
     fn expr(&self, expr: &Term<'_>) -> Origins {
         match &expr.kind {
-            TermKind::Literal(_) | TermKind::Bool(_) => Origins::default(),
+            TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Unit => Origins::default(),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => self.expr(arg),
             TermKind::Read(local) | TermKind::Borrow(local, _) => self.local(*local),
             TermKind::Acquire(arg) => Origins {
@@ -83,16 +83,36 @@ impl Analysis<'_, '_> {
     }
 
     fn block(&mut self, block: &Body<'_>) -> Origins {
+        let mut origins = Origins::default();
         for stmt in &block.statements {
             let (version, value) = match stmt {
                 Instruction::Bind(declaration, value) => (declaration.name.offset, value),
                 Instruction::Set(target, value) => (target.site.offset, value),
                 Instruction::Close { .. } => continue,
+                Instruction::Branch { branch, joins, .. } => {
+                    origins = origins.join(self.end(branch));
+                    for join in joins {
+                        let incoming = join
+                            .incoming
+                            .iter()
+                            .flatten()
+                            .fold(Origins::default(), |flow, version| {
+                                flow.join(self.locals[version])
+                            });
+                        self.locals.insert(join.version, incoming);
+                    }
+                    continue;
+                }
             };
             let flow = self.expr(value);
             self.locals.insert(version, flow);
         }
-        match &block.exit {
+        origins.join(self.end(&block.exit))
+    }
+
+    fn end(&mut self, exit: &End<'_>) -> Origins {
+        match exit {
+            End::Fallthrough { .. } => Origins::default(),
             End::Return { value, trusted } => {
                 let mut flow = self.expr(value);
                 flow.assumption |= trusted.is_some();

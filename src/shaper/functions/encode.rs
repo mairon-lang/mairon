@@ -8,6 +8,7 @@
 //! - Linux x86-64 (System V AMD64 ABI): params in RDI, RSI, RDX, RCX, R8, R9,
 //!   then stack; RSP 16-byte aligned before CALL.
 use super::*;
+use std::collections::{BTreeSet, HashMap};
 
 pub(crate) const MAX_CODE_SIZE: usize = 4096;
 
@@ -94,7 +95,11 @@ impl Function {
         for b in &self.blocks {
             for (_, op) in &b.instructions {
                 if let Op::Call(_, args) = op {
-                    max = Some(max.map_or(args.len(), |m| m.max(args.len())));
+                    let physical = args
+                        .iter()
+                        .filter(|r| self.reg_info[r.0].ty != ValueType::Unit)
+                        .count();
+                    max = Some(max.map_or(physical, |m| m.max(physical)));
                 }
             }
         }
@@ -131,8 +136,11 @@ impl Functions {
                 epilogue_jumps: Vec::new(),
                 call_patches: &mut call_patches,
                 budget: 4096,
+                block_offsets: HashMap::new(),
+                pending: BTreeSet::new(),
+                join_patches: Vec::new(),
             };
-            emitter.emit_function(f, params.len())?;
+            emitter.emit_function(f, params)?;
             let size = code.len() - start;
             let offset_u32 = u32::try_from(start)
                 .map_err(|_| EncodeError::invalid("invalid function offset"))?;
@@ -145,7 +153,7 @@ impl Functions {
                 size: size_u32,
                 frame_size,
                 param_reps: params.iter().map(|&(_, _, r)| r).collect(),
-                return_rep: f.result_rep,
+                return_rep: f.result_type.int_rep(),
             });
         }
 
@@ -180,24 +188,35 @@ struct FunctionEmitter<'a> {
     epilogue_jumps: Vec<usize>,
     call_patches: &'a mut Vec<(usize, usize)>,
     budget: usize,
+    block_offsets: HashMap<usize, usize>,
+    pending: BTreeSet<usize>,
+    join_patches: Vec<(usize, usize)>,
 }
 
 impl FunctionEmitter<'_> {
-    fn emit_function(&mut self, f: &Function, param_count: usize) -> Result<(), EncodeError> {
+    fn emit_function(
+        &mut self,
+        f: &Function,
+        params: &[(usize, Signature, Option<IntRep>)],
+    ) -> Result<(), EncodeError> {
         if self.layout.frame_size > 0 {
             self.emit_sub_rsp(self.layout.frame_size);
             self.code.extend([0xc6, 0x04, 0x24, 0x00]); // ProbeFrame
         }
         let param_regs = abi_param_regs(self.layout.abi);
-        for i in 0..param_count {
-            let dst = self.local_offset(Reg(i))?;
-            let rep = self.local_rep(Reg(i))?;
-            if let Some(&reg) = param_regs.get(i) {
+        let value_params = params
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, sig, _))| *sig != Signature::Unit);
+        for (physical, (slot, _)) in value_params.enumerate() {
+            let dst = self.local_offset(Reg(slot))?;
+            let rep = self.local_rep(Reg(slot))?;
+            if let Some(&reg) = param_regs.get(physical) {
                 self.emit_store_rep(reg, rep, dst);
             } else {
                 let src = self
                     .layout
-                    .stack_param_offset(i)
+                    .stack_param_offset(physical)
                     .ok_or_else(|| EncodeError::invalid("missing ABI stack parameter slot"))?;
                 self.emit_load_rep(REG_RAX, IntRep::U64, src);
                 self.emit_store_rep(REG_RAX, rep, dst);
@@ -205,6 +224,21 @@ impl FunctionEmitter<'_> {
         }
         // Emit CFG starting at entry block.
         self.emit_block(f, f.entry, 0)?;
+        while let Some(block) = self.pending.pop_last() {
+            self.emit_block(f, block, 0)?;
+        }
+        for (patch, block) in self.join_patches.drain(..) {
+            let target = self
+                .block_offsets
+                .get(&block)
+                .copied()
+                .ok_or_else(|| EncodeError::invalid("missing emitted continuation"))?;
+            let dist = target
+                .checked_sub(patch + 4)
+                .and_then(|distance| i32::try_from(distance).ok())
+                .ok_or_else(|| EncodeError::invalid("invalid continuation branch patch"))?;
+            self.code[patch..patch + 4].copy_from_slice(&dist.to_le_bytes());
+        }
         // Patch all returns to the shared epilogue.
         let epilogue = self.code.len();
         for patch_at in std::mem::take(&mut self.epilogue_jumps) {
@@ -242,6 +276,13 @@ impl FunctionEmitter<'_> {
         block_idx: usize,
         depth: usize,
     ) -> Result<(), EncodeError> {
+        if self
+            .block_offsets
+            .insert(block_idx, self.code.len())
+            .is_some()
+        {
+            return Err(EncodeError::invalid("duplicate native basic block"));
+        }
         self.budget = self
             .budget
             .checked_sub(1)
@@ -262,6 +303,17 @@ impl FunctionEmitter<'_> {
                 return Err(EncodeError::code_capacity());
             }
             match op {
+                Op::Unit => continue,
+                Op::Copy(source) => {
+                    if f.reg_info[source.0].ty == ValueType::Unit {
+                        continue;
+                    }
+                    self.emit_load_rep(
+                        REG_RAX,
+                        self.local_rep(*source)?,
+                        self.local_offset(*source)?,
+                    );
+                }
                 Op::Constant(imm) => {
                     let v = imm.value();
                     if v >= 0 && v <= i128::from(u32::MAX) {
@@ -366,6 +418,11 @@ impl FunctionEmitter<'_> {
                         .extend([0x48, 0x39, 0xc8, 0x0f, cc, 0xc0, 0x0f, 0xb6, 0xc0]);
                 }
                 Op::Call(callee_id, args) => {
+                    let args: Vec<Reg> = args
+                        .iter()
+                        .copied()
+                        .filter(|r| f.reg_info[r.0].ty != ValueType::Unit)
+                        .collect();
                     let param_regs = abi_param_regs(self.layout.abi);
                     // First store stack arguments (using EAX as scratch before loading reg args).
                     for (i, arg) in args.iter().enumerate().skip(param_regs.len()) {
@@ -390,18 +447,29 @@ impl FunctionEmitter<'_> {
                     self.call_patches.push((patch_at, *callee_id));
                 }
             }
-            let dst = self.local_offset(*dest)?;
-            let rep = self.local_rep(*dest)?;
-            self.emit_store_rep(REG_RAX, rep, dst);
+            if f.reg_info[dest.0].ty != ValueType::Unit {
+                let dst = self.local_offset(*dest)?;
+                let rep = self.local_rep(*dest)?;
+                self.emit_store_rep(REG_RAX, rep, dst);
+            }
         }
         match b.end {
+            End::Jump(target) => {
+                self.code.push(0xe9);
+                let patch = self.code.len();
+                self.code.extend([0; 4]);
+                self.pending.insert(target);
+                self.join_patches.push((patch, target));
+            }
             End::DestroyInputAndReturn(_) => {
                 return Err(EncodeError::invalid(
                     "protected terminator reached public encoding",
                 ))
             }
             End::Return(r) => {
-                self.emit_load_rep(REG_RAX, self.local_rep(r)?, self.local_offset(r)?);
+                if f.result_type != ValueType::Unit {
+                    self.emit_load_rep(REG_RAX, self.local_rep(r)?, self.local_offset(r)?);
+                }
                 self.code.push(0xe9);
                 let at = self.code.len();
                 self.code.extend([0; 4]);

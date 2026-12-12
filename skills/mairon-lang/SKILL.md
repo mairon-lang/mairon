@@ -7,7 +7,7 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 Mairon's ordinary whole-number types are `natural` (nonnegative mathematical integers) and `integer` (signed mathematical integers, including negative values). Neither has a fixed machine width; public fixed-width types such as `u16` or `i64` do not exist. Express meaningful mathematical bounds in `where` clauses (joined with `&&`). Every executable whole-number parameter requires finite mathematical bounds, while return bounds and intermediate widths are inferred automatically. Shaper infers compact 8/16/32/64-bit signed or unsigned native representations and widens intermediates automatically when needed. Mixed arithmetic between `natural` and `integer` is rejected; nonnegative literals adapt to their expected family while negative literals belong to `integer`. Division (`/`) and remainder (`%`) use Euclidean semantics (`a = b * q + r`, `0 <= r < abs(b)`).
 
-Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons, negation, arithmetic, and both conditional arms. A public entry `main()` takes no arguments, returns a bounded `natural` or `integer` (fitting 64-bit native representation), and prints that value as a decimal line. A `closed-public-machine-verified` receipt covers the closed entry and universal symbolic validation of every compiled x86-64 native function (with real `CALL`/`RET` and Microsoft x64 / System V AMD64 ABI frames) across all permitted inputs. Standalone replay also checks recorded parameter and return refinements, inferred representations, and Euclidean arithmetic for all permitted inputs. Direct guards such as `if n != 0` can establish a safe divisor. Use `forge verify <executable> --source main.mai` to check supported public source projects against artifact evidence.
+Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons, negation, arithmetic, and conditional continuations. A public entry `main()` takes no arguments. A bounded `natural` or `integer` result prints as a decimal line. A `unit` entry completes without output. A `closed-public-machine-verified` receipt covers the closed entry and universal symbolic validation of each compiled x86-64 native function across all permitted inputs. Standalone replay checks recorded parameter and return refinements, inferred representations, and Euclidean arithmetic. Direct guards such as `if n != 0` can establish a safe divisor. Use `forge verify <executable> --source main.mai` to check supported public source projects against artifact evidence.
 
 Use single quotes to escape a keyword as a name, such as `'shadow'` or `'set'`. `myself` and `itself` are reserved even when quoted. `to` and `at` also work as ordinary names.
 
@@ -18,12 +18,14 @@ type Percentage = natural where itself <= 100
 function main() -> natural {
     start progress: Percentage at 80
     bind previous: natural to progress
-    set progress to progress + 10
+    if progress < 90 {
+        set progress to progress + 10
+    }
     return progress - previous
 }
 ```
 
-Use `set` only with available mutable public whole numbers or Booleans. Resource handles and protected values retain their ownership and confidentiality rules. Each terminal branch has its own state. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
+Use `set` with available mutable public whole numbers or Booleans. Each branch has its own state and lexical scope. Forge checks the state from each continuing arm before subsequent statements. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
 
 Wrap a public `natural`, `integer`, or `bool` with `Unseen(value)`. A comparison with either operand protected yields `Unseen<bool>`. Keep the result protected. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations. `UnseenSource<T>` requires a named `natural` refinement admitting the complete `0..=65535` domain with no excluded values, and `UnseenSource.read(input)` preserves that domain in the resulting `Unseen<T>`.
 
@@ -77,7 +79,21 @@ function divide_or_zero(amount: Amount, divisor: Amount) -> natural {
 }
 ```
 
-Both arms must finish with a return or another complete conditional. Binding a resource moves it immediately. Each return path must transfer the remaining owner.
+Omit `else` when the false path should proceed directly to the next statement. Continuing arms can share a later `return`. Every reachable end of a function requires an explicit return. Binding a resource moves it immediately. Continuing arms must agree on the availability of resources that remain in scope. Each return path must transfer any remaining owner.
+
+Declare `-> unit` for a function whose result carries no information. Use bare `return` or return an ordinary call that produces unit. You can bind the result of a unit call using `bind`.
+
+```mairon
+function perform(enabled: bool) -> unit {
+    if enabled { return }
+    return
+}
+
+function main() -> unit {
+    bind completed to perform(false)
+    return
+}
+```
 
 Declare opaque handles with `linear resource`. Pass `show s` to a `show Socket` parameter for shared access during a call. Pass `lend s` to a `lend Socket` parameter for exclusive access. To lend an owned handle, first move it into a mutable local using `start`. A `lend` parameter can be reborrowed directly for a nested call. Passing a bare exclusive reference moves it. Each owned resource must still be transferred exactly once on each return path.
 

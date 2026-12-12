@@ -1,5 +1,6 @@
 use super::*;
 use native::{Arithmetic, CallKind, Comparison};
+use std::{cell::Cell, collections::BTreeMap};
 
 /// Resolved program. Only the source checker can promote it to a VerifiedProject.
 pub(crate) struct TypedProject<'a> {
@@ -60,10 +61,30 @@ pub(crate) struct Body<'a> {
 pub(crate) enum Instruction<'a> {
     Bind(BindingDecl<'a>, Term<'a>),
     Set(Local<'a>, Term<'a>),
-    Close { site: Token<'a>, handle: Local<'a> },
+    Close {
+        site: Token<'a>,
+        handle: Local<'a>,
+    },
+    Branch {
+        site: Token<'a>,
+        branch: Box<End<'a>>,
+        joins: Vec<Join>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Join {
+    pub binding: usize,
+    pub version: usize,
+    pub incoming: [Option<usize>; 2],
+    pub family: Option<native::NumFamily>,
 }
 
 pub(crate) enum End<'a> {
+    Fallthrough {
+        site: Token<'a>,
+        versions: BTreeMap<usize, usize>,
+    },
     Return {
         value: Term<'a>,
         trusted: Option<Token<'a>>,
@@ -89,6 +110,28 @@ pub(crate) enum End<'a> {
     },
 }
 
+impl<'a> End<'a> {
+    pub(crate) fn arms(&self) -> Option<[&Body<'a>; 2]> {
+        match self {
+            Self::If { yes, no, .. } | Self::When { yes, no, .. } => Some([yes, no]),
+            Self::Open {
+                success, failure, ..
+            } => Some([success, failure]),
+            Self::Return { .. } | Self::Fallthrough { .. } => None,
+        }
+    }
+
+    pub(crate) fn literal_arm(&self) -> Option<usize> {
+        match self {
+            Self::When { condition, .. } => match condition.kind {
+                TermKind::Bool(value) => Some(usize::from(!value)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Term<'a> {
     pub site: Token<'a>,
     pub ty: Type<'a>,
@@ -96,6 +139,7 @@ pub(crate) struct Term<'a> {
 }
 
 pub(crate) enum TermKind<'a> {
+    Unit,
     Literal(i128),
     Bool(bool),
     Negate(Box<Term<'a>>),
@@ -174,6 +218,7 @@ impl<'a> TypedProject<'a> {
             modules: &modules,
             indices: &indices,
             contracts: &contracts,
+            join_versions: Cell::new(crate::budget::SOURCE_BYTES + crate::budget::MODULES),
         };
         let mut bodies = Vec::new();
         for (f, contract) in programs.iter().flat_map(|p| &p.functions).zip(&contracts) {
@@ -264,8 +309,11 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
                     term(arg, caller, functions, sites);
                 }
             }
-            TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Read(_) | TermKind::Borrow(..) => {
-            }
+            TermKind::Literal(_)
+            | TermKind::Bool(_)
+            | TermKind::Unit
+            | TermKind::Read(_)
+            | TermKind::Borrow(..) => {}
         }
     }
     fn block(
@@ -275,11 +323,24 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
         sites: &mut HashMap<usize, (usize, usize)>,
     ) {
         for statement in &body.statements {
-            if let Instruction::Bind(_, value) | Instruction::Set(_, value) = statement {
-                term(value, caller, functions, sites);
+            match statement {
+                Instruction::Bind(_, value) | Instruction::Set(_, value) => {
+                    term(value, caller, functions, sites);
+                }
+                Instruction::Branch { branch, .. } => end(branch, caller, functions, sites),
+                Instruction::Close { .. } => {}
             }
         }
-        match &body.exit {
+        end(&body.exit, caller, functions, sites);
+    }
+    fn end(
+        exit: &End,
+        caller: usize,
+        functions: &[TypedFunction],
+        sites: &mut HashMap<usize, (usize, usize)>,
+    ) {
+        match exit {
+            End::Fallthrough { .. } => {}
             End::Return { value, .. } => term(value, caller, functions, sites),
             End::When { condition, yes, no } => {
                 term(condition, caller, functions, sites);
@@ -308,9 +369,20 @@ struct Resolver<'a, 'r> {
     modules: &'r [Module<'a>],
     indices: &'r HashMap<usize, usize>,
     contracts: &'r [Contract<'a>],
+    join_versions: Cell<usize>,
 }
 
 impl<'a> Resolver<'a, '_> {
+    fn scalar_versions(scope: &Scope<'_>) -> BTreeMap<usize, usize> {
+        scope
+            .values()
+            .filter_map(|(binding, version)| {
+                (binding.writable && matches!(binding.ty, Type::Num(..) | Type::Bool))
+                    .then_some((binding.name.offset, *version))
+            })
+            .collect()
+    }
+
     fn binding_value(site: Token<'_>, value: &Term<'_>, ty: Type<'_>) -> Result<(), Diagnostic> {
         if let Some(reason) = value.ty.base_mismatch(ty) {
             return Err(site.property(
@@ -416,12 +488,89 @@ impl<'a> Resolver<'a, '_> {
                         handle,
                     }
                 }
+                Statement::Branch { site, branch } => {
+                    let branch = self.exit(function, branch, &scope)?;
+                    let arms = branch.arms().ok_or_else(|| site.error("expected a conditional branch"))?;
+                    let mut joins = Vec::new();
+                    let mut visible: Vec<_> = scope.values().filter(|(binding, _)| {
+                        binding.writable && matches!(binding.ty, Type::Num(..) | Type::Bool)
+                    }).collect();
+                    visible.sort_unstable_by_key(|(binding, _)| binding.name.offset);
+                    for &(declaration, previous) in visible {
+                        let binding = declaration.name.offset;
+                        let incoming = arms.map(|arm| match &arm.exit {
+                            End::Fallthrough { versions, .. } => versions.get(&binding).copied(),
+                            _ => None,
+                        });
+                        if incoming.iter().flatten().any(|&version| version != previous) {
+                            let version = self.join_versions.get();
+                            if version >= crate::budget::SOURCE_BYTES + crate::budget::MODULES + crate::budget::TOKENS {
+                                return Err(site.property("F1502", "resource-limit", "joined value budget exhausted"));
+                            }
+                            self.join_versions.set(version + 1);
+                            joins.push(Join {
+                                binding,
+                                version,
+                                incoming,
+                                family: declaration.ty.num_family(),
+                            });
+                        }
+                    }
+                    for (declaration, version) in scope.values_mut() {
+                        if let Ok(index) = joins.binary_search_by_key(&declaration.name.offset, |join| join.binding) {
+                            *version = joins[index].version;
+                        }
+                    }
+                    Instruction::Branch {
+                        site: *site,
+                        branch: Box::new(branch),
+                        joins,
+                    }
+                }
+                Statement::While { site, condition, .. } => {
+                    let condition = self.expr(function.module, condition, &scope, None)?;
+                    Self::public_guard(&condition)?;
+                    return Err(site.error("while requires independent inductive verification, which this Forge build does not provide"));
+                }
             });
         }
-        let exit = match &body.exit {
+        let exit = self.exit(function, &body.exit, &scope)?;
+        Ok(Body { statements, exit })
+    }
+
+    fn exit(
+        &self,
+        function: &Contract<'a>,
+        exit: &Exit<'a>,
+        scope: &Scope<'a>,
+    ) -> Result<End<'a>, Diagnostic> {
+        Ok(match exit {
+            Exit::Fallthrough(site) => End::Fallthrough {
+                site: *site,
+                versions: Self::scalar_versions(scope),
+            },
+            Exit::ReturnUnit(site) => {
+                if !matches!(function.result, Type::Unit) {
+                    return Err(site.error("bare return requires a unit result type"));
+                }
+                End::Return {
+                    value: Term {
+                        site: *site,
+                        ty: Type::Unit,
+                        kind: TermKind::Unit,
+                    },
+                    trusted: None,
+                }
+            }
+            Exit::Break { site, header } | Exit::Continue { site, header } => {
+                if header.text != "while" || header.offset >= site.offset {
+                    return Err(site.error("invalid enclosing while for loop transfer"));
+                }
+                return Err(site.error("loop transfer requires independent inductive verification"));
+            }
             Exit::Return(value) | Exit::Shadow(_, value) => {
                 let value =
-                    self.expr(function.module, value, &scope, function.result.num_family())?;
+                    self.expr(function.module, value, scope, function.result.num_family())?;
                 if let Some(reason) = value.ty.base_mismatch(function.result) {
                     return Err(value.ty.contract_error(
                         value.site,
@@ -430,29 +579,19 @@ impl<'a> Resolver<'a, '_> {
                         function.result_spelling,
                     ));
                 }
-                let trusted = match body.exit {
-                    Exit::Shadow(site, _) => Some(site),
+                let trusted = match exit {
+                    Exit::Shadow(site, _) => Some(*site),
                     _ => None,
                 };
                 End::Return { value, trusted }
             }
             Exit::When { condition, yes, no } => {
-                let condition = self.expr(function.module, condition, &scope, None)?;
-                match condition.ty {
-                    Type::Bool => (),
-                    Type::SecretBool | Type::Secret(..) => {
-                        return Err(condition.site.property(
-                            "F1301",
-                            "confidentiality",
-                            "secret values cannot control a branch",
-                        ))
-                    }
-                    _ => return Err(condition.site.error("guard requires a public bool")),
-                }
+                let condition = self.expr(function.module, condition, scope, None)?;
+                Self::public_guard(&condition)?;
                 End::When {
                     condition,
                     yes: Box::new(self.block(function, yes, scope.clone())?),
-                    no: Box::new(self.block(function, no, scope)?),
+                    no: Box::new(self.block(function, no, scope.clone())?),
                 }
             }
             Exit::If {
@@ -463,7 +602,7 @@ impl<'a> Resolver<'a, '_> {
                 no,
             } => {
                 let comparison = Comparison::resolve(*op)?;
-                let local = Self::local(*name, &scope)?;
+                let local = Self::local(*name, scope)?;
                 match local.declaration.ty {
                     Type::Num(native::NumFamily::Natural, _) if *bound < 0 => {
                         return Err(op.error("cannot compare natural with a negative literal"))
@@ -483,7 +622,7 @@ impl<'a> Resolver<'a, '_> {
                     comparison,
                     bound: *bound,
                     yes: Box::new(self.block(function, yes, scope.clone())?),
-                    no: Box::new(self.block(function, no, scope)?),
+                    no: Box::new(self.block(function, no, scope.clone())?),
                 }
             }
             Exit::Open {
@@ -494,7 +633,7 @@ impl<'a> Resolver<'a, '_> {
                 failure,
                 ..
             } => {
-                let permit = Self::local(*permit, &scope)?;
+                let permit = Self::local(*permit, scope)?;
                 if !matches!(permit.declaration.ty, Type::Reference(r, BorrowKind::Shared) if r == FILE_READ)
                 {
                     return Err(permit.site.property(
@@ -516,11 +655,22 @@ impl<'a> Resolver<'a, '_> {
                     permit,
                     result,
                     success: Box::new(self.block(function, success, opened)?),
-                    failure: Box::new(self.block(function, failure, scope)?),
+                    failure: Box::new(self.block(function, failure, scope.clone())?),
                 }
             }
-        };
-        Ok(Body { statements, exit })
+        })
+    }
+
+    fn public_guard(condition: &Term<'_>) -> Result<(), Diagnostic> {
+        match condition.ty {
+            Type::Bool => Ok(()),
+            Type::SecretBool | Type::Secret(..) => Err(condition.site.property(
+                "F1301",
+                "confidentiality",
+                "secret values cannot control a branch",
+            )),
+            _ => Err(condition.site.error("guard requires a public bool")),
+        }
     }
 
     fn infer_family(

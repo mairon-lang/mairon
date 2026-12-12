@@ -89,7 +89,7 @@ fn scan(s: &str) -> Result<(&'static str, usize), &'static str> {
             "function" | "export" | "import" | "type" | "linear" | "resource" | "bundle"
             | "either" | "ability" | "grant" | "bind" | "start" | "set" | "show" | "lend"
             | "myself" | "itself" | "where" | "if" | "else" | "match" | "return" | "for" | "in"
-            | "while" | "true" | "false" | "shadow" => "keyword",
+            | "while" | "break" | "continue" | "true" | "false" | "shadow" => "keyword",
             _ => "identifier",
         };
         return Ok((kind, n));
@@ -162,7 +162,7 @@ mod tests {
     }
     #[test]
     fn keywords_and_escaped_identifiers_have_distinct_token_kinds() {
-        let keywords = "function export import type linear resource bundle either ability grant bind start set show lend myself itself where if else match return for in while true false shadow";
+        let keywords = "function export import type linear resource bundle either ability grant bind start set show lend myself itself where if else match return for in while break continue true false shadow";
         assert!(lex(keywords).unwrap().iter().all(|t| t.kind == "keyword"));
         let identifiers =
             "fn pub let mut struct enum trait impl self Self to at 'function' 'shadow' 'start'";

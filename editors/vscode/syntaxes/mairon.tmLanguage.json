@@ -68,7 +68,7 @@
     },
     {
       "name": "keyword.control.mairon",
-      "match": "\\b(?:if|else|match|return|for|in|while|where|shadow|import|set)\\b"
+      "match": "\\b(?:if|else|match|return|for|in|while|break|continue|where|shadow|import|set)\\b"
     },
     {
       "name": "storage.type.mairon",
@@ -76,7 +76,7 @@
     },
     {
       "name": "support.type.mairon",
-      "match": "\\b(?:natural|integer|bool|Unseen|UnseenSource|FileRead|FileHandle)\\b"
+      "match": "\\b(?:natural|integer|bool|unit|Unseen|UnseenSource|FileRead|FileHandle)\\b"
     },
     {
       "name": "support.class.mairon",

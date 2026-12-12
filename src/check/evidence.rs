@@ -63,6 +63,22 @@ fn source_sites(
                             expressions.push(value)
                         }
                         Statement::Close(..) => (),
+                        Statement::Branch { branch, .. } => {
+                            if let Exit::When { condition, .. } = branch.as_ref() {
+                                expressions.push(condition);
+                            }
+                            blocks.extend(
+                                branch
+                                    .arms()
+                                    .ok_or_else(|| f.name.error("invalid conditional syntax"))?,
+                            );
+                        }
+                        Statement::While {
+                            condition, body, ..
+                        } => {
+                            expressions.push(condition);
+                            blocks.push(body);
+                        }
                     }
                 }
                 match &block.exit {
@@ -75,6 +91,10 @@ fn source_sites(
                     Exit::Open {
                         success, failure, ..
                     } => blocks.extend([success.as_ref(), failure.as_ref()]),
+                    Exit::Fallthrough(_)
+                    | Exit::ReturnUnit(_)
+                    | Exit::Break { .. }
+                    | Exit::Continue { .. } => (),
                 }
             }
             while let Some(expr) = expressions.pop() {

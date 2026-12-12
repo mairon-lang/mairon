@@ -22,6 +22,21 @@ enum ContractSite {
     Return,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EntryResult {
+    Number(i128, IntRep),
+    Unit,
+}
+
+impl EntryResult {
+    pub(crate) fn number(self) -> Result<(i128, IntRep)> {
+        match self {
+            Self::Number(value, rep) => Ok((value, rep)),
+            Self::Unit => Err("expected an entry returning a whole number".into()),
+        }
+    }
+}
+
 /// Independently validated public semantic program decoded from untrusted bytes.
 /// Restricted construction: only `replay_program` may issue this value after
 /// canonical decoding, type/visibility/call-bound checks, universal domain
@@ -33,8 +48,8 @@ pub(crate) struct VerifiedPublicProgram {
     param_bounds: HashMap<(usize, usize), Bounds>,
     return_bounds: HashMap<usize, Bounds>,
     binding_types: HashMap<usize, Signature>,
-    result: i128,
-    result_rep: IntRep,
+    joined_bounds: HashMap<usize, Bounds>,
+    result: EntryResult,
     semantic_digest: [u8; 32],
 }
 
@@ -58,11 +73,12 @@ impl VerifiedPublicProgram {
     pub(crate) fn binding_types(&self) -> &HashMap<usize, Signature> {
         &self.binding_types
     }
-    pub(crate) fn result(&self) -> i128 {
-        self.result
+    #[cfg(test)]
+    pub(crate) fn joined_bounds(&self) -> &HashMap<usize, Bounds> {
+        &self.joined_bounds
     }
-    pub(crate) fn result_rep(&self) -> IntRep {
-        self.result_rep
+    pub(crate) fn result(&self) -> EntryResult {
+        self.result
     }
     pub(crate) fn semantic_digest(&self) -> &[u8; 32] {
         &self.semantic_digest
@@ -76,8 +92,8 @@ pub(crate) struct AdmittedProgram<'a> {
     param_bounds: HashMap<(usize, usize), Bounds>,
     return_bounds: HashMap<usize, Bounds>,
     binding_types: HashMap<usize, Signature>,
-    result: i128,
-    result_rep: IntRep,
+    joined_bounds: HashMap<usize, Bounds>,
+    result: EntryResult,
     semantic_digest: [u8; 32],
 }
 
@@ -97,11 +113,11 @@ impl<'a> AdmittedProgram<'a> {
     pub(crate) fn binding_types(&self) -> &HashMap<usize, Signature> {
         &self.binding_types
     }
-    pub(crate) fn result(&self) -> i128 {
-        self.result
+    pub(crate) fn joined_bounds(&self) -> &HashMap<usize, Bounds> {
+        &self.joined_bounds
     }
-    pub(crate) fn result_rep(&self) -> IntRep {
-        self.result_rep
+    pub(crate) fn result(&self) -> EntryResult {
+        self.result
     }
     pub(crate) fn semantic_digest(&self) -> &[u8; 32] {
         &self.semantic_digest
@@ -125,8 +141,8 @@ pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
         param_bounds: verified.param_bounds,
         return_bounds: verified.return_bounds,
         binding_types: verified.binding_types,
+        joined_bounds: verified.joined_bounds,
         result: verified.result,
-        result_rep: verified.result_rep,
         semantic_digest: verified.semantic_digest,
     })
 }
@@ -182,7 +198,7 @@ fn decode(bytes: &[u8]) -> Result<Subject> {
 
 #[cfg(test)]
 pub fn replay(bytes: &[u8]) -> Result<i128> {
-    Ok(replay_program(bytes)?.result)
+    Ok(replay_program(bytes)?.result.number()?.0)
 }
 
 pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
@@ -194,7 +210,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         return Err("duplicate public function".into());
     }
     let main = table.get(&entry).ok_or("missing public entry")?;
-    if main.module != 0 || !main.parameters.is_empty() || main.result.family().is_none() {
+    if main.module != 0 || !main.parameters.is_empty() || main.result == Signature::Bool {
         return Err("invalid closed public entry".into());
     }
     let mut declarations: HashSet<_> = table.keys().copied().collect();
@@ -217,7 +233,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
                 },
             );
         }
-        Structure {
+        let resumes = Structure {
             function: f,
             table: &table,
             calls: &mut calls,
@@ -226,6 +242,9 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
             binding_sites: &mut binding_sites,
         }
         .block(&f.body, &mut locals)?;
+        if resumes {
+            return Err("public function can reach its closing brace without returning".into());
+        }
         let mut targets = Vec::new();
         for (id, kind) in calls {
             let callee = table[&id];
@@ -306,19 +325,31 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         &mut steps,
         0,
     )?;
-    let result = value.number()?;
-    let main_bounds = verified_domains
-        .return_bounds
-        .get(&entry)
-        .copied()
-        .ok_or("missing verified main return bounds")?;
-    if !main_bounds.contains_value(result) {
-        return Err("closed entry result outside verified return bounds".into());
-    }
-    let result_rep =
-        IntRep::for_bounds(main_bounds).ok_or("main return bounds exceed 64-bit representation")?;
+    let result = match (value.ok_or("public entry fell through")?, main.result) {
+        (Value::Unit, Signature::Unit) => EntryResult::Unit,
+        (Value::Num(result), Signature::Num(_) | Signature::Refined(..)) => {
+            let main_bounds = verified_domains
+                .return_bounds
+                .get(&entry)
+                .copied()
+                .ok_or("missing verified main return bounds")?;
+            if !main_bounds.contains_value(result) {
+                return Err("closed entry result outside verified return bounds".into());
+            }
+            let rep = IntRep::for_bounds(main_bounds)
+                .ok_or("main return bounds exceed 64-bit representation")?;
+            EntryResult::Number(result, rep)
+        }
+        _ => return Err("closed entry result disagrees with its declared type".into()),
+    };
     let mut hash = Sha256::new();
-    hash.update(b"mairon-semantic-program-v2");
+    hash.update(if crate::check::native::uses_unit(&functions) {
+        b"mairon-semantic-program-v4"
+    } else if functions.iter().any(|f| f.body.has_continuations()) {
+        b"mairon-semantic-program-v3"
+    } else {
+        b"mairon-semantic-program-v2"
+    });
     hash.update(bytes);
     let semantic_digest: [u8; 32] = hash.finalize().into();
     Ok(VerifiedPublicProgram {
@@ -328,8 +359,8 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         param_bounds: verified_domains.param_bounds,
         return_bounds: verified_domains.return_bounds,
         binding_types,
+        joined_bounds: verified_domains.joined_bounds,
         result,
-        result_rep,
         semantic_digest,
     })
 }
@@ -398,7 +429,7 @@ type Scope = HashMap<usize, LocalVersion>;
 fn expr_hint(e: &Expr, locals: &Scope, table: &Table) -> Option<NumFamily> {
     match e {
         Expr::Constant(n) if *n < 0 => Some(NumFamily::Integer),
-        Expr::Constant(_) | Expr::Bool(_) | Expr::Compare(..) => None,
+        Expr::Constant(_) | Expr::Bool(_) | Expr::Unit | Expr::Compare(..) => None,
         Expr::Negate(_) => Some(NumFamily::Integer),
         Expr::Local(id) => locals.get(id).and_then(|v| v.ty.family()),
         Expr::Call(id, _, _) => table.get(id).and_then(|f| f.result.family()),
@@ -427,6 +458,7 @@ fn check_expr(
             }
         }
         Expr::Bool(_) => Scalar::Bool,
+        Expr::Unit => return Err("unit evidence requires an explicit bare return".into()),
         Expr::Negate(inner) => {
             if check_expr(inner, locals, table, calls, Some(NumFamily::Integer))?
                 != Scalar::Num(NumFamily::Integer)
@@ -467,7 +499,8 @@ fn check_expr(
         Expr::Compare(op, a, b) => {
             let hint = expr_hint(a, locals, table).or_else(|| expr_hint(b, locals, table));
             let ty = check_expr(a, locals, table, calls, hint)?;
-            if check_expr(b, locals, table, calls, hint)? != ty
+            if ty == Scalar::Unit
+                || check_expr(b, locals, table, calls, hint)? != ty
                 || (ty == Scalar::Bool && !matches!(op, Comparison::Equal | Comparison::Unequal))
             {
                 return Err("invalid public comparison".into());
@@ -487,8 +520,7 @@ struct Structure<'a, 'r> {
 }
 
 impl Structure<'_, '_> {
-    fn block(&mut self, b: &Block, locals: &mut Scope) -> Result<()> {
-        let mut changes = Vec::new();
+    fn block(&mut self, b: &Block, locals: &mut Scope) -> Result<bool> {
         let mut transitions = 0;
         for &(id, ref e) in &b.bindings {
             let transition = b.transitions.get(&id);
@@ -532,13 +564,16 @@ impl Structure<'_, '_> {
                     _ => match scalar {
                         Scalar::Num(family) => Signature::Num(family),
                         Scalar::Bool => Signature::Bool,
+                        Scalar::Unit => Signature::Unit,
                     },
                 }
             };
             if !self.declarations.insert(id) {
                 return Err("duplicate public value version identity".into());
             }
-            let old = previous.and_then(|previous| locals.remove_entry(&previous));
+            if let Some(previous) = previous {
+                locals.remove(&previous);
+            }
             locals.insert(
                 id,
                 LocalVersion {
@@ -546,7 +581,6 @@ impl Structure<'_, '_> {
                     writable_binding,
                 },
             );
-            changes.push((id, old));
             self.binding_types.insert(id, ty);
         }
         if transitions != b.transitions.len() {
@@ -554,43 +588,110 @@ impl Structure<'_, '_> {
         }
         let result = self.function.result;
         match &b.exit {
+            Exit::Resume => return Ok(true),
+            Exit::Join {
+                branch,
+                joins,
+                next,
+            } => {
+                let edges = self.branch(branch, locals)?;
+                if let Some(taken) = branch.terminating_literal_arm(joins, next) {
+                    if edges[taken].is_some() {
+                        return Err("unjustified unreachable public fallthrough".into());
+                    }
+                    return Ok(false);
+                }
+                if edges.iter().all(Option::is_none) {
+                    return Err("public join has no continuing predecessor".into());
+                }
+                let current = |scope: &Scope| -> HashMap<_, _> {
+                    scope
+                        .iter()
+                        .filter_map(|(&version, local)| {
+                            local.writable_binding.map(|binding| (binding, version))
+                        })
+                        .collect()
+                };
+                let incoming = edges.each_ref().map(|edge| edge.as_ref().map(current));
+                let outer = current(locals);
+                let mut count = 0;
+                for (&binding, &previous) in &outer {
+                    let versions = incoming
+                        .each_ref()
+                        .map(|edge| edge.as_ref().and_then(|edge| edge.get(&binding).copied()));
+                    if versions
+                        .iter()
+                        .flatten()
+                        .all(|&version| version == previous)
+                    {
+                        continue;
+                    }
+                    let join = joins
+                        .binary_search_by_key(&binding, |join| join.binding)
+                        .ok()
+                        .map(|index| &joins[index])
+                        .ok_or("public branch assignment lacks a joined version")?;
+                    if join.incoming != versions || !self.declarations.insert(join.version) {
+                        return Err("join disagrees with incoming public binding versions".into());
+                    }
+                    let local = locals
+                        .remove(&previous)
+                        .ok_or("missing joined public binding")?;
+                    self.binding_types.insert(join.version, local.ty);
+                    self.binding_sites
+                        .push((self.function.id, join.version, false, local.ty));
+                    locals.insert(join.version, local);
+                    count += 1;
+                }
+                if count != joins.len() {
+                    return Err("unexpected or redundant public joined value".into());
+                }
+                return self.block(next, locals);
+            }
             Exit::Return(e) => {
-                if check_expr(e, locals, self.table, self.calls, result.family())?
-                    != result.scalar()
-                {
+                let returned = if matches!(e, Expr::Unit) {
+                    Scalar::Unit
+                } else {
+                    check_expr(e, locals, self.table, self.calls, result.family())?
+                };
+                if returned != result.scalar() {
                     return Err("invalid public return type".into());
                 }
             }
-            Exit::If {
-                local,
-                bound,
-                yes,
-                no,
-                ..
-            } => {
-                match locals.get(local).map(|v| v.ty.scalar()) {
-                    Some(Scalar::Num(NumFamily::Natural)) if *bound < 0 => {
-                        return Err("negative bound in natural guard".into());
-                    }
-                    Some(Scalar::Num(_)) => (),
-                    _ => return Err("invalid public numeric guard".into()),
+            branch => {
+                if self.branch(branch, locals)?.iter().any(Option::is_some) {
+                    return Err("terminal public branch has a fallthrough".into());
                 }
-                self.block(yes, locals)?;
-                self.block(no, locals)?;
             }
-            Exit::When { condition, yes, no } => {
+        }
+        Ok(false)
+    }
+
+    fn branch(&mut self, branch: &Exit, locals: &Scope) -> Result<[Option<Scope>; 2]> {
+        let arms = branch.arms().ok_or("invalid public join condition")?;
+        match branch {
+            Exit::If { local, bound, .. } => match locals.get(local).map(|v| v.ty.scalar()) {
+                Some(Scalar::Num(NumFamily::Natural)) if *bound < 0 => {
+                    return Err("negative bound in natural guard".into());
+                }
+                Some(Scalar::Num(_)) => (),
+                _ => return Err("invalid public numeric guard".into()),
+            },
+            Exit::When { condition, .. } => {
                 if check_expr(condition, locals, self.table, self.calls, None)? != Scalar::Bool {
                     return Err("expected public Boolean guard".into());
                 }
-                self.block(yes, locals)?;
-                self.block(no, locals)?;
+            }
+            _ => return Err("expected a public conditional branch".into()),
+        }
+        let mut edges = [None, None];
+        for (index, arm) in arms.into_iter().enumerate() {
+            let mut arm_scope = locals.clone();
+            if self.block(arm, &mut arm_scope)? {
+                edges[index] = Some(arm_scope);
             }
         }
-        for (id, old) in changes.into_iter().rev() {
-            locals.remove(&id);
-            locals.extend(old);
-        }
-        Ok(())
+        Ok(edges)
     }
 }
 
@@ -598,6 +699,7 @@ impl Structure<'_, '_> {
 enum Value {
     Num(i128),
     Bool(bool),
+    Unit,
 }
 impl Value {
     fn number(self) -> Result<i128> {
@@ -678,6 +780,7 @@ fn run_expr(
     Ok(match e {
         Expr::Constant(v) => Value::Num(*v),
         Expr::Bool(v) => Value::Bool(*v),
+        Expr::Unit => Value::Unit,
         Expr::Negate(inner) => {
             let v = run_expr(inner, locals, table, obligations, steps, depth + 1)?.number()?;
             Value::Num(eval_negate(v).ok_or("undefined public negation")?)
@@ -694,6 +797,7 @@ fn run_expr(
             Value::Bool(match a {
                 Value::Num(x) => compare(*op, x, b.number()?),
                 Value::Bool(x) => compare(*op, x, b.boolean()?),
+                Value::Unit => return Err("unit is not a comparable operand".into()),
             })
         }
         Expr::Call(id, _, args) => {
@@ -723,7 +827,7 @@ fn run_expr(
                 depth + 1,
             )?;
             check_value(
-                result,
+                result.ok_or("call reached public function fallthrough")?,
                 f.id,
                 ContractSite::Return,
                 obligations,
@@ -741,7 +845,7 @@ fn run_block(
     obligations: &Obligations,
     steps: &mut usize,
     depth: usize,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
     loop {
         charge(steps, depth)?;
         for (id, e) in &b.bindings {
@@ -757,33 +861,61 @@ fn run_block(
             locals.insert(*id, value);
         }
         b = match &b.exit {
-            Exit::Return(e) => return run_expr(e, locals, table, obligations, steps, depth + 1),
-            Exit::When { condition, yes, no } => {
-                if run_expr(condition, locals, table, obligations, steps, depth + 1)?.boolean()? {
-                    yes
-                } else {
-                    no
-                }
+            Exit::Return(e) => {
+                return run_expr(e, locals, table, obligations, steps, depth + 1).map(Some)
             }
-            Exit::If {
-                local,
-                comparison,
-                bound,
-                yes,
-                no,
+            Exit::Resume => return Ok(None),
+            Exit::Join {
+                branch,
+                joins,
+                next,
             } => {
-                if compare(
-                    *comparison,
-                    locals.get(local).ok_or("missing guard")?.number()?,
-                    *bound,
-                ) {
-                    yes
-                } else {
-                    no
+                let (index, arm) = run_branch(branch, locals, table, obligations, steps, depth)?;
+                if let Some(value) =
+                    run_block(arm, function, locals, table, obligations, steps, depth + 1)?
+                {
+                    return Ok(Some(value));
                 }
+                for join in joins {
+                    let value = join.incoming[index]
+                        .and_then(|version| locals.get(&version))
+                        .copied()
+                        .ok_or("missing public join input")?;
+                    locals.insert(join.version, value);
+                }
+                next
             }
+            branch => run_branch(branch, locals, table, obligations, steps, depth)?.1,
         }
     }
+}
+
+fn run_branch<'a>(
+    branch: &'a Exit,
+    locals: &HashMap<usize, Value>,
+    table: &Table,
+    obligations: &Obligations,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<(usize, &'a Block)> {
+    let taken = match branch {
+        Exit::When { condition, .. } => {
+            run_expr(condition, locals, table, obligations, steps, depth + 1)?.boolean()?
+        }
+        Exit::If {
+            local,
+            comparison,
+            bound,
+            ..
+        } => compare(
+            *comparison,
+            locals.get(local).ok_or("missing guard")?.number()?,
+            *bound,
+        ),
+        _ => return Err("expected a public conditional branch".into()),
+    };
+    let index = usize::from(!taken);
+    Ok((index, branch.arms().ok_or("missing branch arms")?[index]))
 }
 
 #[cfg(test)]

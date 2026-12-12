@@ -120,6 +120,7 @@ fn type_matches(ty: Type<'_>, source: SignatureType<'_>) -> bool {
         (Type::Num(family, None), None, None) => name == family.name(),
         (Type::Num(_, Some(r)), None, None) => r.name.text == name,
         (Type::Bool, None, None) => name == "bool",
+        (Type::Unit, None, None) => name == "unit",
         (Type::Secret(family, None), None, Some(inner)) => {
             name == "Unseen" && inner == family.name()
         }
@@ -180,10 +181,37 @@ impl SourceMatch<'_, '_> {
                 }
                 (Instruction::Close { site, handle }, Statement::Close(disk, name))
                     if site == disk && local_matches(*handle, *name) => {}
+                (
+                    Instruction::Branch { site, branch, .. },
+                    Statement::Branch {
+                        site: expected,
+                        branch: expected_branch,
+                    },
+                ) if site == expected => self.exit(branch, expected_branch, module, function)?,
                 _ => return require(false, function, "statement differs from admitted source"),
             }
         }
-        let (yes, no) = match (&ir.exit, &source.exit) {
+        self.exit(&ir.exit, &source.exit, module, function)
+    }
+
+    fn exit(
+        &mut self,
+        ir: &End<'_>,
+        source: &Exit<'_>,
+        module: usize,
+        function: Token<'_>,
+    ) -> Result<()> {
+        let (yes, no) = match (ir, source) {
+            (
+                End::Return {
+                    value,
+                    trusted: None,
+                },
+                Exit::ReturnUnit(site),
+            ) if value.site == *site && matches!(value.kind, TermKind::Unit) => return Ok(()),
+            (End::Fallthrough { site, .. }, Exit::Fallthrough(expected)) if site == expected => {
+                return Ok(());
+            }
             (
                 End::Return {
                     value,

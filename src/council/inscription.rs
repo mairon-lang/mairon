@@ -1,5 +1,6 @@
-// Fixed-size, little-endian v8/v9 public envelope (32-byte header + 32-byte SHA-256).
+// Fixed-size, little-endian public envelope (32-byte header + 32-byte SHA-256).
 // Hosted Rule 4 retains its 24-byte header + 32-byte SHA-256 envelope.
+use super::public::EntryResult;
 use crate::check::native::IntRep;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -75,30 +76,62 @@ pub fn read(reader: impl Read) -> Result<Vec<u8>, String> {
     Ok(image)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublicFormat {
+    Entry,
+    Bindings,
+    Continuations,
+    Unit,
+}
+
+impl PublicFormat {
+    const fn bytes(self) -> [u8; 3] {
+        match self {
+            Self::Entry => [8, 2, 2],
+            Self::Bindings => [9, 3, 2],
+            Self::Continuations => [10, 4, 2],
+            Self::Unit => [11, 5, 2],
+        }
+    }
+
+    pub(crate) fn of(functions: &[crate::check::native::Function]) -> Self {
+        if crate::check::native::uses_unit(functions) {
+            Self::Unit
+        } else if functions.iter().any(|f| f.body.has_continuations()) {
+            Self::Continuations
+        } else if functions.iter().any(|f| f.body.has_transitions()) {
+            Self::Bindings
+        } else {
+            Self::Entry
+        }
+    }
+}
+
 pub fn append(
     file: &mut std::fs::File,
-    word: &super::CheckedWord,
+    result: EntryResult,
     proof: &[u8],
     rule: Rule,
-    has_binding_transitions: bool,
+    format: PublicFormat,
 ) -> Result<(), String> {
     let image = read(&mut *file)?;
     let base = image.len().next_multiple_of(PAGE);
     if base + FOOTER + proof.len() > MAX_SIZE {
         return Err("inscribed image exceeds validation limit".into());
     }
-    rule.check_image(&image, cfg!(windows), word.value(), word.rep(), proof)?;
+    rule.check_image(&image, cfg!(windows), result, proof)?;
     let mut header = [0; HEADER];
     header[..8].copy_from_slice(MAGIC);
-    header[8..11].copy_from_slice(if has_binding_transitions {
-        &[9, 3, 2]
-    } else {
-        &[8, 2, 2]
-    });
+    header[8..11].copy_from_slice(&format.bytes());
     header[11..14].copy_from_slice(&[rule as u8, if cfg!(windows) { 1 } else { 2 }, 2]);
-    header[14] = u8::from(word.rep().signed());
-    header[15] = encode_rep(word.rep());
-    header[16..24].copy_from_slice(&encode_result_bits(word.value(), word.rep())?);
+    match result {
+        EntryResult::Number(value, rep) => {
+            header[14] = u8::from(rep.signed());
+            header[15] = encode_rep(rep);
+            header[16..24].copy_from_slice(&encode_result_bits(value, rep)?);
+        }
+        EntryResult::Unit => header[15] = 0xff,
+    }
     header[24..32].copy_from_slice(&(image.len() as u64).to_le_bytes());
     let padding = &[0; PAGE][..base - image.len()];
     let mut hash = Sha256::new();
@@ -177,17 +210,13 @@ impl Rule {
         self,
         image: &[u8],
         windows: bool,
-        value: i128,
-        rep: IntRep,
+        result: EntryResult,
         proof: &[u8],
     ) -> Result<(), String> {
         if self == Self::Machine {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            if verified.result() != value
-                || verified.result_rep() != rep
-                || verified.semantic_digest() != parsed.semantic_digest
-            {
+            if verified.result() != result || verified.semantic_digest() != parsed.semantic_digest {
                 return Err("machine Inscription semantic binding mismatch".into());
             }
             let (leaf, field) = if windows { (1024, 0x1b8) } else { (8192, 208) };
@@ -209,8 +238,13 @@ impl Rule {
                 &verified,
                 &parsed.layouts,
             )?;
-            return Self::check_extended_layout(image, windows, leaf, size, rep.signed());
+            let signed = match result {
+                EntryResult::Number(_, rep) => Some(rep.signed()),
+                EntryResult::Unit => None,
+            };
+            return Self::check_extended_layout(image, windows, leaf, size, signed);
         }
+        let (value, rep) = result.number()?;
         if self != Self::NativeAdd {
             let leaf = if windows { 1024 } else { 8192 };
             let expected_code = crate::shaper::load_public_result(value, rep);
@@ -221,7 +255,7 @@ impl Rule {
             {
                 return Err("literal leaf disagrees with Inscription".into());
             }
-            return Self::check_extended_layout(image, windows, leaf, size, rep.signed());
+            return Self::check_extended_layout(image, windows, leaf, size, Some(rep.signed()));
         }
         let [0, lo, hi, tail @ ..] = proof else {
             return Err("invalid addition prefix".into());
@@ -255,14 +289,14 @@ impl Rule {
         if i128::from(result) != value {
             return Err("invalid addition result".into());
         }
-        Self::check_extended_layout(image, windows, leaf, size, false)
+        Self::check_extended_layout(image, windows, leaf, size, Some(false))
     }
     fn check_extended_layout(
         image: &[u8],
         windows: bool,
         leaf: usize,
         size: usize,
-        signed: bool,
+        signed: Option<bool>,
     ) -> Result<(), String> {
         let mut layout = image.to_vec();
         if windows {
@@ -303,8 +337,12 @@ impl Rule {
             }
             layout.truncate(leaf + 6);
         }
-        layout[leaf..leaf + 6].copy_from_slice(&[0xb8, 0, 0, 0, 0, 0xc3]);
-        super::literal::check(&layout, windows, 0, signed)
+        if let Some(signed) = signed {
+            layout[leaf..leaf + 6].copy_from_slice(&[0xb8, 0, 0, 0, 0, 0xc3]);
+            super::literal::check(&layout, windows, 0, signed)
+        } else {
+            super::literal::check_unit(&layout, windows)
+        }
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -320,9 +358,9 @@ impl Rule {
 pub struct Claim<'a> {
     pub rule: Rule,
     pub proof: &'a [u8],
-    pub value: i128,
-    pub rep: IntRep,
+    pub(crate) result: EntryResult,
     pub windows: bool,
+    pub(crate) format: PublicFormat,
 }
 
 pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
@@ -334,10 +372,18 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         .checked_sub(FOOTER)
         .ok_or("missing Inscription")?;
     let footer = &bytes[base..];
-    let has_binding_transitions = footer[8..11] == [9, 3, 2];
+    let format = [
+        PublicFormat::Entry,
+        PublicFormat::Bindings,
+        PublicFormat::Continuations,
+        PublicFormat::Unit,
+    ]
+    .into_iter()
+    .find(|format| footer[8..11] == format.bytes())
+    .ok_or("missing or unsupported public-entry Inscription")?;
     if &footer[..8] != MAGIC
-        || (!has_binding_transitions && footer[8..11] != [8, 2, 2])
-        || (has_binding_transitions && !matches!(footer[11], 3 | 6))
+        || (format == PublicFormat::Bindings && !matches!(footer[11], 3 | 6))
+        || (matches!(format, PublicFormat::Continuations | PublicFormat::Unit) && footer[11] != 6)
         || footer[13] != 2
     {
         return Err("missing or unsupported public-entry Inscription".into());
@@ -347,11 +393,21 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         2 => false,
         _ => return Err("unsupported Inscription target".into()),
     };
-    let rep = decode_rep(footer[15])?;
-    if footer[14] != u8::from(rep.signed()) {
-        return Err("Inscription signedness disagrees with representation".into());
-    }
-    let value = decode_result_bits(footer[16..24].try_into().unwrap(), rep)?;
+    let result = if footer[15] == 0xff {
+        if format != PublicFormat::Unit || footer[14] != 0 || footer[16..24] != [0; 8] {
+            return Err("invalid unit result record".into());
+        }
+        EntryResult::Unit
+    } else {
+        let rep = decode_rep(footer[15])?;
+        if footer[14] != u8::from(rep.signed()) {
+            return Err("Inscription signedness disagrees with representation".into());
+        }
+        EntryResult::Number(
+            decode_result_bits(footer[16..24].try_into().unwrap(), rep)?,
+            rep,
+        )
+    };
     let len = usize::try_from(u64::from_le_bytes(footer[24..32].try_into().unwrap()))
         .map_err(|_| "invalid Inscription image size")?;
     if len > base {
@@ -364,38 +420,25 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     let proof = &bytes[aligned..base];
     let rule = match footer[11] {
         1 if proof.is_empty() => Rule::Literal,
-        2 if !proof.is_empty() && i128::from(replay_expression(proof)?) == value => {
+        2 if !proof.is_empty() && i128::from(replay_expression(proof)?) == result.number()?.0 => {
             Rule::Arithmetic
         }
         6 => {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            if verified
-                .functions()
-                .iter()
-                .any(|f| f.body.has_transitions())
-                != has_binding_transitions
-            {
+            if PublicFormat::of(verified.functions()) != format {
                 return Err("public binding evidence disagrees with Inscription version".into());
             }
-            if verified.result() != value
-                || verified.result_rep() != rep
-                || verified.semantic_digest() != parsed.semantic_digest
-            {
+            if verified.result() != result || verified.semantic_digest() != parsed.semantic_digest {
                 return Err("public derivation disagrees with Inscription".into());
             }
             Rule::Machine
         }
-        5 if i128::from(replay_expression(proof)?) == value => Rule::NativeAdd,
+        5 if i128::from(replay_expression(proof)?) == result.number()?.0 => Rule::NativeAdd,
         3 => {
             let verified =
                 super::public::replay_program(proof.get(32..).ok_or("missing source binding")?)?;
-            if verified
-                .functions()
-                .iter()
-                .any(|f| f.body.has_transitions())
-                != has_binding_transitions
-            {
+            if PublicFormat::of(verified.functions()) != format {
                 return Err("public binding evidence disagrees with Inscription version".into());
             }
             if verified
@@ -407,7 +450,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
                     "public assignment evidence requires native machine correspondence".into(),
                 );
             }
-            if verified.result() != value || verified.result_rep() != rep {
+            if verified.result() != result {
                 return Err("public derivation disagrees with Inscription".into());
             }
             Rule::PublicProgram
@@ -420,13 +463,13 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     if Sha256::digest(&bytes[..base + HEADER])[..] != footer[HEADER..] {
         return Err("Inscription digest mismatch".into());
     }
-    rule.check_image(&bytes[..len], windows, value, rep, proof)?;
+    rule.check_image(&bytes[..len], windows, result, proof)?;
     Ok(Claim {
         rule,
-        value,
-        rep,
+        result,
         windows,
         proof,
+        format,
     })
 }
 
@@ -479,10 +522,15 @@ pub fn verify(
     let mut record = serde_json::json!({
         "outcome": format!("{}-verified", claim.rule.name()),
         "target": if claim.windows { "windows-x64" } else { "linux-x86-64" },
-        "result": claim.value,
-        "representation": claim.rep.name(),
         "artifact_sha256": format!("{:x}", Sha256::digest(&bytes))
     });
+    match claim.result {
+        EntryResult::Number(result, rep) => {
+            record["result"] = serde_json::json!(result);
+            record["representation"] = rep.name().into();
+        }
+        EntryResult::Unit => record["result_type"] = "unit".into(),
+    }
     record["effect_scope"] = "closed-public-computation".into();
     if claim.rule == Rule::Machine {
         let parsed = parse_machine_proof(claim.proof)?;
@@ -499,13 +547,28 @@ pub fn verify(
         .into();
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
-        record["function_correspondence"] = "universal-symbolic-v1".into();
+        record["function_correspondence"] = if matches!(
+            claim.format,
+            PublicFormat::Continuations | PublicFormat::Unit
+        ) {
+            "universal-symbolic-v2"
+        } else {
+            "universal-symbolic-v1"
+        }
+        .into();
         record["verification_coverage"] = serde_json::json!({
             "semantic_contracts": "independent-replay",
             "machine_correspondence": "universal-symbolic-per-function",
             "closed_entry_result": "independent-replay",
             "source_correspondence": false
         });
+        if claim.result == EntryResult::Unit {
+            record["verification_coverage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("closed_entry_result");
+            record["verification_coverage"]["unit_completion"] = "independent-replay".into();
+        }
         record["trusted_assumptions"] = serde_json::json!([
             "council-implementation",
             "host-os-loader",
@@ -551,6 +614,7 @@ pub fn verify(
 
 fn match_source(program: &crate::parser::Program, claim: &Claim) -> Result<(), String> {
     use crate::parser::{Exit, Expression};
+    let (result, _) = claim.result.number()?;
     let [main] = program.functions.as_slice() else {
         return Err("source replay requires one main function".into());
     };
@@ -584,7 +648,7 @@ fn match_source(program: &crate::parser::Program, claim: &Claim) -> Result<(), S
             },
             _ => return Err("source expression disagrees with literal evidence".into()),
         };
-        if val != claim.value {
+        if val != result {
             return Err("source expression disagrees with executable evidence".into());
         }
         return Ok(());
@@ -623,7 +687,7 @@ fn match_source(program: &crate::parser::Program, claim: &Claim) -> Result<(), S
         Rule::NativeAdd | Rule::Arithmetic => tape == claim.proof,
         Rule::PublicProgram | Rule::Machine => false,
     };
-    if !matches || i128::from(replay_expression(&tape)?) != claim.value {
+    if !matches || i128::from(replay_expression(&tape)?) != result {
         return Err("source expression disagrees with executable evidence".into());
     }
     Ok(())
@@ -707,7 +771,60 @@ pub(crate) fn replay_expression(mut proof: &[u8]) -> Result<u16, String> {
 }
 
 #[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn unit_uses_no_value_slots_and_its_startup_is_independently_checked() {
+        let text = "
+            function empty() -> unit { return }
+            function forward(value: unit) -> unit { return value }
+            function main() -> unit { return forward(empty()) }
+        ";
+        let programs =
+            [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
+        let imports = [std::collections::HashMap::new()];
+        let project =
+            crate::project::AdmittedProject::untrusted_fixture(&programs, &imports).unwrap();
+        let verified = crate::check::check(&project).unwrap();
+        let native = verified.native().unwrap();
+        let admitted = super::super::public::admit(&native).unwrap();
+        let ir = crate::shaper::Functions::lower(&admitted).unwrap();
+        assert_eq!(admitted.result(), EntryResult::Unit);
+        assert_eq!(ir.closed_result().unwrap(), None);
+        for windows in [false, true] {
+            let module = ir.compile(windows).unwrap();
+            for f in &module.functions[1..] {
+                assert_eq!(f.frame_size, 0);
+                assert_eq!(f.return_rep, None);
+                let at = f.offset as usize;
+                assert_eq!(
+                    &module.code[at..at + f.size as usize],
+                    &[0xe9, 0, 0, 0, 0, 0xc3]
+                );
+            }
+            let proof = encode_machine_proof(
+                native.source_digest(),
+                admitted.semantic_digest(),
+                &module.functions,
+                admitted.subject(),
+            )
+            .unwrap();
+            let image = crate::shaper::image::unit_leaf(&module.code, windows);
+            assert!(Rule::Machine
+                .check_image(&image, windows, EntryResult::Unit, &proof)
+                .is_ok());
+            let numeric_stub = crate::shaper::image::public_leaf(&module.code, false, windows);
+            assert!(Rule::Machine
+                .check_image(&numeric_stub, windows, EntryResult::Unit, &proof)
+                .is_err());
+        }
+    }
+}
+
+#[cfg(test)]
 mod addition_tests {
+    use super::EntryResult;
     use super::{IntRep, Rule};
 
     #[test]
@@ -720,19 +837,34 @@ mod addition_tests {
                 proof.extend([0, 1, 0, 1]);
             }
             assert!(Rule::NativeAdd
-                .check_image(&image, windows, 103, IntRep::U8, &proof)
+                .check_image(
+                    &image,
+                    windows,
+                    EntryResult::Number(103, IntRep::U8),
+                    &proof
+                )
                 .is_ok());
             // Same sum and extent, different first two ADD operands.
             proof[4] = 0;
             proof[8] = 2;
             assert!(Rule::NativeAdd
-                .check_image(&image, windows, 103, IntRep::U8, &proof)
+                .check_image(
+                    &image,
+                    windows,
+                    EntryResult::Number(103, IntRep::U8),
+                    &proof
+                )
                 .is_err());
             proof[4] = 1;
             proof[8] = 1;
             proof.extend([0, 0, 0, 1]);
             assert!(Rule::NativeAdd
-                .check_image(&image, windows, 103, IntRep::U8, &proof)
+                .check_image(
+                    &image,
+                    windows,
+                    EntryResult::Number(103, IntRep::U8),
+                    &proof
+                )
                 .is_err());
         }
     }

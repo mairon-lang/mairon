@@ -19,10 +19,12 @@ impl Reader<'_> {
         self.take(match s {
             Scalar::Num(_) => "i128",
             Scalar::Bool => "bool",
+            Scalar::Unit => "()",
         })
     }
     fn expr(&mut self, e: &Expr) -> Result {
         match e {
+            Expr::Unit => self.take("()"),
             Expr::Bool(v) => self.take(if *v { "true" } else { "false" }),
             Expr::Negate(inner) => {
                 self.take("(")?;
@@ -78,6 +80,9 @@ impl Reader<'_> {
             self.take(";\n")?;
         }
         match &b.exit {
+            Exit::Resume | Exit::Join { .. } => {
+                return Err("unsupported bootstrap conditional continuation")
+            }
             Exit::Return(e) => self.expr(e)?,
             Exit::When { condition, yes, no } => {
                 self.take("if ")?;

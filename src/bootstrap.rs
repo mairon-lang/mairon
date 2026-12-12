@@ -223,7 +223,7 @@ mod differential {
         )
         .unwrap();
         let native = verified.native().unwrap();
-        let mut rust = crate::council::check_rust(&native, lower(&native))
+        let mut rust = crate::council::check_rust(&native, lower(&native).unwrap())
             .unwrap()
             .text()
             .to_owned();

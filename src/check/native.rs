@@ -223,12 +223,16 @@ impl Program {
         &self.refinements
     }
 
-    pub(crate) fn has_transitions(&self) -> bool {
-        self.functions.iter().any(|f| f.body.has_transitions())
-    }
-
     pub(crate) fn has_assignments(&self) -> bool {
         self.functions.iter().any(|f| f.body.has_assignments())
+    }
+
+    pub(crate) fn has_continuations(&self) -> bool {
+        self.functions.iter().any(|f| f.body.has_continuations())
+    }
+
+    pub(crate) fn uses_unit(&self) -> bool {
+        uses_unit(&self.functions)
     }
 
     pub fn entry_expression(&self) -> Option<&Expr> {
@@ -255,27 +259,36 @@ impl Program {
 pub enum Scalar {
     Num(NumFamily),
     Bool,
+    Unit,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Signature {
     Num(NumFamily),
     Refined(NumFamily, usize),
     Bool,
+    Unit,
 }
 impl Signature {
     pub fn scalar(self) -> Scalar {
         match self {
             Self::Num(f) | Self::Refined(f, _) => Scalar::Num(f),
             Self::Bool => Scalar::Bool,
+            Self::Unit => Scalar::Unit,
         }
     }
 
     pub fn family(self) -> Option<NumFamily> {
         match self {
             Self::Num(f) | Self::Refined(f, _) => Some(f),
-            Self::Bool => None,
+            Self::Bool | Self::Unit => None,
         }
     }
+}
+
+pub(crate) fn uses_unit(functions: &[Function]) -> bool {
+    functions.iter().any(|f| {
+        f.result == Signature::Unit || f.parameters.iter().any(|(_, ty)| *ty == Signature::Unit)
+    })
 }
 
 /// Module index is its position in the captured project. Only direct imports
@@ -358,13 +371,39 @@ pub enum BindingTransition {
 }
 
 impl Block {
+    fn may_resume(&self) -> bool {
+        match &self.exit {
+            Exit::Resume => true,
+            Exit::Join {
+                branch,
+                next,
+                joins,
+            } => branch.terminating_literal_arm(joins, next).is_none() && next.may_resume(),
+            Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
+                yes.may_resume() || no.may_resume()
+            }
+            Exit::Return(_) => false,
+        }
+    }
+
+    pub(crate) fn has_continuations(&self) -> bool {
+        match &self.exit {
+            Exit::Join { .. } | Exit::Resume => true,
+            Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
+                yes.has_continuations() || no.has_continuations()
+            }
+            Exit::Return(_) => false,
+        }
+    }
+
     pub(crate) fn has_transitions(&self) -> bool {
         !self.transitions.is_empty()
             || match &self.exit {
                 Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                     yes.has_transitions() || no.has_transitions()
                 }
-                Exit::Return(_) => false,
+                Exit::Join { .. } => true,
+                Exit::Return(_) | Exit::Resume => false,
             }
     }
 
@@ -376,13 +415,30 @@ impl Block {
                 Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                     yes.has_assignments() || no.has_assignments()
                 }
-                Exit::Return(_) => false,
+                Exit::Join {
+                    branch,
+                    next,
+                    joins,
+                } => {
+                    !joins.is_empty()
+                        || branch
+                            .arms()
+                            .is_some_and(|arms| arms.iter().any(|arm| arm.has_assignments()))
+                        || next.has_assignments()
+                }
+                Exit::Return(_) | Exit::Resume => false,
             }
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Exit {
+    Resume,
+    Join {
+        branch: Box<Exit>,
+        joins: Vec<JoinValue>,
+        next: Box<Block>,
+    },
     Return(Expr),
     When {
         condition: Expr,
@@ -397,11 +453,74 @@ pub enum Exit {
         no: Box<Block>,
     },
 }
+impl Exit {
+    /// A literal selector has no observable evaluation. This rule only
+    /// removes an empty, unreachable fallthrough at the end of a region.
+    pub(crate) fn terminating_literal_arm(
+        &self,
+        joins: &[JoinValue],
+        next: &Block,
+    ) -> Option<usize> {
+        if !joins.is_empty()
+            || !next.bindings.is_empty()
+            || !next.transitions.is_empty()
+            || !matches!(next.exit, Exit::Resume)
+        {
+            return None;
+        }
+        let Self::When {
+            condition: Expr::Bool(value),
+            yes,
+            no,
+        } = self
+        else {
+            return None;
+        };
+        let selected = if *value { yes } else { no };
+        (!selected.may_resume()).then_some(usize::from(!value))
+    }
+
+    pub(crate) fn arms(&self) -> Option<[&Block; 2]> {
+        match self {
+            Self::If { yes, no, .. } | Self::When { yes, no, .. } => Some([yes, no]),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn narrow(&self) -> Option<(usize, Comparison, i128)> {
+        match self {
+            Self::If {
+                local,
+                comparison,
+                bound,
+                ..
+            } => Some((*local, *comparison, *bound)),
+            Self::When {
+                condition: Expr::Compare(op, left, right),
+                ..
+            } => match (&**left, &**right) {
+                (Expr::Local(local), Expr::Constant(bound)) => Some((*local, *op, *bound)),
+                (Expr::Constant(bound), Expr::Local(local)) => Some((*local, op.swapped(), *bound)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinValue {
+    pub binding: usize,
+    pub version: usize,
+    pub incoming: [Option<usize>; 2],
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Expr {
     Constant(i128),
     Bool(bool),
+    Unit,
     Negate(Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     Local(usize),
@@ -451,10 +570,12 @@ impl ProtectedStep {
         match self {
             Self::Move(Scalar::Num(_)) => 1,
             Self::Move(Scalar::Bool) => 2,
+            Self::Move(Scalar::Unit) => unreachable!("hosted moves require a protected scalar"),
             Self::Compare(ty, op) => {
                 let base = match ty {
                     Scalar::Num(_) => 16,
                     Scalar::Bool => 32,
+                    Scalar::Unit => unreachable!("hosted comparisons require a protected scalar"),
                 };
                 base + match op {
                     Comparison::Equal => 0,
@@ -597,7 +718,7 @@ impl VerifiedProject<'_> {
                 Diagnostic(
                     0,
                     1,
-                    "native builds require function main() returning a bounded whole number".into(),
+                    "native builds require function main() returning a bounded whole number or unit".into(),
                 )
             })?;
         if entry
@@ -607,10 +728,10 @@ impl VerifiedProject<'_> {
         {
             return Err(entry.name.error("unsupported hosted credential operation: use a single read, protected moves or total comparisons with public literals, and a public literal return"));
         }
-        if !entry.parameters.is_empty() || !matches!(entry.result, Type::Num(_, _)) {
-            return Err(entry
-                .name
-                .error("native entry must have signature function main() -> natural or integer"));
+        if !entry.parameters.is_empty() || !matches!(entry.result, Type::Num(_, _) | Type::Unit) {
+            return Err(entry.name.error(
+                "native entry must have signature function main() -> natural, integer or unit",
+            ));
         }
         let mut functions = Vec::new();
         for f in &self.typed.functions {
@@ -622,6 +743,7 @@ impl VerifiedProject<'_> {
                 Type::Num(family, None) => Ok(Signature::Num(family)),
                 Type::Num(family, Some(ty)) => Ok(Signature::Refined(family, ty.name.offset)),
                 Type::Bool => Ok(Signature::Bool),
+                Type::Unit => Ok(Signature::Unit),
                 Type::Secret(..) | Type::SecretBool => Err(contract
                     .name
                     .error("native secret handling requires backend support for zeroization")),
@@ -657,9 +779,18 @@ impl VerifiedProject<'_> {
     }
 
     fn native_block(&self, block: &Body<'_>) -> Result<Block, Diagnostic> {
+        self.native_region(&block.statements, &block.exit, 0)
+    }
+
+    fn native_region(
+        &self,
+        statements: &[Instruction<'_>],
+        exit: &End<'_>,
+        depth: usize,
+    ) -> Result<Block, Diagnostic> {
         let mut bindings = Vec::new();
         let mut transitions = BTreeMap::new();
-        for statement in &block.statements {
+        for (index, statement) in statements.iter().enumerate() {
             match statement {
                 Instruction::Bind(declaration, value) => {
                     let id = declaration.name.offset;
@@ -702,9 +833,49 @@ impl VerifiedProject<'_> {
                 Instruction::Close { site, .. } => {
                     return Err(site.error("native file operations are unsupported"))
                 }
+                Instruction::Branch {
+                    site,
+                    branch,
+                    joins,
+                } => {
+                    if depth >= 64 {
+                        return Err(
+                            site.error("native conditional continuation nesting exceeds 64 levels")
+                        );
+                    }
+                    return Ok(Block {
+                        bindings,
+                        transitions,
+                        exit: Exit::Join {
+                            branch: Box::new(self.native_exit(branch, depth + 1)?),
+                            joins: joins
+                                .iter()
+                                .map(|join| JoinValue {
+                                    binding: join.binding,
+                                    version: join.version,
+                                    incoming: join.incoming,
+                                })
+                                .collect(),
+                            next: Box::new(self.native_region(
+                                &statements[index + 1..],
+                                exit,
+                                depth + 1,
+                            )?),
+                        },
+                    });
+                }
             }
         }
-        let exit = match &block.exit {
+        Ok(Block {
+            bindings,
+            transitions,
+            exit: self.native_exit(exit, depth)?,
+        })
+    }
+
+    fn native_exit(&self, exit: &End<'_>, depth: usize) -> Result<Exit, Diagnostic> {
+        Ok(match exit {
+            End::Fallthrough { .. } => Exit::Resume,
             End::Return {
                 value,
                 trusted: None,
@@ -715,8 +886,8 @@ impl VerifiedProject<'_> {
             } => return Err(site.error("native shadow blocks are unsupported")),
             End::When { condition, yes, no } => Exit::When {
                 condition: self.native_expr(condition)?,
-                yes: Box::new(self.native_block(yes)?),
-                no: Box::new(self.native_block(no)?),
+                yes: Box::new(self.native_region(&yes.statements, &yes.exit, depth + 1)?),
+                no: Box::new(self.native_region(&no.statements, &no.exit, depth + 1)?),
             },
             End::If {
                 local,
@@ -728,17 +899,12 @@ impl VerifiedProject<'_> {
                 local: local.version,
                 comparison: *comparison,
                 bound: *bound,
-                yes: Box::new(self.native_block(yes)?),
-                no: Box::new(self.native_block(no)?),
+                yes: Box::new(self.native_region(&yes.statements, &yes.exit, depth + 1)?),
+                no: Box::new(self.native_region(&no.statements, &no.exit, depth + 1)?),
             },
             End::Open { site, .. } => {
                 return Err(site.error("native file operations are unsupported"))
             }
-        };
-        Ok(Block {
-            bindings,
-            transitions,
-            exit,
         })
     }
 
@@ -751,6 +917,7 @@ impl VerifiedProject<'_> {
         Ok(match &expr.kind {
             TermKind::Literal(value) => Expr::Constant(*value),
             TermKind::Bool(value) => Expr::Bool(*value),
+            TermKind::Unit => Expr::Unit,
             TermKind::Negate(inner) => Expr::Negate(Box::new(self.native_expr(inner)?)),
             TermKind::Read(local) => Expr::Local(local.version),
             TermKind::Call {
@@ -784,6 +951,16 @@ impl VerifiedProject<'_> {
 }
 
 impl Comparison {
+    pub(crate) fn swapped(self) -> Self {
+        match self {
+            Self::Less => Self::Greater,
+            Self::LessEqual => Self::GreaterEqual,
+            Self::Greater => Self::Less,
+            Self::GreaterEqual => Self::LessEqual,
+            Self::Equal | Self::Unequal => self,
+        }
+    }
+
     pub(crate) fn resolve(op: Token<'_>) -> Result<Self, Diagnostic> {
         Ok(match op.text {
             "==" => Comparison::Equal,

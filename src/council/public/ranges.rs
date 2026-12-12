@@ -11,12 +11,14 @@ use std::collections::HashMap;
 pub(super) struct VerifiedDomains {
     pub(super) param_bounds: HashMap<(usize, usize), Bounds>,
     pub(super) return_bounds: HashMap<usize, Bounds>,
+    pub(super) joined_bounds: HashMap<usize, Bounds>,
 }
 
 struct Checker<'a> {
     table: &'a Table<'a>,
     obligations: &'a Obligations<'a>,
     return_bounds: HashMap<usize, Bounds>,
+    joined_bounds: HashMap<usize, Bounds>,
     binding_types: &'a HashMap<usize, Signature>,
 }
 
@@ -59,6 +61,7 @@ pub(super) fn verify(
         table,
         obligations,
         return_bounds: HashMap::new(),
+        joined_bounds: HashMap::new(),
         binding_types,
     };
     let mut param_bounds = HashMap::new();
@@ -114,6 +117,7 @@ pub(super) fn verify(
     Ok(VerifiedDomains {
         param_bounds,
         return_bounds: checker.return_bounds,
+        joined_bounds: checker.joined_bounds,
     })
 }
 
@@ -166,7 +170,7 @@ impl<'a> Checker<'a> {
                 Some(Word::new(family, r))
             }
             Expr::Local(id) => locals.get(id).copied(),
-            Expr::Bool(_) => None,
+            Expr::Bool(_) | Expr::Unit => None,
             Expr::Negate(inner) => {
                 let word = self
                     .expr(inner, locals, Some(NumFamily::Integer))?
@@ -245,7 +249,7 @@ impl<'a> Checker<'a> {
     fn hint(&self, e: &Expr, locals: &Locals) -> Option<NumFamily> {
         match e {
             Expr::Constant(n) if *n < 0 => Some(NumFamily::Integer),
-            Expr::Constant(_) | Expr::Bool(_) | Expr::Compare(..) => None,
+            Expr::Constant(_) | Expr::Bool(_) | Expr::Unit | Expr::Compare(..) => None,
             Expr::Negate(_) => Some(NumFamily::Integer),
             Expr::Local(id) => locals.get(id).map(|word| word.family),
             Expr::Call(id, _, _) => self.table.get(id).and_then(|f| f.result.family()),
@@ -253,55 +257,68 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn branches(
-        &self,
-        (id, op, k): (usize, Comparison, i128),
-        arms: [&Block; 2],
+    fn branch(
+        &mut self,
+        branch: &Exit,
         function: usize,
         ret_family: Option<NumFamily>,
-        locals: &mut Locals<'a>,
+        locals: &Locals<'a>,
         inferred_return: &mut Option<Range>,
-    ) -> Result<()> {
-        let original = *locals
-            .get(&id)
-            .ok_or("missing public word range for guard")?;
-        for (arm, taken) in arms.into_iter().zip([true, false]) {
-            let comparison = if taken { op } else { op.negated() };
-            if let Some(range) = original.range.branch(op, k, taken) {
+    ) -> Result<[Option<Locals<'a>>; 2]> {
+        let arms = branch
+            .arms()
+            .ok_or("expected a conditional public region")?;
+        if let Exit::When { condition, .. } = branch {
+            self.expr(condition, locals, None)?;
+        }
+        let narrowed = if let Some((id, op, k)) = branch.narrow() {
+            let original = *locals
+                .get(&id)
+                .ok_or("missing public word range for guard")?;
+            if original.family == NumFamily::Natural && k < 0 {
+                return Err("negative guard bound in natural comparison".into());
+            }
+            compare_strategy(original.range.bounds(), Bounds::singleton(k))
+                .ok_or("guard comparison operands exceed common 64-bit signed or unsigned range")?;
+            Some((id, op, k, original))
+        } else {
+            None
+        };
+        let mut edges = [None, None];
+        for (index, arm) in arms.into_iter().enumerate() {
+            let taken = index == 0;
+            let mut arm_locals = locals.clone();
+            if let Some((id, op, k, original)) = narrowed {
+                let Some(range) = original.range.branch(op, k, taken) else {
+                    continue;
+                };
+                let comparison = if taken { op } else { op.negated() };
                 let excluded = if comparison == Comparison::Unequal {
                     Some(k)
                 } else {
                     original.excluded
                 };
-                *locals.get_mut(&id).unwrap() = Word {
+                *arm_locals.get_mut(&id).unwrap() = Word {
                     range,
                     excluded,
                     ..original
                 };
-                self.block(arm, function, ret_family, locals, inferred_return)?;
+            }
+            if self.block(arm, function, ret_family, &mut arm_locals, inferred_return)? {
+                edges[index] = Some(arm_locals);
             }
         }
-        if original.family == NumFamily::Natural && k < 0 {
-            return Err("negative guard bound in natural comparison".into());
-        }
-        let bound_range = Range::literal(k);
-        if !bound_range.fits_native() {
-            return Err("guard bound exceeds supported 64-bit representation".into());
-        }
-        compare_strategy(original.range.bounds(), bound_range.bounds())
-            .ok_or("guard comparison operands exceed common 64-bit signed or unsigned range")?;
-        *locals.get_mut(&id).unwrap() = original;
-        Ok(())
+        Ok(edges)
     }
 
     fn block(
-        &self,
+        &mut self,
         b: &Block,
         function: usize,
         ret_family: Option<NumFamily>,
         locals: &mut Locals<'a>,
         inferred_return: &mut Option<Range>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         for (id, expr) in &b.bindings {
             let r = self
                 .expr(expr, locals, self.binding_types[id].family())
@@ -323,6 +340,59 @@ impl<'a> Checker<'a> {
             }
         }
         match &b.exit {
+            Exit::Resume => return Ok(true),
+            Exit::Join {
+                branch,
+                joins,
+                next,
+            } => {
+                let edges = self.branch(branch, function, ret_family, locals, inferred_return)?;
+                if let Some(taken) = branch.terminating_literal_arm(joins, next) {
+                    if edges[taken].is_some() {
+                        return Err("unjustified unreachable numerical continuation".into());
+                    }
+                    return Ok(false);
+                }
+                match &edges {
+                    [None, None] => {
+                        return Err("cannot establish domains for the public continuation".into())
+                    }
+                    [Some(edge), None] | [None, Some(edge)] => locals.retain_refinements(edge),
+                    _ => {}
+                }
+                for join in joins {
+                    let Some(family) = self.binding_types[&join.version].family() else {
+                        continue;
+                    };
+                    let site = ContractSite::Binding(join.version);
+                    let mut joined: Option<Range> = None;
+                    for (edge, incoming) in edges.iter().zip(join.incoming) {
+                        let Some(edge) = edge else { continue };
+                        let word = incoming
+                            .and_then(|id| edge.get(&id))
+                            .copied()
+                            .ok_or("missing independent public join bounds")?;
+                        self.require(function, site, Some(word))?;
+                        joined = Some(joined.map_or(word.range, |range| range.join(word.range)));
+                    }
+                    let range = joined
+                        .filter(|range| range.fits_native())
+                        .ok_or("joined public range exceeds supported native representation")?;
+                    self.joined_bounds.insert(join.version, range.bounds());
+                    locals.define(
+                        join.version,
+                        None,
+                        Word {
+                            contract: self
+                                .obligations
+                                .get(&(function, site))
+                                .map(|obligation| obligation.domain),
+                            ..Word::new(family, range)
+                        },
+                    );
+                }
+                return self.block(next, function, ret_family, locals, inferred_return);
+            }
             Exit::Return(e) => {
                 let res = self.expr(e, locals, ret_family)?;
                 self.require(function, ContractSite::Return, res)?;
@@ -331,64 +401,10 @@ impl<'a> Checker<'a> {
                         Some(inferred_return.map_or(word.range, |prev| prev.join(word.range)));
                 }
             }
-            Exit::If {
-                local,
-                comparison,
-                bound,
-                yes,
-                no,
-            } => {
-                self.branches(
-                    (*local, *comparison, *bound),
-                    [yes, no],
-                    function,
-                    ret_family,
-                    locals,
-                    inferred_return,
-                )?;
-            }
-            Exit::When { condition, yes, no } => {
-                self.expr(condition, locals, None)?;
-                if let Expr::Compare(op, a, b) = condition {
-                    if let (Expr::Local(local), Expr::Constant(k)) = (&**a, &**b) {
-                        self.branches(
-                            (*local, *op, *k),
-                            [yes, no],
-                            function,
-                            ret_family,
-                            locals,
-                            inferred_return,
-                        )?;
-                    } else if let (Expr::Constant(k), Expr::Local(local)) = (&**a, &**b) {
-                        let flipped = match op {
-                            Comparison::Equal => Comparison::Equal,
-                            Comparison::Unequal => Comparison::Unequal,
-                            Comparison::Less => Comparison::Greater,
-                            Comparison::LessEqual => Comparison::GreaterEqual,
-                            Comparison::Greater => Comparison::Less,
-                            Comparison::GreaterEqual => Comparison::LessEqual,
-                        };
-                        self.branches(
-                            (*local, flipped, *k),
-                            [yes, no],
-                            function,
-                            ret_family,
-                            locals,
-                            inferred_return,
-                        )?;
-                    } else {
-                        self.block(yes, function, ret_family, locals, inferred_return)?;
-                        self.block(no, function, ret_family, locals, inferred_return)?;
-                    }
-                } else {
-                    self.block(yes, function, ret_family, locals, inferred_return)?;
-                    self.block(no, function, ret_family, locals, inferred_return)?;
-                }
+            branch => {
+                self.branch(branch, function, ret_family, locals, inferred_return)?;
             }
         }
-        for (id, _) in b.bindings.iter().rev() {
-            locals.remove(*id);
-        }
-        Ok(())
+        Ok(false)
     }
 }

@@ -79,11 +79,24 @@ pub fn check(image: &[u8], windows: bool, value: i128, signed: bool) -> Result<(
         r.take(&[0xb8, 60, 0, 0, 0])?;
         r.take(&[0x0f, 0x05])?; // exit
     }
-    r.take(&[0x0f, 0x0b])?; // a returning termination interface traps
-    if r.bytes[r.pc..].iter().any(|&b| b != 0xcc) {
-        return Err("trailing native instructions".into());
+    r.finish()
+}
+
+pub(super) fn check_unit(image: &[u8], windows: bool) -> Result<(), String> {
+    let shape = super::layout::check(image, windows, false)?;
+    let mut r = Code {
+        bytes: &image[shape.start..shape.start + shape.size],
+        pc: 0,
+    };
+    r.take(&[0x48, 0x83, 0xec, if windows { 88 } else { 96 }])?;
+    r.relative(&[0xe8], 0x1000)?; // the validated unit entry
+    if windows {
+        r.take(&[0x31, 0xc9])?;
+        r.relative(&[0xff, 0x15], 0x2070)?; // ExitProcess(0)
+    } else {
+        r.take(&[0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05])?; // exit(0)
     }
-    Ok(())
+    r.finish()
 }
 
 struct Code<'a> {
@@ -91,6 +104,13 @@ struct Code<'a> {
     pc: usize,
 }
 impl Code<'_> {
+    fn finish(mut self) -> Result<(), String> {
+        self.take(&[0x0f, 0x0b])?; // a returning termination interface traps
+        if self.bytes[self.pc..].iter().any(|&b| b != 0xcc) {
+            return Err("trailing native instructions".into());
+        }
+        Ok(())
+    }
     fn take(&mut self, expected: &[u8]) -> Result<(), String> {
         if !self.bytes[self.pc..].starts_with(expected) {
             return Err(format!("unexpected startup instruction at {}", self.pc));

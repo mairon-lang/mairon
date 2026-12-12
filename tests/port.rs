@@ -36,7 +36,268 @@ fn example_parses_and_checks() {
     for command in ["parse", "check"] {
         forge(command, include_str!("../examples/port.mai"), None);
         forge(command, include_str!("../examples/mutation.mai"), None);
+        forge(command, include_str!("../examples/conditional.mai"), None);
     }
+}
+
+#[test]
+fn cl03_conditional_scope_and_function_completion() {
+    let valid = [
+        "function f(flag: bool) -> natural { if flag { return 7 } return 9 }",
+        "function f() -> natural { if true { return 7 } }",
+        "function f(flag: bool) -> natural { start value at 10 if flag {} else { set value to 20 } return value }",
+        "function f(flag: bool, a: FileHandle) -> FileHandle { if flag { return a } return a }",
+        "function f(permit: show FileRead) -> natural ! {Disk} { if bind h to Disk.open(permit) { Disk.close(h) } else {} return 7 }",
+    ];
+    for source in valid {
+        forge("check", source, None);
+    }
+
+    for (source, diagnostic) in [
+        (
+            "function f(flag: bool) -> natural { if flag { return 7 } }",
+            "reachable function fallthrough",
+        ),
+        (
+            "function f() -> natural {}",
+            "reachable function fallthrough",
+        ),
+        (
+            "function f(flag: bool) -> natural { if flag { bind branch_local to 7 } return branch_local }",
+            "unknown parameter or local",
+        ),
+        (
+            "function f(flag: bool, a: FileHandle) -> natural ! {Disk} { if flag { Disk.close(a) } return 0 }",
+            "incompatible ownership",
+        ),
+        (
+            "function f(permit: show FileRead) -> natural ! {Disk} { if bind h to Disk.open(permit) {} else {} return 7 }",
+            "leaves scope without a move",
+        ),
+        (
+            "function f(flag: bool) -> natural { start d at 1 if d != 0 { if flag { set d to 0 } return 12 / d } return 0 }",
+            "divisor is zero",
+        ),
+    ] {
+        forge("check", source, Some(diagnostic));
+    }
+}
+
+#[test]
+fn cl03_unit_requires_an_explicit_typed_return() {
+    forge(
+        "check",
+        "function produce() -> unit { return } function forward() -> unit { return produce() }",
+        None,
+    );
+    for (source, diagnostic) in [
+        ("function f() -> unit {}", "reachable function fallthrough"),
+        ("function f() -> natural { return }", "bare return requires a unit result type"),
+        ("function f() -> unit { return 0 }", "cannot return 'unit'"),
+        ("function f() -> unit { return unit }", "unknown parameter or local"),
+        ("function f() -> unit { return () }", "expected integer or identifier"),
+        (
+            "function f() -> unit { return } function g() -> natural { if f() { return 0 } return 1 }",
+            "guard requires a public bool",
+        ),
+    ] {
+        forge("check", source, Some(diagnostic));
+    }
+}
+
+#[test]
+fn cl03_loop_syntax_requires_a_guard_and_an_enclosing_loop() {
+    let source = "
+        function main() -> unit {
+            while true {
+                while false { continue }
+                if false { return }
+                break
+            }
+            return
+        }";
+    forge("parse", source, None);
+    forge(
+        "check",
+        source,
+        Some("while requires independent inductive verification"),
+    );
+    forge(
+        "check",
+        "function main() -> unit { while 0 {} return }",
+        Some("guard requires a public bool"),
+    );
+    forge(
+        "parse",
+        "function main() -> unit { while {} return }",
+        Some("expected integer or identifier"),
+    );
+    forge(
+        "parse",
+        "function main() -> unit { break }",
+        Some("break requires an enclosing while"),
+    );
+    forge(
+        "parse",
+        "function main() -> unit { while true {} continue }",
+        Some("continue requires an enclosing while"),
+    );
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl03_native_unit_completion_and_call_abi() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("forge-unit-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let program = r#"
+        type Small = natural where itself <= 10
+        function empty() -> unit { return }
+        function choose(flag: bool, a: unit, b: unit) -> unit {
+            if flag { return a }
+            return b
+        }
+        function sum(a: Small, u: unit, b: Small, c: Small, v: unit, d: Small,
+                     e: Small, f: Small, g: Small) -> natural {
+            bind completed to choose(true, u, v)
+            return a + b + c + d + e + f + g
+        }
+    "#;
+    for (main, stdout, result) in [
+        ("function main() -> unit { bind total to sum(1, empty(), 2, 3, empty(), 4, 5, 6, 7) return }", &b""[..], None),
+        ("function main() -> natural { return sum(1, empty(), 2, 3, empty(), 4, 5, 6, 7) }", &b"28\n"[..], Some(28)),
+    ] {
+        fs::write(&source, format!("{program}\n{main}")).unwrap();
+        let output = Command::new(forge).arg("build").arg(&source).arg("-o").arg(&bin).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let run = Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(run.stdout, stdout);
+        let with_source = Command::new(forge).arg("verify").arg(&bin).arg("--source").arg(&source).output().unwrap();
+        assert!(with_source.status.success(), "{}", String::from_utf8_lossy(&with_source.stderr));
+        fs::remove_file(&source).unwrap();
+        let replay = Command::new(forge).args(["--json", "verify"]).arg(&bin).output().unwrap();
+        assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+        let record: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+        if let Some(result) = result {
+            assert_eq!(record["result"], result);
+        } else {
+            assert_eq!(record["result_type"], "unit");
+            assert!(record.get("result").is_none());
+            assert!(record.get("representation").is_none());
+
+            let mut image = fs::read(&bin).unwrap();
+            let footer = image.len() - 64;
+            assert_eq!(&image[footer + 8..footer + 11], &[11, 5, 2]);
+            assert_eq!(image[footer + 15], 0xff);
+            let startup = if cfg!(windows) { 512 } else { 4096 };
+            image[startup + 9] ^= 1;
+            let digest_at = image.len() - 32;
+            let digest = Sha256::digest(&image[..digest_at]);
+            image[digest_at..].copy_from_slice(&digest);
+            fs::write(&bin, image).unwrap();
+            let rejected = Command::new(forge).arg("verify").arg(&bin).output().unwrap();
+            assert!(!rejected.status.success());
+        }
+        fs::remove_file(&bin).unwrap();
+    }
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl03_native_shared_continuations() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("forge-continuation-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let checked = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    for (flag, early, expected) in [
+        (true, false, 410),
+        (false, false, 30),
+        (false, true, 54),
+        (true, true, 400),
+    ] {
+        if bin.exists() {
+            fs::remove_file(&bin).unwrap();
+        }
+        let program = format!(
+            r#"
+            type Cap = natural where itself <= 1000
+            function calculate(enabled: bool, early: bool) -> natural {{
+                start result: Cap at 10
+                bind old to result
+                if enabled {{
+                    bind next to 400
+                    if early {{ return next }}
+                    set result to next
+                }} else {{
+                    set result to 20
+                }}
+                if early {{ set result to 44 }}
+                return result + old
+            }}
+            function main() -> natural {{ if true {{ return calculate({flag}, {early}) }} }}
+        "#
+        );
+        fs::write(&source, program).unwrap();
+        checked(
+            Command::new(forge)
+                .arg("build")
+                .arg(&source)
+                .arg("-o")
+                .arg(&bin),
+        );
+        checked(
+            Command::new(forge)
+                .arg("verify")
+                .arg(&bin)
+                .arg("--source")
+                .arg(&source),
+        );
+        fs::remove_file(&source).unwrap();
+        let receipt = checked(Command::new(forge).args(["--json", "verify"]).arg(&bin));
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["function_correspondence"], "universal-symbolic-v2");
+        assert_eq!(receipt["result"], expected);
+        assert_eq!(
+            checked(&mut Command::new(&bin)),
+            format!("{expected}\n").as_bytes()
+        );
+    }
+
+    let mut image = fs::read(&bin).unwrap();
+    let footer = image.len() - 64;
+    assert_eq!(&image[footer + 8..footer + 11], &[10, 4, 2]);
+    image[footer + 8..footer + 11].copy_from_slice(&[9, 3, 2]);
+    let digest_at = image.len() - 32;
+    let digest = Sha256::digest(&image[..digest_at]);
+    image[digest_at..].copy_from_slice(&digest);
+    fs::write(&bin, image).unwrap();
+    let rejection = Command::new(forge)
+        .arg("verify")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(!rejection.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejection.stderr).contains("disagrees with Inscription version")
+    );
+    fs::remove_file(&bin).unwrap();
+    fs::remove_dir(&dir).unwrap();
 }
 
 #[test]
