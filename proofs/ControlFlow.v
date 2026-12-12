@@ -112,7 +112,7 @@ Section StructuredLoop.
     invariant start -> prefix loop_step (header start) finish -> admissible finish.
   Proof.
     intros start finish initial execution.
-    eapply (safe_finite_prefix loop_step admissible).
+    eapply (safe_finite_prefix loop_step admissible) with (start := header start).
     - exact loop_step_preserves_obligations.
     - exact initial.
     - exact execution.
