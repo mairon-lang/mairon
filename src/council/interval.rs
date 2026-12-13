@@ -21,6 +21,8 @@ pub(crate) struct Range(pub(crate) i128, pub(crate) i128);
 pub(crate) struct ValueFacts<T> {
     versions: HashMap<usize, usize>,
     facts: HashMap<usize, T>,
+    // Indexed by immutable fact slot so snapshots retain their own equation.
+    equations: HashMap<usize, (usize, Range, i128)>,
 }
 
 impl<T> Default for ValueFacts<T> {
@@ -28,11 +30,36 @@ impl<T> Default for ValueFacts<T> {
         Self {
             versions: HashMap::new(),
             facts: HashMap::new(),
+            equations: HashMap::new(),
         }
     }
 }
 
 impl<T> ValueFacts<T> {
+    pub(crate) fn header(
+        &mut self,
+        version: usize,
+        value: T,
+        site: usize,
+        initial: Range,
+        change: Bounds,
+    ) {
+        self.define(version, None, value);
+        if change.lo == change.hi {
+            self.equations
+                .insert(self.versions[&version], (site, initial, change.lo));
+        }
+    }
+
+    pub(crate) fn conserved(&self, expr: &crate::check::native::Expr) -> Option<Range> {
+        if self.equations.is_empty() {
+            return None;
+        }
+        super::induction::conserved(expr, |id| {
+            self.equations.get(self.versions.get(&id)?).copied()
+        })
+    }
+
     pub(crate) fn retain_refinements(&mut self, edge: &Self)
     where
         T: Copy,
@@ -45,13 +72,16 @@ impl<T> ValueFacts<T> {
     }
 
     pub(crate) fn define(&mut self, version: usize, source: Option<usize>, value: T) {
-        let origin = source
+        // Fact slots and source versions occupy separate namespaces. Rebinding
+        // a header never redirects earlier snapshots of the same version.
+        let slot = source
             .and_then(|id| self.versions.get(&id).copied())
-            .unwrap_or(version);
-        self.versions.insert(version, origin);
-        if origin == version {
-            self.facts.insert(origin, value);
-        }
+            .unwrap_or_else(|| {
+                let slot = self.facts.len();
+                self.facts.insert(slot, value);
+                slot
+            });
+        self.versions.insert(version, slot);
     }
 
     pub(crate) fn get(&self, version: &usize) -> Option<&T> {
@@ -63,103 +93,13 @@ impl<T> ValueFacts<T> {
     }
 }
 
-pub(crate) struct Update {
-    pub input: usize,
-    pub output: usize,
-    /// None denotes a conditional addition of the freshly updated driver.
-    pub delta: Option<i128>,
-}
-pub(crate) struct Translation<'a> {
-    pub driver: usize,
-    pub limit: &'a crate::check::native::Expr,
-    pub op: Comparison,
-    pub step: i128,
-    pub updates: Vec<Update>,
-}
-
-impl<'a> Translation<'a> {
-    /// Recover coefficients from untrusted semantic instructions. Each read
-    /// must refer to the current version of its own distinct destination.
-    pub(crate) fn read(
-        condition: &'a crate::check::native::Expr,
-        body: &crate::check::native::Block,
-        stop: Option<crate::parser::Stop>,
-    ) -> Option<Self> {
-        use crate::check::native::{BindingTransition, Exit, Expr};
-        let Expr::Compare(op, left, limit) = condition else {
-            return None;
-        };
-        let Expr::Local(driver) = **left else {
-            return None;
-        };
-        if !matches!(**limit, Expr::Local(_) | Expr::Constant(_))
-            || !matches!(body.exit, Exit::Resume)
-        {
-            return None;
-        }
-        let mut seen = HashSet::new();
-        let mut step = None;
-        let mut updates = Vec::new();
-        let mut driver_output = None;
-        for (index, (output, expression)) in body.bindings.iter().enumerate() {
-            let BindingTransition::Set { binding, previous } = body.transitions.get(output)? else {
-                return None;
-            };
-            let Expr::Binary(operation, lhs, rhs) = expression else {
-                return None;
-            };
-            let Expr::Local(input) = &**lhs else {
-                return None;
-            };
-            if input != previous
-                || !seen.insert(binding)
-                || matches!(&**limit,Expr::Local(id) if id==input)
-            {
-                return None;
-            }
-            if index + 1 == body.bindings.len() && stop.is_some_and(|s| s.skips()) {
-                if *operation != Arithmetic::Add
-                    || *op != Comparison::Less
-                    || !matches!(**rhs,Expr::Local(id) if Some(id)==driver_output)
-                {
-                    return None;
-                }
-                updates.push(Update {
-                    input: *input,
-                    output: *output,
-                    delta: None,
-                });
-                continue;
-            }
-            let Expr::Constant(n) = &**rhs else {
-                return None;
-            };
-            if *n < 0 || !Range::literal(*n).fits_native() {
-                return None;
-            }
-            let delta = match operation {
-                Arithmetic::Add => *n,
-                Arithmetic::Subtract => n.checked_neg()?,
-                _ => return None,
-            };
-            if *input == driver {
-                step = Some(delta);
-                driver_output = Some(*output);
-            }
-            updates.push(Update {
-                input: *input,
-                output: *output,
-                delta: Some(delta),
-            });
-        }
-        Some(Self {
-            driver,
-            limit,
-            op: *op,
-            step: step?,
-            updates,
-        })
-    }
+/// Domains at the three distinct control-flow boundaries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoopDomain {
+    pub change: Bounds,
+    pub header: Bounds,
+    pub iteration: Bounds,
+    pub exit: Bounds,
 }
 
 /// Exact number of successful tests of a strict monotone guard. This is
@@ -185,18 +125,6 @@ pub(crate) struct Progress {
     pub steps: Range,
 }
 impl Progress {
-    /// Each successful test contributes either zero or the new nonnegative
-    /// driver. At most N terms, each bounded by the maximum exit value.
-    pub(crate) fn accumulation(&self, initial: Range, family: NumFamily) -> Option<(Range, Range)> {
-        if family != NumFamily::Natural || initial.0 < 0 || self.driver.0 < 0 {
-            return None;
-        }
-        let upper = initial
-            .1
-            .checked_add(self.steps.1.checked_mul(self.driver.1)?)?;
-        let range = Range(initial.0, upper);
-        range.fits_native().then_some((range, range))
-    }
     pub(crate) fn verify(initial: Range, op: Comparison, limit: Range, step: i128) -> Option<Self> {
         let a = crossings(initial.0, op, limit.1, step)?;
         let b = crossings(initial.1, op, limit.0, step)?;

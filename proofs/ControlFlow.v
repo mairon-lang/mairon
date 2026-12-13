@@ -310,3 +310,72 @@ Section CyclicCorrespondence.
     - eapply simulation; eauto.
   Qed.
 End CyclicCorrespondence.
+
+(* An algebraic summary never discharges the intermediate safety condition. *)
+Section ComposedEdges.
+  Context {S : Type}.
+  Variables first second : S -> S -> Prop.
+  Variables before intermediate after : S -> Prop.
+  Hypothesis check_first : forall x y, before x -> first x y -> intermediate y.
+  Hypothesis check_second : forall y z, intermediate y -> second y z -> after z.
+
+  Theorem safe_composition : forall x y z,
+    before x -> first x y -> second y z -> intermediate y /\ after z.
+  Proof.
+    intros x y z pre left right.
+    pose proof (check_first x y pre left) as mid.
+    split; [exact mid | exact (check_second y z mid right)].
+  Qed.
+End ComposedEdges.
+
+Local Open Scope Z_scope.
+
+(* The method used to propose [lo,hi] plays no part in this rule. *)
+Theorem postfixed_interval : forall (edge : Z -> Z -> Prop) lo hi,
+  (forall x y, lo <= x <= hi -> edge x y -> lo <= y <= hi) ->
+  forall start finish, lo <= start <= hi -> prefix edge start finish ->
+  lo <= finish <= hi.
+Proof.
+  intros edge lo hi closed.
+  exact (safe_finite_prefix edge (fun x => lo <= x <= hi) closed).
+Qed.
+
+Theorem affine_endpoints : forall a b l h lo hi x : Z,
+  l <= x <= h ->
+  lo <= a*l + b <= hi -> lo <= a*h + b <= hi ->
+  lo <= a*x + b <= hi.
+Proof.
+  intros. destruct (Z_le_gt_dec 0 a); nia.
+Qed.
+
+Definition envelope (initial lo hi k x : Z) :=
+  initial + k*lo <= x <= initial + k*hi.
+
+Theorem envelope_entry : forall initial lo hi,
+  envelope initial lo hi 0 initial.
+Proof. unfold envelope; intros; lia. Qed.
+
+(* Each backedge may supply different affine coefficients and guard limits. *)
+Theorem envelope_backedge : forall initial lo hi k x a b l h driver,
+  envelope initial lo hi k x ->
+  l <= driver <= h ->
+  lo <= a*l + b <= hi -> lo <= a*h + b <= hi ->
+  envelope initial lo hi (k+1) (x + (a*driver + b)).
+Proof.
+  unfold envelope. intros initial lo hi k x a b l h driver old active left right.
+  pose proof (affine_endpoints a b l h lo hi driver active left right).
+  nia.
+Qed.
+
+Theorem shared_index_conservation : forall x0 y0 x y k dx dy p q,
+  envelope x0 dx dx k x -> envelope y0 dy dy k y ->
+  p*dx + q*dy = 0 -> p*x + q*y = p*x0 + q*y0.
+Proof.
+  unfold envelope. intros x0 y0 x y k dx dy p q hx hy cancel.
+  assert (x = x0 + k*dx) by lia.
+  assert (y = y0 + k*dy) by lia.
+  subst x y.
+  replace (p*(x0+k*dx)+q*(y0+k*dy)) with
+    (p*x0 + q*y0 + k*(p*dx + q*dy)) by ring.
+  rewrite cancel. ring.
+Qed.

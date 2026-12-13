@@ -372,6 +372,15 @@ pub enum BindingTransition {
     },
 }
 
+/// An ordinary simultaneous edge assignment. No arithmetic proof data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Carry {
+    pub binding: usize,
+    pub input: usize,
+    pub output: usize,
+}
+
 impl Block {
     pub(crate) fn cyclic(&self) -> bool {
         match &self.exit {
@@ -399,7 +408,7 @@ impl Block {
             Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                 yes.may_resume() || no.may_resume()
             }
-            Exit::Cycle { .. } | Exit::Repeat | Exit::Return(_) => false,
+            Exit::Cycle { .. } | Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) => false,
         }
     }
 
@@ -409,7 +418,7 @@ impl Block {
             Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                 yes.has_continuations() || no.has_continuations()
             }
-            Exit::Cycle { .. } | Exit::Repeat | Exit::Return(_) => false,
+            Exit::Cycle { .. } | Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) => false,
         }
     }
 
@@ -420,7 +429,7 @@ impl Block {
                     yes.has_transitions() || no.has_transitions()
                 }
                 Exit::Cycle { .. } | Exit::Loop { .. } | Exit::Join { .. } => true,
-                Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
+                Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
             }
     }
 
@@ -444,13 +453,17 @@ impl Block {
                         || next.has_assignments()
                 }
                 Exit::Cycle { .. } | Exit::Loop { .. } => true,
-                Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
+                Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
             }
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Exit {
+    Transfer {
+        leaves: bool,
+        versions: Vec<(usize, usize)>,
+    },
     Cycle {
         input: usize,
         output: usize,
@@ -458,8 +471,9 @@ pub enum Exit {
         body: Box<Block>,
     },
     Loop {
-        prefix: Option<Box<Block>>,
-        stop: Option<parser::Stop>,
+        changes: Vec<Bounds>,
+        site: usize,
+        carried: Vec<Carry>,
         condition: Expr,
         body: Box<Block>,
         next: Box<Block>,
@@ -485,7 +499,50 @@ pub enum Exit {
         no: Box<Block>,
     },
 }
+#[derive(Default)]
+pub(crate) struct Evidence {
+    pub cycles: std::collections::HashMap<usize, Bounds>,
+    pub changes: std::collections::HashMap<usize, Vec<Bounds>>,
+}
 impl Exit {
+    pub(crate) fn attach_domains(&mut self, domains: &Evidence) {
+        match self {
+            Self::Cycle {
+                invariant, output, ..
+            } => *invariant = domains.cycles.get(output).copied(),
+            Self::Join { branch, next, .. } => {
+                branch.attach_domains(domains);
+                next.exit.attach_domains(domains);
+            }
+            Self::Loop {
+                site,
+                changes,
+                body,
+                next,
+                ..
+            } => {
+                *changes = domains.changes.get(site).cloned().unwrap_or_default();
+                body.exit.attach_domains(domains);
+                next.exit.attach_domains(domains);
+            }
+            Self::When { yes, no, .. } | Self::If { yes, no, .. } => {
+                yes.exit.attach_domains(domains);
+                no.exit.attach_domains(domains);
+            }
+            _ => (),
+        }
+    }
+
+    pub(crate) fn all_resume(&self) -> bool {
+        match self {
+            Self::Resume => true,
+            Self::Join { branch, next, .. } => branch.all_resume() && next.exit.all_resume(),
+            Self::When { yes, no, .. } | Self::If { yes, no, .. } => {
+                yes.exit.all_resume() && no.exit.all_resume()
+            }
+            _ => false,
+        }
+    }
     /// A literal selector has no observable evaluation. This rule only
     /// removes an empty, unreachable fallthrough at the end of a region.
     pub(crate) fn terminating_literal_arm(
@@ -547,7 +604,7 @@ pub struct JoinValue {
     pub version: usize,
     pub incoming: [Option<usize>; 2],
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Expr {
     Constant(i128),
@@ -793,7 +850,11 @@ impl VerifiedProject<'_> {
                     .map(|(binding, _)| Ok((binding.name.offset, scalar(binding.ty)?)))
                     .collect::<Result<_, Diagnostic>>()?,
                 result: scalar(contract.result)?,
-                body: self.native_block(&f.body)?,
+                body: {
+                    let mut b = self.typed.native_block(&f.body)?;
+                    b.exit.attach_domains(&self.numeric.evidence);
+                    b
+                },
             });
         }
         Ok(Program {
@@ -809,8 +870,10 @@ impl VerifiedProject<'_> {
                 .collect::<Result<_, _>>()?,
         })
     }
+}
 
-    fn native_block(&self, block: &Body<'_>) -> Result<Block, Diagnostic> {
+impl super::typed::TypedProject<'_> {
+    pub(crate) fn native_block(&self, block: &Body<'_>) -> Result<Block, Diagnostic> {
         self.native_region(&block.statements, &block.exit, 0)
     }
 
@@ -866,9 +929,7 @@ impl VerifiedProject<'_> {
                     site,
                     condition,
                     body,
-                    prefix,
-                    stop,
-                    ..
+                    carried,
                 } => {
                     if depth >= 64 {
                         return Err(site.error("native loop nesting exceeds 64 levels"));
@@ -877,14 +938,9 @@ impl VerifiedProject<'_> {
                         bindings,
                         transitions,
                         exit: Exit::Loop {
-                            prefix: prefix
-                                .as_ref()
-                                .map(|p| {
-                                    self.native_region(&p.statements, &p.exit, depth + 1)
-                                        .map(Box::new)
-                                })
-                                .transpose()?,
-                            stop: *stop,
+                            changes: Vec::new(),
+                            site: site.offset,
+                            carried: carried.clone(),
                             condition: self.native_expr(condition)?,
                             body: Box::new(self.native_region(
                                 &body.statements,
@@ -947,16 +1003,21 @@ impl VerifiedProject<'_> {
             End::Cycle {
                 input,
                 output,
-                invariant,
                 body,
                 ..
             } => Exit::Cycle {
                 input: input.version,
                 output: *output,
-                invariant: *invariant,
+                invariant: None,
                 body: Box::new(self.native_region(&body.statements, &body.exit, depth + 1)?),
             },
             End::Repeat(_) => Exit::Repeat,
+            End::Transfer {
+                leaves, versions, ..
+            } => Exit::Transfer {
+                leaves: *leaves,
+                versions: versions.iter().map(|(&a, &b)| (a, b)).collect(),
+            },
             End::Fallthrough { .. } => Exit::Resume,
             End::Return {
                 value,
@@ -990,7 +1051,7 @@ impl VerifiedProject<'_> {
         })
     }
 
-    fn native_expr(&self, expr: &Term<'_>) -> Result<Expr, Diagnostic> {
+    pub(crate) fn native_expr(&self, expr: &Term<'_>) -> Result<Expr, Diagnostic> {
         if expr.ty.protected() {
             return Err(expr
                 .site
@@ -1007,7 +1068,7 @@ impl VerifiedProject<'_> {
                 kind,
                 arguments,
             } => Expr::Call(
-                self.typed.functions[*target].contract.name.offset,
+                self.functions[*target].contract.name.offset,
                 *kind,
                 arguments
                     .iter()

@@ -10,6 +10,20 @@ use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, String>;
 type Table<'a> = HashMap<usize, &'a Function>;
+fn callee(table: &Table, id: usize) -> Option<super::induction::Callee> {
+    let f = table.get(&id)?;
+    if !f.body.bindings.is_empty() {
+        return None;
+    }
+    let Exit::Return(value) = &f.body.exit else {
+        return None;
+    };
+    Some((
+        f.parameters.iter().map(|(p, _)| *p).collect(),
+        value.clone(),
+    ))
+}
+
 const MAX_PROOF: usize = 1_000_000;
 const MAX_STEPS: usize = 1_000_000;
 const MAX_CALLS: usize = 1_000_000;
@@ -50,7 +64,7 @@ pub(crate) struct VerifiedPublicProgram {
     return_bounds: HashMap<usize, Bounds>,
     binding_types: HashMap<usize, Signature>,
     joined_bounds: HashMap<usize, Bounds>,
-    loop_exits: HashMap<usize, Bounds>,
+    loop_exits: HashMap<(usize, usize), super::interval::LoopDomain>,
     result: EntryResult,
     semantic_digest: [u8; 32],
 }
@@ -75,9 +89,10 @@ impl VerifiedPublicProgram {
     pub(crate) fn binding_types(&self) -> &HashMap<usize, Signature> {
         &self.binding_types
     }
-    pub(crate) fn loop_exits(&self) -> &HashMap<usize, Bounds> {
+    pub(crate) fn loop_exits(&self) -> &HashMap<(usize, usize), super::interval::LoopDomain> {
         &self.loop_exits
     }
+    #[cfg(test)]
     pub(crate) fn joined_bounds(&self) -> &HashMap<usize, Bounds> {
         &self.joined_bounds
     }
@@ -97,7 +112,7 @@ pub(crate) struct AdmittedProgram<'a> {
     return_bounds: HashMap<usize, Bounds>,
     binding_types: HashMap<usize, Signature>,
     joined_bounds: HashMap<usize, Bounds>,
-    loop_exits: HashMap<usize, Bounds>,
+    loop_exits: HashMap<(usize, usize), super::interval::LoopDomain>,
     result: EntryResult,
     semantic_digest: [u8; 32],
 }
@@ -118,7 +133,7 @@ impl<'a> AdmittedProgram<'a> {
     pub(crate) fn binding_types(&self) -> &HashMap<usize, Signature> {
         &self.binding_types
     }
-    pub(crate) fn loop_exits(&self) -> &HashMap<usize, Bounds> {
+    pub(crate) fn loop_exits(&self) -> &HashMap<(usize, usize), super::interval::LoopDomain> {
         &self.loop_exits
     }
     pub(crate) fn joined_bounds(&self) -> &HashMap<usize, Bounds> {
@@ -205,6 +220,46 @@ fn decode(bytes: &[u8]) -> Result<Subject> {
     Ok((entry, modules, functions, contracts))
 }
 
+/// Proof hints are not source declarations. Source replay independently
+/// reconstructs every binding and edge before comparing canonical subjects.
+pub(super) fn loop_evidence(bytes: &[u8]) -> Result<crate::check::native::Evidence> {
+    let (_, _, functions, _) = decode(bytes)?;
+    let mut result = crate::check::native::Evidence::default();
+    let mut pending: Vec<_> = functions.iter().map(|f| &f.body.exit).collect();
+    while let Some(exit) = pending.pop() {
+        match exit {
+            Exit::Cycle {
+                output,
+                invariant: Some(b),
+                ..
+            } => {
+                result.cycles.insert(*output, *b);
+            }
+            Exit::Join { branch, next, .. } => {
+                pending.push(branch);
+                pending.push(&next.exit);
+            }
+            Exit::Loop {
+                site,
+                changes,
+                body,
+                next,
+                ..
+            } => {
+                result.changes.insert(*site, changes.clone());
+                pending.push(&body.exit);
+                pending.push(&next.exit);
+            }
+            Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
+                pending.push(&yes.exit);
+                pending.push(&no.exit);
+            }
+            _ => (),
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 pub fn replay(bytes: &[u8]) -> Result<i128> {
     Ok(replay_program(bytes)?.result.number()?.0)
@@ -244,6 +299,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
             );
         }
         let resumes = Structure {
+            targets: Vec::new(),
             function: f,
             table: &table,
             calls: &mut calls,
@@ -368,7 +424,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     };
     let mut hash = Sha256::new();
     hash.update(if functions.iter().any(|f| f.body.cyclic()) {
-        b"mairon-semantic-program-v5"
+        b"mairon-semantic-program-v6"
     } else if crate::check::native::uses_unit(&functions) {
         b"mairon-semantic-program-v4"
     } else if functions.iter().any(|f| f.body.has_continuations()) {
@@ -537,31 +593,8 @@ fn check_expr(
     })
 }
 
-fn confined(mut block: &Block) -> bool {
-    let mut private = HashSet::new();
-    loop {
-        for (id, _) in &block.bindings {
-            if matches!(
-                block.transitions.get(id),
-                Some(BindingTransition::Set { .. })
-            ) {
-                return false;
-            }
-            private.insert(*id);
-        }
-        match &block.exit {
-            Exit::Resume => return true,
-            Exit::Loop {
-                stop, body, next, ..
-            } if !stop.is_some_and(|s| s.returns()) => {
-                if body.transitions.values().any(|t|!matches!(t,BindingTransition::Set {binding,..} if private.contains(binding))) {return false;}
-                block = next;
-            }
-            _ => return false,
-        }
-    }
-}
 struct Structure<'a, 'r> {
+    targets: Vec<Vec<(usize, usize, bool)>>,
     repeated_calls: &'r mut Vec<usize>,
     function: &'a Function,
     table: &'r Table<'a>,
@@ -641,33 +674,61 @@ impl Structure<'_, '_> {
         let result = self.function.result;
         match &b.exit {
             Exit::Loop {
-                stop,
-                prefix,
+                site,
+                changes,
+                carried,
                 condition,
                 body,
                 next,
             } => {
-                if let Some(work) = prefix {
-                    let before = self.calls.len();
-                    if !confined(work) || !self.block(work, &mut locals.clone())? {
-                        return Err("invalid iteration-local work".into());
+                if changes.len() != carried.len() || !self.declarations.insert(*site) {
+                    return Err("duplicate loop header".into());
+                }
+                if check_expr(condition, locals, self.table, self.calls, None)? != Scalar::Bool {
+                    return Err("invalid loop guard".into());
+                }
+                let mut after = locals.clone();
+                let before = self.calls.len();
+                self.targets.push(
+                    locals
+                        .iter()
+                        .filter_map(|(&id, v)| {
+                            v.writable_binding
+                                .map(|b| (b, id, carried.iter().any(|e| e.binding == b)))
+                        })
+                        .collect(),
+                );
+                if !self.block(body, &mut after)? {
+                    return Err("invalid loop continuation".into());
+                }
+                self.repeated_calls
+                    .extend(self.calls[before..].iter().map(|&(id, _)| id));
+                self.targets.pop();
+                let mut expected = Vec::new();
+                let outputs: HashMap<_, _> = after
+                    .iter()
+                    .filter_map(|(&id, v)| v.writable_binding.map(|b| (b, id)))
+                    .collect();
+                for (&input, v) in locals.iter() {
+                    if let Some(binding) = v.writable_binding {
+                        let output = *outputs.get(&binding).ok_or("lost loop binding")?;
+                        if output != input {
+                            expected.push(crate::check::native::Carry {
+                                binding,
+                                input,
+                                output,
+                            });
+                        }
                     }
-                    self.repeated_calls
-                        .extend(self.calls[before..].iter().map(|&(id, _)| id));
                 }
-                if check_expr(condition, locals, self.table, self.calls, None)? != Scalar::Bool
-                    || !matches!(body.exit, Exit::Resume)
-                {
-                    return Err("invalid loop guard or backedge".into());
+                expected.sort_by_key(|e| e.binding);
+                if expected != *carried {
+                    return Err("incorrect loop edge mapping".into());
                 }
-                let t = super::interval::Translation::read(condition, body, *stop)
-                    .ok_or("unsupported loop transition")?;
-                if stop.is_some_and(|s| s.returns())
-                    && !matches!(result,Signature::Num(f) if Some(f)==locals[&t.driver].ty.family())
-                {
-                    return Err("loop return type mismatch".into());
+                for edge in carried {
+                    locals.remove(&edge.input);
+                    locals.insert(edge.output, after[&edge.output]);
                 }
-                self.block(body, locals)?;
                 return self.block(next, locals);
             }
             Exit::Cycle {
@@ -680,60 +741,44 @@ impl Structure<'_, '_> {
                     .get(input)
                     .and_then(|v| v.writable_binding)
                     .ok_or("missing writable cycle input")?;
-                let Exit::Join {
-                    branch,
-                    joins,
-                    next,
-                } = &body.exit
-                else {
-                    return Err("cycle needs a conditional join".into());
-                };
-                if !body.bindings.is_empty()
-                    || !next.bindings.is_empty()
-                    || !matches!(next.exit, Exit::Resume)
-                    || !matches!(joins.as_slice(),[j] if j.binding==carried && j.version==*output)
-                    || !match branch.as_ref() {
-                        Exit::If { local, .. } => local == input && invariant.is_some(),
-                        Exit::When {
-                            condition: Expr::Local(id),
-                            ..
-                        } => id == input && invariant.is_none(),
-                        _ => false,
-                    }
+                if !body.exit.all_resume()
+                    || locals[input].ty.family().is_some() != invariant.is_some()
                 {
-                    return Err("invalid cycle structure".into());
+                    return Err("invalid cycle guard or continuation".into());
                 }
-                for arm in branch.arms().ok_or("missing cycle arms")? {
-                    let [(id, expr)] = arm.bindings.as_slice() else {
-                        return Err("cycle requires a single assignment per arm".into());
-                    };
-                    let Some(BindingTransition::Set { binding, previous }) =
-                        arm.transitions.get(id)
-                    else {
-                        return Err("cycle requires an assignment".into());
-                    };
-                    let valid_update = match expr {
-                        Expr::Constant(_) | Expr::Bool(_) => true,
-                        Expr::Binary(_, a, b) => {
-                            matches!(&**a,Expr::Local(id) if id==input)
-                                && matches!(&**b, Expr::Constant(_))
-                        }
-                        _ => false,
-                    };
-                    if !matches!(arm.exit, Exit::Resume)
-                        || *binding != carried
-                        || previous != input
-                        || !valid_update
-                    {
-                        return Err("invalid cyclic assignment".into());
-                    }
+                let before = self.calls.len();
+                let mut after = locals.clone();
+                if !self.block(body, &mut after)?
+                    || !after
+                        .get(output)
+                        .is_some_and(|v| v.writable_binding == Some(carried))
+                    || locals
+                        .keys()
+                        .any(|id| id != input && !after.contains_key(id))
+                {
+                    return Err("invalid cycle edge mapping".into());
                 }
-                if !self.block(body, locals)? {
-                    return Err("cycle lacks a backedge".into());
-                }
+                self.repeated_calls
+                    .extend(self.calls[before..].iter().map(|&(id, _)| id));
                 return Ok(false);
             }
             Exit::Repeat => return Ok(false),
+            Exit::Transfer { versions, .. } => {
+                let target = self.targets.last().ok_or("transfer outside loop")?;
+                let mut current: Vec<_> = locals
+                    .iter()
+                    .filter_map(|(&id, v)| v.writable_binding.map(|b| (b, id)))
+                    .collect();
+                current.sort_unstable();
+                if current != *versions
+                    || target.iter().any(|&(binding, id, changes)| {
+                        !changes && !current.contains(&(binding, id))
+                    })
+                {
+                    return Err("invalid transfer edge state".into());
+                }
+                return Ok(false);
+            }
             Exit::Resume => return Ok(true),
             Exit::Join {
                 branch,
@@ -1037,59 +1082,44 @@ fn run_block(
                     .map(Outcome::Return)
             }
             Exit::Loop {
-                stop,
                 condition,
                 body,
                 next,
                 ..
             } => {
-                let t = super::interval::Translation::read(condition, body, *stop)
-                    .ok_or("invalid recurrence")?;
+                let Exit::Loop { carried, .. } = &b.exit else {
+                    unreachable!()
+                };
+                let t = super::induction::Proof::establish(condition, body, carried, &|id| {
+                    callee(table, id)
+                })
+                .ok_or("invalid recurrence")?;
                 let initial = locals.get(&t.driver).ok_or("missing driver")?.number()?;
                 let limit =
                     run_expr(t.limit, locals, table, obligations, steps, depth + 1)?.number()?;
-                let mut k = super::interval::crossings(initial, t.op, limit, t.step)
-                    .ok_or("unproved crossing count")?;
-                let mut skipped = 0;
-                if let Some(stop) = stop {
-                    let distance = stop
-                        .bound
-                        .checked_sub(initial)
-                        .ok_or("invalid stop distance")?;
-                    let hit = distance / t.step;
-                    if hit > 0 && hit <= k && distance % t.step == 0 {
-                        if stop.returns() {
-                            return Ok(Outcome::Return(Value::Num(stop.bound)));
-                        }
-                        if stop.skips() {
-                            skipped = stop.bound;
-                        } else {
-                            k = hit;
-                        }
-                    }
+                let (k, returned) = t.finish(initial, limit).ok_or("unproved crossing count")?;
+                if let Some(value) = returned {
+                    return Ok(Outcome::Return(Value::Num(
+                        value
+                            .evaluate(|id| locals.get(&id)?.number().ok())
+                            .ok_or("invalid return expression")?,
+                    )));
                 }
                 for update in t.updates {
                     let x = locals
-                        .get(&update.input)
+                        .get(&update.edge.input)
                         .ok_or("missing carried value")?
                         .number()?;
-                    let delta = if let Some(d) = update.delta {
-                        k.checked_mul(d)
-                    } else {
-                        // Sum x(1)..x(k), omitting the unique skipped term.
-                        k.checked_mul(k + 1)
-                            .and_then(|v| (v / 2).checked_mul(t.step))
-                            .and_then(|v| initial.checked_mul(k)?.checked_add(v))
-                            .and_then(|sum| sum.checked_sub(skipped))
-                    };
+                    let delta = update.displacement(initial, t.step, k);
                     let exit = delta
                         .and_then(|d| x.checked_add(d))
                         .ok_or("unrepresentable loop exit")?;
-                    locals.insert(update.output, Value::Num(exit));
+                    locals.insert(update.edge.output, Value::Num(exit));
                 }
                 next
             }
             Exit::Cycle { .. } | Exit::Repeat => return Err(Stop::Diverges),
+            Exit::Transfer { .. } => return Err("unexpected top-level transfer".into()),
             Exit::Resume => return Ok(Outcome::Resume),
             Exit::Join {
                 branch,

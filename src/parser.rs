@@ -78,85 +78,10 @@ pub enum Statement<'a> {
         branch: Box<Exit<'a>>,
     },
     While {
-        prefix: Option<Box<Block<'a>>>,
-        stop: Option<Stop>,
         site: Token<'a>,
         condition: Expression<'a>,
         body: Box<Block<'a>>,
     },
-}
-
-/// Equality on the updated driver, tested before the next header visit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Stop {
-    pub bound: i128,
-    pub action: Action,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Action {
-    Break,
-    Return,
-    Continue,
-}
-impl Stop {
-    pub fn returns(self) -> bool {
-        self.action == Action::Return
-    }
-    pub fn skips(self) -> bool {
-        self.action == Action::Continue
-    }
-}
-
-fn latch(condition: &Expression, body: &Block, header: Token) -> Option<Stop> {
-    let Expression::Binary(_, lhs, _) = condition else {
-        return None;
-    };
-    let Expression::Atom(driver) = &**lhs else {
-        return None;
-    };
-    let (test, skip) = match body.statements.as_slice() {
-        [.., test, Statement::Set { .. }] => (test, true),
-        [.., test] => (test, false),
-        _ => return None,
-    };
-    let Statement::Branch { branch, .. } = test else {
-        return None;
-    };
-    let Exit::If {
-        name,
-        op,
-        bound,
-        yes,
-        no,
-    } = branch.as_ref()
-    else {
-        return None;
-    };
-    if driver.kind != "identifier"
-        || name.text != driver.text
-        || op.text != "=="
-        || !yes.statements.is_empty()
-        || !no.statements.is_empty()
-        || !matches!(no.exit, Exit::Fallthrough(_))
-        || !matches!(body.exit, Exit::Fallthrough(_))
-    {
-        return None;
-    }
-    let action = match yes.exit {
-        Exit::Continue { header: target, .. } if target == header && skip => Action::Continue,
-        Exit::Break { header: target, .. } if target == header && !skip => Action::Break,
-        Exit::Return(Expression::Atom(result))
-            if !skip && result.kind == "identifier" && result.text == driver.text =>
-        {
-            Action::Return
-        }
-        _ => return None,
-    };
-    Some(Stop {
-        bound: *bound,
-        action,
-    })
 }
 
 #[derive(Debug)]
@@ -198,6 +123,19 @@ pub enum Exit<'a> {
 }
 
 impl<'a> Exit<'a> {
+    // A one-pass region cannot absorb an edge to the eliminated header.
+    fn transfers_to(&self, site: Token<'a>) -> bool {
+        match self {
+            Self::Break { header, .. } | Self::Continue { header, .. } => *header == site,
+            _ => self.arms().is_some_and(|arms| {
+                arms.iter().any(|arm| {
+                    arm.exit.transfers_to(site) || arm.statements.iter().any(|stmt|
+                    matches!(stmt, Statement::Branch { branch, .. } if branch.transfers_to(site)))
+                })
+            }),
+        }
+    }
+
     pub(crate) fn arms(&self) -> Option<[&Block<'a>; 2]> {
         match self {
             Self::If { yes, no, .. } | Self::When { yes, no, .. } => Some([yes, no]),
@@ -424,6 +362,10 @@ impl<'a> Parser<'a> {
                     body.exit,
                     Exit::Break { .. } | Exit::Return(_) | Exit::ReturnUnit(_)
                 ) {
+                    if body.statements.iter().any(|stmt|
+                        matches!(stmt, Statement::Branch { branch, .. } if branch.transfers_to(site))) {
+                        return Err(site.error("cannot eliminate a loop with earlier transfers"));
+                    }
                     if let Exit::Break { site: end, header } = body.exit {
                         if header != site {
                             return Err(end.error("incorrect loop target"));
@@ -453,29 +395,7 @@ impl<'a> Parser<'a> {
                         Exit::Cycle(site, Box::new(body))
                     };
                 }
-                let stop = latch(&condition, &body, site);
-                if let Some(action) = stop {
-                    body.statements
-                        .remove(body.statements.len() - 1 - usize::from(action.skips()));
-                }
-                // Iteration-local work preceding the carried assignments
-                // has its own lifetime. Its declarations cannot escape.
-                let count = body
-                    .statements
-                    .iter()
-                    .take_while(|stmt| {
-                        matches!(stmt, Statement::Bind { .. } | Statement::While { .. })
-                    })
-                    .count();
-                let prefix = (count > 0).then(|| {
-                    Box::new(Block {
-                        statements: body.statements.drain(..count).collect(),
-                        exit: Exit::Fallthrough(site),
-                    })
-                });
                 statements.push(Statement::While {
-                    prefix,
-                    stop,
                     site,
                     condition,
                     body: Box::new(body),

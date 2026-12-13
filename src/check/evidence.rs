@@ -74,14 +74,8 @@ fn source_sites(
                             );
                         }
                         Statement::While {
-                            condition,
-                            body,
-                            prefix,
-                            ..
+                            condition, body, ..
                         } => {
-                            if let Some(prefix) = prefix {
-                                blocks.push(prefix);
-                            }
                             expressions.push(condition);
                             blocks.push(body);
                         }

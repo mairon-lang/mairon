@@ -69,6 +69,7 @@ fn emit_block(out: &mut String, block: &Block) {
         Exit::Cycle { .. }
         | Exit::Loop { .. }
         | Exit::Repeat
+        | Exit::Transfer { .. }
         | Exit::Resume
         | Exit::Join { .. } => {
             unreachable!("checked bootstrap subset")

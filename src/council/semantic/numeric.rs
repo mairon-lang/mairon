@@ -28,6 +28,10 @@ struct Obligation {
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Coverage {
+    #[serde(skip)]
+    pub(crate) evidence: crate::check::native::Evidence,
+    #[serde(skip)]
+    pub(crate) loops: HashMap<(usize, usize), crate::council::interval::LoopDomain>,
     proved: Vec<Obligation>,
     forge_checked: Vec<Obligation>,
     trusted_returns: Vec<Obligation>,
@@ -76,6 +80,7 @@ impl Difference {
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Origin {
+    Header(usize, usize),
     Local(usize),
     Arithmetic(usize),
 }
@@ -460,131 +465,69 @@ impl Replay<'_, '_> {
 
     fn induction(
         &mut self,
+        site: usize,
         condition: &Term,
         body: &Body,
-        strides: &[Option<i128>],
-        stop: Option<crate::parser::Stop>,
-        c: &Contract,
+        carried: &[crate::check::native::Carry],
         locals: &mut Locals,
-    ) -> Option<(Range, Locals)> {
-        let TermKind::Compare(op, left, right) = &condition.kind else {
-            return None;
-        };
-        let TermKind::Read(driver) = left.kind else {
-            return None;
-        };
-        let initial = locals.get(&driver.version)?.range;
-        let limit = match right.kind {
-            TermKind::Literal(n) => Range::literal(n),
-            TermKind::Read(limit) if !limit.declaration.writable => {
-                locals.get(&limit.version)?.range
+    ) -> Option<Locals> {
+        use crate::check::native::{Exit, Expr};
+        let guard = self.ir.native_expr(condition).ok()?;
+        let region = self.ir.native_block(body).ok()?;
+        let proof = crate::council::induction::Proof::establish(&guard, &region, carried, &|id| {
+            let f = self
+                .ir
+                .functions
+                .iter()
+                .find(|f| f.contract.name.offset == id)?;
+            if !f.contract.effects.is_empty() {
+                return None;
             }
+            let b = self.ir.native_block(&f.body).ok()?;
+            if !b.bindings.is_empty() {
+                return None;
+            }
+            let Exit::Return(value) = b.exit else {
+                return None;
+            };
+            Some((
+                f.contract
+                    .parameters
+                    .iter()
+                    .map(|(p, _)| p.name.offset)
+                    .collect(),
+                value,
+            ))
+        })?;
+        let initial = locals.get(&proof.driver)?.range;
+        let limit = match proof.limit {
+            Expr::Local(id) => locals.get(id)?.range,
+            Expr::Constant(n) => Range::literal(*n),
             _ => return None,
         };
-        if !limit.fits_native() || body.statements.len() != strides.len() {
-            return None;
-        }
-        let mut updates = Vec::new();
-        let mut seen = HashSet::new();
-        let mut step = None;
-        let mut driver_output = None;
-        for (index, (statement, &stride)) in body.statements.iter().zip(strides).enumerate() {
-            let Instruction::Set(target, value) = statement else {
-                return None;
-            };
-            let TermKind::Arithmetic(operation, lhs, rhs) = &value.kind else {
-                return None;
-            };
-            let TermKind::Read(input) = &lhs.kind else {
-                return None;
-            };
-            if input.version != target.version || !seen.insert(target.declaration.name.offset) {
-                return None;
-            }
-            if index + 1 == strides.len() && stop.is_some_and(|s| s.skips()) {
-                if stride.is_some()
-                    || *operation != Arithmetic::Add
-                    || *op != Comparison::Less
-                    || !matches!(rhs.kind,TermKind::Read(x) if Some(x.version)==driver_output)
-                {
-                    return None;
-                }
-                updates.push((target, None, false));
-                continue;
-            }
-            let stride = stride?;
-            let TermKind::Literal(n) = &rhs.kind else {
-                return None;
-            };
-            if !Range::literal(*n).fits_native()
-                || match operation {
-                    Arithmetic::Add => *n != stride,
-                    Arithmetic::Subtract => n.checked_neg() != Some(stride),
-                    _ => true,
-                }
-            {
-                return None;
-            }
-            let controls = input.version == driver.version;
-            if controls {
-                step = Some(stride);
-                driver_output = Some(target.site.offset);
-            }
-            updates.push((target, Some(stride), controls));
-        }
-        let progress = crate::council::interval::Progress::verify(initial, *op, limit, step?)?;
+        let active = proof
+            .active(initial, limit, locals.get(&proof.driver)?.family)?
+            .1;
+        let changes = crate::check::discovery::changes(&proof, active)?;
+        let domains = proof.domains(initial, limit, &changes, |id| {
+            locals.get(&id).map(|w| (w.range, w.family))
+        })?;
+        self.coverage.evidence.changes.insert(site, changes);
         let mut invariant = locals.clone();
-        let mut driver_range = None;
-        for (target, stride, controls) in updates {
-            let word = *locals.get(&target.version)?;
-            let (header, exit) = match stride {
-                Some(d) => progress.bounds(word.range, d, controls, word.family)?,
-                None => progress.accumulation(word.range, word.family)?,
-            };
-            if controls {
-                crate::check::native::compare_strategy(header.bounds(), limit.bounds())?;
-                driver_range = Some(header);
-                if let Some(stop) = stop {
-                    if word.family == NumFamily::Natural && stop.bound < 0
-                        || (stop.returns()
-                            && !matches!(c.result,Type::Num(f,None) if f==word.family))
-                    {
-                        return None;
-                    }
-                    crate::check::native::compare_strategy(
-                        header.bounds(),
-                        crate::check::native::Bounds::singleton(stop.bound),
-                    )?;
-                }
-            }
-            if !self.contract(
-                c,
-                target.site,
-                "loop assignment",
-                target.declaration.ty,
-                Some(Word::ranged(word.family, header)),
-            ) {
-                return None;
-            }
-            let id = target.site.offset;
-            let current = Word::ranged(word.family, header).with_origin(Origin::Local(id));
-            invariant.define(id, None, current);
-            invariant.define(target.version, Some(id), current);
+        for (u, d) in domains {
+            let word = *locals.get(&u.input)?;
+            self.coverage.loops.insert((site, u.output), d);
+            let current = Word::ranged(word.family, Range::from_bounds(d.iteration))
+                .with_origin(Origin::Header(site, u.output));
+            invariant.header(u.input, current, site, word.range, d.change);
             locals.define(
-                id,
+                u.output,
                 None,
-                Word::ranged(
-                    word.family,
-                    if stop.is_some_and(|s| !s.returns() && !s.skips()) {
-                        header
-                    } else {
-                        exit
-                    },
-                )
-                .with_origin(Origin::Local(id)),
+                Word::ranged(word.family, Range::from_bounds(d.exit))
+                    .with_origin(Origin::Local(u.output)),
             );
         }
-        Some((driver_range?, invariant))
+        Some(invariant)
     }
 
     fn block(
@@ -612,21 +555,20 @@ impl Replay<'_, '_> {
                     site,
                     condition,
                     body,
-                    strides,
-                    prefix,
-                    stop,
+                    carried,
                 } => {
-                    if let Some((driver, mut invariant)) =
-                        self.induction(condition, body, strides, *stop, c, locals)
+                    if let Some(mut invariant) =
+                        self.induction(site.offset, condition, body, carried, locals)
                     {
-                        if let Some(prefix) = prefix {
-                            self.block(prefix, c, &mut invariant, ret_range);
-                        }
-                        if stop.is_some_and(|s| s.returns()) {
-                            *ret_range = Some(ret_range.map_or(driver, |r| r.join(driver)));
-                        }
+                        self.block(body, c, &mut invariant, ret_range);
                     } else {
-                        self.coverage.unproved_binding.get_or_insert_with(|| site.property("F1105","bounds","cannot establish finite inductive bounds or preserve the loop binding contracts"));
+                        self.coverage.unproved_binding.get_or_insert_with(|| {
+                            site.property(
+                                "F1105",
+                                "bounds",
+                                "cannot establish finite inductive domains on every loop edge",
+                            )
+                        });
                         return false;
                     }
                     continue;
@@ -689,7 +631,18 @@ impl Replay<'_, '_> {
             let before = self.coverage.forge_checked.len();
             let word = self.term(value, c, locals);
             if let Some((site, kind)) = obligation {
-                let contract = self.contract(c, site, kind, binding.ty, word);
+                let mut checked = word;
+                if let (Some(w), Type::Num(_, Some(_))) = (&mut checked, binding.ty) {
+                    if let Some(range) = self
+                        .ir
+                        .native_expr(value)
+                        .ok()
+                        .and_then(|e| locals.conserved(&e))
+                    {
+                        w.range = range;
+                    }
+                }
+                let contract = self.contract(c, site, kind, binding.ty, checked);
                 if (!contract || before != self.coverage.forge_checked.len())
                     && self.coverage.unproved_binding.is_none()
                 {
@@ -717,9 +670,15 @@ impl Replay<'_, '_> {
                 body,
                 input,
                 output,
-                invariant,
-                ..
             } => {
+                let candidate = locals.get(&input.version).and_then(|w| {
+                    let region = self.ir.native_block(body).ok()?;
+                    crate::check::discovery::interval(&region, input.version, *output, w.range)
+                });
+                if let Some(b) = candidate {
+                    self.coverage.evidence.cycles.insert(*output, b);
+                }
+                let invariant = &candidate;
                 let mut header = locals.clone();
                 let initialized = match (invariant, locals.get(&input.version)) {
                     (None, None) => matches!(input.declaration.ty, Type::Bool),
@@ -752,7 +711,7 @@ impl Replay<'_, '_> {
                 }
                 return false;
             }
-            End::Repeat(_) => return false,
+            End::Repeat(_) | End::Transfer { .. } => return false,
             End::Fallthrough { .. } => return true,
             End::Return { value, trusted } => {
                 let word = self.term(value, c, locals);

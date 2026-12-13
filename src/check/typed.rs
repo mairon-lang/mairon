@@ -60,13 +60,10 @@ pub(crate) struct Body<'a> {
 
 pub(crate) enum Instruction<'a> {
     Loop {
-        prefix: Option<Box<Body<'a>>>,
         site: Token<'a>,
         condition: Term<'a>,
         body: Box<Body<'a>>,
-        // A missing stride denotes the final conditional sum of the driver.
-        strides: Vec<Option<i128>>,
-        stop: Option<crate::parser::Stop>,
+        carried: Vec<native::Carry>,
     },
     Bind(BindingDecl<'a>, Term<'a>),
     Set(Local<'a>, Term<'a>),
@@ -90,12 +87,16 @@ pub(crate) struct Join {
 }
 
 pub(crate) enum End<'a> {
+    Transfer {
+        site: Token<'a>,
+        leaves: bool,
+        versions: BTreeMap<usize, usize>,
+    },
     Cycle {
         site: Token<'a>,
         body: Box<Body<'a>>,
         input: Local<'a>,
         output: usize,
-        invariant: Option<native::Bounds>,
     },
     Repeat(Token<'a>),
     Fallthrough {
@@ -136,6 +137,7 @@ impl<'a> End<'a> {
             } => Some([success, failure]),
             Self::Cycle { .. }
             | Self::Repeat(_)
+            | Self::Transfer { .. }
             | Self::Return { .. }
             | Self::Fallthrough { .. } => None,
         }
@@ -348,14 +350,8 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
                     term(value, caller, functions, sites);
                 }
                 Instruction::Loop {
-                    condition,
-                    body,
-                    prefix,
-                    ..
+                    condition, body, ..
                 } => {
-                    if let Some(prefix) = prefix {
-                        block(prefix, caller, functions, sites);
-                    }
                     term(condition, caller, functions, sites);
                     block(body, caller, functions, sites);
                 }
@@ -373,7 +369,7 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
     ) {
         match exit {
             End::Cycle { body, .. } => block(body, caller, functions, sites),
-            End::Repeat(_) | End::Fallthrough { .. } => {}
+            End::Repeat(_) | End::Transfer { .. } | End::Fallthrough { .. } => {}
             End::Return { value, .. } => term(value, caller, functions, sites),
             End::When { condition, yes, no } => {
                 term(condition, caller, functions, sites);
@@ -560,100 +556,30 @@ impl<'a> Resolver<'a, '_> {
                         joins,
                     }
                 }
-                Statement::While { site, condition, body, stop,prefix } => {
+                Statement::While { site, condition, body } => {
                     let condition = self.expr(function.module, condition, &scope, None)?;
                     Self::public_guard(&condition)?;
-                    let unsupported = || {
-                        site.error(concat!(
-                            "while requires independent inductive verification: ",
-                            "expected a monotone counter and distinct constant-step assignments"
-                        ))
+                    let body = Box::new(self.block(function,body,scope.clone())?);
+                    let End::Fallthrough { versions, .. } = &body.exit else {
+                        return Err(site.error("while requires independent inductive verification of the backedge"));
                     };
-                    if !matches!(body.exit, Exit::Fallthrough(_)) || body.statements.is_empty() || !body.statements.iter().all(|s| matches!(s, Statement::Set {..})) {
-                        return Err(unsupported());
-                    }
-                    let prefix=prefix.as_ref().map(|p|self.block(function,p,scope.clone()).map(Box::new)).transpose()?;
-                    if let Some(p)=&prefix {self.iteration_locals(p,*site)?;}
-                    let body = Box::new(self.block(function, body, scope.clone())?);
-                    // Discover a shared affine basis x(k) = x(0) + k*d.
-                    // Council separately checks each coefficient against the actual term.
-                    let mut strides = Vec::new();
-                    let mut seen = HashSet::new();
-                    for (index,update) in body.statements.iter().enumerate() {
-                        let Instruction::Set(target, value) = update else { return Err(unsupported()) };
-                        let TermKind::Arithmetic(op, left, right) = &value.kind else { return Err(unsupported()) };
-                        let TermKind::Read(read) = &left.kind else { return Err(unsupported()) };
-                        if read.version != target.version || !seen.insert(target.declaration.name.offset) {
-                            return Err(unsupported());
-                        }
-                        if index+1==body.statements.len() && stop.is_some_and(|s|s.skips()) {
-                            if *op!=Arithmetic::Add || !matches!(right.kind,TermKind::Read(_)) {return Err(unsupported());}
-                            strides.push(None);
-                        } else {
-                            let TermKind::Literal(n) = &right.kind else { return Err(unsupported()) };
-                            strides.push(Some(match op {
-                                Arithmetic::Add => *n,
-                                Arithmetic::Subtract => n.checked_neg().ok_or_else(unsupported)?,
-                                _ => return Err(unsupported()),
-                            }));
-                        }
-                        scope.insert(target.site.text, (target.declaration, target.site.offset));
-                    }
-                    if let Some(stop) = stop {
-                        let TermKind::Compare(_,driver,_) = &condition.kind else {return Err(unsupported());};
-                        if stop.returns() && !matches!(function.result,Type::Num(f,None) if driver.ty.num_family()==Some(f)) {
-                            return Err(site.error("loop return requires a matching unrefined numeric result"));
+                    let mut carried = Vec::new();
+                    for (decl, version) in scope.values_mut() {
+                        let binding = decl.name.offset;
+                        if let Some(&output) = versions.get(&binding) {
+                            if *version != output {
+                                carried.push(native::Carry {binding,input:*version,output});
+                                *version = output;
+                            }
                         }
                     }
-                    Instruction::Loop { site: *site, condition, body, strides,stop:*stop,prefix }
+                    carried.sort_by_key(|edge| edge.binding);
+                    Instruction::Loop { site: *site, condition, body, carried }
                 }
             });
         }
         let exit = self.exit(function, &body.exit, &scope)?;
         Ok(Body { statements, exit })
-    }
-
-    fn iteration_locals(&self, prefix: &Body, site: Token) -> Result<(), Diagnostic> {
-        fn scalar(t: &Term) -> bool {
-            matches!(t.ty, Type::Num(..) | Type::Bool | Type::Unit)
-                && matches!(
-                    t.kind,
-                    TermKind::Read(_) | TermKind::Literal(_) | TermKind::Bool(_)
-                )
-        }
-        let mut private = HashSet::new();
-        let bad = || {
-            site.error("iteration-local work requires public scalar bindings and nested loops updating only local state")
-        };
-        for statement in &prefix.statements {
-            match statement {
-                Instruction::Bind(binding, term) => {
-                    let allowed = match &term.kind {
-                        TermKind::Call {
-                            target, arguments, ..
-                        } => {
-                            self.contracts[*target].effects.is_empty()
-                                && arguments.iter().all(scalar)
-                        }
-                        _ => scalar(term),
-                    };
-                    if !allowed || !matches!(binding.ty, Type::Num(..) | Type::Bool | Type::Unit) {
-                        return Err(bad());
-                    }
-                    private.insert(binding.name.offset);
-                }
-                Instruction::Loop { body, stop, .. } if !stop.is_some_and(|s| s.returns()) => {
-                    for update in &body.statements {
-                        if !matches!(update,Instruction::Set(target,_) if private.contains(&target.declaration.name.offset))
-                        {
-                            return Err(bad());
-                        }
-                    }
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(())
     }
 
     fn exit(
@@ -665,60 +591,30 @@ impl<'a> Resolver<'a, '_> {
         Ok(match exit {
             Exit::Cycle(site, source) => {
                 let body = Box::new(self.block(function, source, scope.clone())?);
-                let unsupported = || {
-                    site.error(
-                        "cannot establish a bounded inductive invariant for indefinite repetition",
-                    )
+                let End::Fallthrough { versions, .. } = &body.exit else {
+                    return Err(site.error("missing cycle continuation"));
                 };
-                let [Instruction::Branch { branch, joins, .. }] = body.statements.as_slice() else {
-                    return Err(unsupported());
+                let mut changed = scope.values().filter_map(|&(declaration, version)| {
+                    let output = *versions.get(&declaration.name.offset)?;
+                    (output != version).then_some((
+                        Local {
+                            site: declaration.name,
+                            declaration,
+                            version,
+                        },
+                        output,
+                    ))
+                });
+                let Some((input, output)) = changed.next() else {
+                    return Err(site.error("missing cycle edge"));
                 };
-                let [join] = joins.as_slice() else {
-                    return Err(unsupported());
-                };
-                let (input, mut candidate) = match branch.as_ref() {
-                    End::If { local, bound, .. } => {
-                        (*local, Some(native::Bounds::singleton(*bound)))
-                    }
-                    End::When {
-                        condition:
-                            Term {
-                                kind: TermKind::Read(local),
-                                ..
-                            },
-                        ..
-                    } => (*local, None),
-                    _ => return Err(unsupported()),
-                };
-                if input.declaration.name.offset != join.binding {
-                    return Err(unsupported());
-                }
-                for arm in branch.arms().ok_or_else(unsupported)? {
-                    let [Instruction::Set(target, value)] = arm.statements.as_slice() else {
-                        return Err(unsupported());
-                    };
-                    if !matches!(arm.exit, End::Fallthrough { .. })
-                        || target.version != input.version
-                    {
-                        return Err(unsupported());
-                    }
-                    match (&mut candidate, &value.kind) {
-                        (None, TermKind::Bool(_)) => (),
-                        (Some(range), TermKind::Literal(n)) => {
-                            range.lo = range.lo.min(*n);
-                            range.hi = range.hi.max(*n);
-                        }
-                        (Some(_), TermKind::Arithmetic(_, a, b))
-                            if matches!(a.kind,TermKind::Read(x) if x.version==input.version)
-                                && matches!(b.kind, TermKind::Literal(_)) => {}
-                        _ => return Err(unsupported()),
-                    }
+                if changed.next().is_some() {
+                    return Err(site.error("cannot establish a joint indefinite domain"));
                 }
                 End::Cycle {
                     site: *site,
-                    output: join.version,
                     input,
-                    invariant: candidate,
+                    output,
                     body,
                 }
             }
@@ -744,7 +640,11 @@ impl<'a> Resolver<'a, '_> {
                 if header.text != "while" || header.offset >= site.offset {
                     return Err(site.error("invalid enclosing while for loop transfer"));
                 }
-                return Err(site.error("loop transfer requires independent inductive verification"));
+                End::Transfer {
+                    site: *site,
+                    leaves: matches!(exit, Exit::Break { .. }),
+                    versions: Self::scalar_versions(scope),
+                }
             }
             Exit::Return(value) | Exit::Shadow(_, value) => {
                 let value =

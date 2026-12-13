@@ -119,6 +119,7 @@ mod evidence;
 pub(crate) use evidence::verify_call_record;
 mod flow;
 pub(crate) use flow::Origins;
+pub(crate) mod discovery;
 pub mod native;
 pub(crate) mod typed;
 use typed::{BindingDecl, Body, Contract, End, Instruction, Local, Term, TermKind, TypedFunction};
@@ -224,6 +225,8 @@ pub fn check<'a>(
     let checker = Checker {
         typed: &typed,
         inferred_returns: numeric.inferred_returns(),
+        cycles: &numeric.evidence.cycles,
+        loops: &numeric.loops,
     };
     let mut order: Vec<_> = typed.functions.iter().collect();
     order.sort_unstable_by_key(|f| std::cmp::Reverse(typed.bounds[&f.contract.name.offset].0));
@@ -413,12 +416,7 @@ fn shadow_sites<'a>(block: &Block<'a>, sites: &mut Vec<Token<'a>>) {
     for statement in &block.statements {
         match statement {
             Statement::Branch { branch, .. } => shadow_exit_sites(branch, sites),
-            Statement::While { body, prefix, .. } => {
-                if let Some(prefix) = prefix {
-                    shadow_sites(prefix, sites);
-                }
-                shadow_sites(body, sites)
-            }
+            Statement::While { body, .. } => shadow_sites(body, sites),
             _ => {}
         }
     }
@@ -1098,6 +1096,8 @@ impl<'a> Module<'a> {
 struct Checker<'a, 'r> {
     typed: &'r typed::TypedProject<'a>,
     inferred_returns: &'r HashMap<usize, native::Bounds>,
+    cycles: &'r HashMap<usize, native::Bounds>,
+    loops: &'r HashMap<(usize, usize), crate::council::interval::LoopDomain>,
 }
 impl<'a> Checker<'a, '_> {
     fn block(
@@ -1145,111 +1145,58 @@ impl<'a> Checker<'a, '_> {
                     site,
                     condition,
                     body,
-                    strides,
-                    prefix,
-                    stop,
+                    carried,
                 } => {
-                    // k is mathematical, never a runtime counter. At k>0 the preceding
-                    // guard held. Only unchanged bindings and the affine basis survive.
+                    if carried.is_empty() {
+                        return Err(site.error(
+                            "while requires independent inductive verification of the backedge",
+                        ));
+                    }
+                    // Header, body and successor facts are intentionally distinct.
+                    // A header symbol never reuses a snapshot's solver name.
                     state.facts.inductive = true;
-                    let k = format!("k{}", site.offset);
-                    state.facts.declare(&k, "Int");
-                    state.facts.assume(format!("(>= {k} 0)"));
-                    let mut prior = state.clone();
-                    for (update, stride) in body.statements.iter().zip(strides) {
-                        let Instruction::Set(target, _) = update else {
-                            return Err(site.error("invalid loop update"));
-                        };
-                        state.assignment_allowed(*target)?;
-                        let id = target.declaration.name.offset;
-                        let (family, initial) = state.locals[&id].value.number(*site)?;
-                        let Some(stride) = stride else {
-                            let TermKind::Compare(_, lhs, _) = &condition.kind else {
-                                return Err(site.error("invalid sum driver"));
-                            };
-                            let TermKind::Read(driver) = lhs.kind else {
-                                return Err(site.error("invalid sum driver"));
-                            };
-                            let (_, counter) = state.locals[&driver.declaration.name.offset]
-                                .value
-                                .number(*site)?;
-                            let name = format!("sum{}", target.site.offset);
-                            state.facts.declare(&name, "Int");
-                            state.facts.assume(format!("(and (<= {initial} {name}) (<= {name} (+ {initial} (* {k} {counter}))))"));
-                            state.locals.get_mut(&id).unwrap().value = Value::Num(family, name);
-                            continue;
-                        };
-                        let d = solver::smt_int(*stride);
-                        let current = format!("(+ {initial} (* {k} {d}))");
-                        prior.locals.get_mut(&id).unwrap().value =
-                            Value::Num(family, format!("(- {current} {d})"));
-                        state.locals.get_mut(&id).unwrap().value = Value::Num(family, current);
+                    let mut iteration = state.clone();
+                    let k = format!("visit{}", site.offset);
+                    for frame in [&mut state, &mut iteration] {
+                        frame.facts.declare(&k, "Int");
+                        frame.facts.assume(format!("(>= {k} 0)"));
                     }
-                    // Reusing eval(condition) here would give both tests the same
-                    // source-offset symbol. State the previous comparison directly.
-                    let TermKind::Compare(op, left, right) = &condition.kind else {
-                        return Err(site.error("cannot establish monotone loop comparison"));
-                    };
-                    if !matches!(left.kind, TermKind::Read(_))
-                        || !matches!(right.kind, TermKind::Read(_) | TermKind::Literal(_))
-                    {
-                        return Err(
-                            site.error("loop comparison requires a counter and a fixed bound")
-                        );
+                    for edge in carried {
+                        let domains=self.loops.get(&(site.offset,edge.output)).ok_or_else(||site.property("F1105","bounds","while requires independent inductive verification of finite bounds and binding contracts"))?;
+                        for (frame, bounds, tag) in [
+                            (&mut iteration, domains.iteration, "body"),
+                            (&mut state, domains.exit, "exit"),
+                        ] {
+                            let name = format!("{tag}{}_{}", site.offset, edge.output);
+                            let binding = frame
+                                .locals
+                                .get_mut(&edge.binding)
+                                .ok_or_else(|| site.error("missing loop binding"))?;
+                            let family = binding
+                                .declaration
+                                .ty
+                                .num_family()
+                                .ok_or_else(|| site.error("missing numerical family"))?;
+                            frame.facts.declare(&name, "Int");
+                            frame.facts.assume(format!(
+                                "(and (<= {} {name}) (<= {name} {}))",
+                                solver::smt_int(bounds.lo),
+                                solver::smt_int(bounds.hi)
+                            ));
+                            let (_, initial) = binding.value.number(*site)?;
+                            let lo = solver::smt_int(domains.change.lo);
+                            let hi = solver::smt_int(domains.change.hi);
+                            frame.facts.assume(format!("(and (<= (+ {initial} (* {k} {lo})) {name}) (<= {name} (+ {initial} (* {k} {hi}))))"));
+                            binding.value = Value::Num(family, name);
+                        }
+                        state.locals.get_mut(&edge.binding).unwrap().version = edge.output;
                     }
-                    let lhs = self.eval(function, left, &mut prior)?;
-                    let rhs = self.eval(function, right, &mut prior)?;
-                    let (_, a) = lhs.number(*site)?;
-                    let (_, b) = rhs.number(*site)?;
-                    state
-                        .facts
-                        .assume(format!("(or (= {k} 0) ({} {a} {b}))", op.smt()));
-                    let Value::Bool(guard) = self.eval(function, condition, &mut state)? else {
+                    let Value::Bool(guard) = self.eval(function, condition, &mut iteration)? else {
                         return Err(site.error("invalid loop guard"));
                     };
-                    let mut iteration = state.clone();
-                    iteration.facts.assume(guard.clone());
-                    if let Some(prefix) = prefix {
-                        self.block(function, prefix, iteration.clone())?
-                            .ok_or_else(|| {
-                                site.error("unexpected exit from iteration-local work")
-                            })?;
-                    }
+                    iteration.facts.assume(guard);
                     self.block(function, body, iteration)?
                         .ok_or_else(|| site.error("missing loop backedge"))?;
-                    if let Some(stop) = stop {
-                        if stop.skips() {
-                            state.facts.assume(format!("(not {guard})"));
-                        } else if stop.returns() {
-                            if state.locals.values().any(|b| {
-                                !b.moved && b.declaration.ty.ownership() == Ownership::Linear
-                            }) {
-                                return Err(site.error("loop return leaves a live resource"));
-                            }
-                            state.facts.assume(format!("(not {guard})"));
-                        } else {
-                            let TermKind::Compare(_, lhs, _) = &condition.kind else {
-                                return Err(site.error("invalid loop driver"));
-                            };
-                            let driver = self.eval(function, lhs, &mut state)?;
-                            let (_, term) = driver.number(*site)?;
-                            state.facts.assume(format!(
-                                "(or (not {guard}) (and (> {k} 0) (= {term} {})))",
-                                solver::smt_int(stop.bound)
-                            ));
-                        }
-                    } else {
-                        state.facts.assume(format!("(not {guard})"));
-                    }
-                    for update in &body.statements {
-                        if let Instruction::Set(target, _) = update {
-                            state
-                                .locals
-                                .get_mut(&target.declaration.name.offset)
-                                .unwrap()
-                                .version = target.site.offset;
-                        }
-                    }
                 }
                 Instruction::Close { site, handle } => {
                     require_disk(function, *site, "Disk.close")?;
@@ -1341,9 +1288,14 @@ impl<'a> Checker<'a, '_> {
                 site,
                 body,
                 input,
-                invariant,
-                ..
+                output,
             } => {
+                let invariant = self.cycles.get(output);
+                if invariant.is_none() && !matches!(input.declaration.ty, Type::Bool) {
+                    return Err(site.error(
+                        "cannot establish bounded inductive invariant for indefinite repetition",
+                    ));
+                }
                 let id = input.declaration.name.offset;
                 state.facts.inductive = true;
                 let symbol = format!("h{}", site.offset);
@@ -1384,6 +1336,17 @@ impl<'a> Checker<'a, '_> {
                     return Err(site.error(
                         "cannot carry a live linear resource through indefinite repetition",
                     ));
+                }
+                Ok(None)
+            }
+            End::Transfer { site, .. } => {
+                if !state.loans.is_empty()
+                    || state
+                        .locals
+                        .values()
+                        .any(|b| !b.moved && b.declaration.ty.ownership() == Ownership::Linear)
+                {
+                    return Err(site.error("loop transfer with an active loan or linear binding"));
                 }
                 Ok(None)
             }

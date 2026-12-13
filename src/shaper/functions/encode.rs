@@ -473,36 +473,11 @@ impl FunctionEmitter<'_> {
                     );
                     self.emit_store_rep(REG_RAX, self.local_rep(dest)?, self.local_offset(dest)?);
                 }
-                if let Some((guard, result)) = transfer {
-                    self.emit_load_rep(REG_RAX, self.local_rep(guard)?, self.local_offset(guard)?);
-                    self.code.extend([0x85, 0xc0, 0x0f, 0x84]);
-                    let patch = self.code.len();
+                if let Some(after) = transfer {
+                    self.code.push(0xe9);
+                    self.join_patches.push((self.code.len(), after));
                     self.code.extend([0; 4]);
-                    if let super::Transfer::Return(r) = result {
-                        self.emit_load_rep(REG_RAX, self.local_rep(r)?, self.local_offset(r)?);
-                        self.code.push(0xe9);
-                        self.epilogue_jumps.push(self.code.len());
-                        self.code.extend([0; 4]);
-                    } else {
-                        // A break skips the backedge. Continue skips only
-                        // the accumulator update and reaches the backedge.
-                        self.code.extend([0xe9, 5, 0, 0, 0]);
-                    }
-                    let distance = (self.code.len() - patch - 4) as u32;
-                    self.code[patch..patch + 4].copy_from_slice(&distance.to_le_bytes());
-                    if let super::Transfer::SkipAdd { sum, driver } = result {
-                        let start = self.code.len();
-                        self.emit_load_rep(REG_RAX, self.local_rep(sum)?, self.local_offset(sum)?);
-                        self.emit_load_rep(
-                            REG_RCX,
-                            self.local_rep(driver)?,
-                            self.local_offset(driver)?,
-                        );
-                        self.code.extend([0x48, 0x01, 0xc8]);
-                        self.emit_store_rep(REG_RAX, self.local_rep(sum)?, self.local_offset(sum)?);
-                        let skip = (self.code.len() - start) as u32;
-                        self.code[start - 4..start].copy_from_slice(&skip.to_le_bytes());
-                    }
+                    return Ok(());
                 }
                 let target = *self
                     .block_offsets

@@ -91,13 +91,15 @@ impl Analysis<'_, '_> {
                 Instruction::Loop {
                     condition,
                     body,
-                    prefix,
+                    carried,
                     ..
                 } => {
-                    if let Some(prefix) = prefix {
-                        origins = origins.join(self.block(prefix));
-                    }
                     origins = origins.join(self.expr(condition)).join(self.block(body));
+                    for edge in carried {
+                        origins = origins
+                            .join(self.locals[&edge.input])
+                            .join(self.locals[&edge.output]);
+                    }
                     continue;
                 }
                 Instruction::Close { .. } => continue,
@@ -126,6 +128,9 @@ impl Analysis<'_, '_> {
         match exit {
             End::Cycle { body, .. } => self.block(body),
             End::Repeat(_) | End::Fallthrough { .. } => Origins::default(),
+            End::Transfer { versions, .. } => versions
+                .values()
+                .fold(Origins::default(), |acc, id| acc.join(self.locals[id])),
             End::Return { value, trusted } => {
                 let mut flow = self.expr(value);
                 flow.assumption |= trusted.is_some();

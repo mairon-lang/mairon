@@ -1,6 +1,7 @@
 //! Recognize only the canonical Rust translation of this verified program.
 //! Consume exact bytes so comments, attributes and trailing items cannot hide
 //! additional Rust syntax. This checker does not invoke the source emitter.
+pub(crate) mod induction;
 use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, IntRep, Program, Scalar};
 
 struct Reader<'a>(&'a str);
@@ -83,6 +84,7 @@ impl Reader<'_> {
             Exit::Cycle { .. }
             | Exit::Loop { .. }
             | Exit::Repeat
+            | Exit::Transfer { .. }
             | Exit::Resume
             | Exit::Join { .. } => return Err("unsupported bootstrap conditional continuation"),
             Exit::Return(e) => self.expr(e)?,

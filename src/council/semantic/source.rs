@@ -184,25 +184,14 @@ impl SourceMatch<'_, '_> {
                         site,
                         condition,
                         body,
-                        prefix,
-                        stop,
                         ..
                     },
                     Statement::While {
                         site: expected,
                         condition: guard,
                         body: source,
-                        prefix: source_prefix,
-                        stop: expected_stop,
                     },
-                ) if site == expected && stop == expected_stop => {
-                    match (prefix, source_prefix) {
-                        (Some(a), Some(b)) => self.block(a, b, module, function)?,
-                        (None, None) => (),
-                        _ => {
-                            return require(false, function, "iteration locals differ from source")
-                        }
-                    };
+                ) if site == expected => {
                     self.term(condition, guard, module, function)?;
                     self.block(body, source, module, function)?;
                 }
@@ -240,6 +229,20 @@ impl SourceMatch<'_, '_> {
                 Exit::ReturnUnit(site),
             ) if value.site == *site && matches!(value.kind, TermKind::Unit) => return Ok(()),
             (End::Repeat(site), Exit::Repeat(expected)) if site == expected => return Ok(()),
+            (
+                End::Transfer {
+                    site, leaves: true, ..
+                },
+                Exit::Break { site: expected, .. },
+            )
+            | (
+                End::Transfer {
+                    site,
+                    leaves: false,
+                    ..
+                },
+                Exit::Continue { site: expected, .. },
+            ) if site == expected => return Ok(()),
             (End::Fallthrough { site, .. }, Exit::Fallthrough(expected)) if site == expected => {
                 return Ok(());
             }

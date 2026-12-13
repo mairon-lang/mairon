@@ -397,59 +397,76 @@ impl<'a> Validator<'a, '_> {
                     site,
                     condition,
                     body,
-                    strides,
-                    prefix,
-                    stop,
+                    carried,
                 } => {
-                    if let Some(prefix) = prefix {
-                        let after = self.body(prefix, c, frame.clone())?.ok_or_else(|| {
-                            site.error("iteration work cannot leave the function")
-                        })?;
+                    require(
+                        matches!(self.term(condition, c, &mut frame)?, Type::Bool),
+                        *site,
+                        "invalid loop guard",
+                    )?;
+                    // Check each edge against the lexically nearest header.
+                    // An unchanged header binding cannot be reassigned only
+                    // on a side exit with no corresponding carried cell.
+                    let mut pending = vec![body.as_ref()];
+                    while let Some(region) = pending.pop() {
+                        if let End::Transfer { versions, .. } = &region.exit {
+                            for (binding, slot) in &frame.slots {
+                                if slot.declaration.writable
+                                    && !carried.iter().any(|e| e.binding == *binding)
+                                {
+                                    require(
+                                        versions.get(binding) == Some(&slot.version),
+                                        *site,
+                                        "missing carried value on transfer edge",
+                                    )?;
+                                }
+                            }
+                        }
+                        pending.extend(region.exit.arms().into_iter().flatten());
+                        for instruction in &region.statements {
+                            if let Instruction::Branch { branch, .. } = instruction {
+                                pending.extend(branch.arms().into_iter().flatten());
+                            }
+                        }
+                    }
+                    let after = self
+                        .body(body, c, frame.clone())?
+                        .ok_or_else(|| site.error("missing loop backedge"))?;
+                    let mut expected = Vec::new();
+                    for (&binding, slot) in &mut frame.slots {
+                        let new = after
+                            .slots
+                            .get(&binding)
+                            .ok_or_else(|| site.error("missing binding after iteration"))?;
                         require(
-                            frame.slots.iter().all(|(id, old)| {
-                                after.slots.get(id).is_some_and(|new| {
-                                    old.version == new.version
-                                        && old.live == new.live
-                                        && old.shared == new.shared
-                                        && old.exclusive == new.exclusive
-                                })
-                            }) && after.slots.iter().all(|(id, slot)| {
+                            slot.live == new.live
+                                && slot.shared == new.shared
+                                && slot.exclusive == new.exclusive,
+                            *site,
+                            "loop changes ownership state",
+                        )?;
+                        if slot.version != new.version {
+                            expected.push(crate::check::native::Carry {
+                                binding,
+                                input: slot.version,
+                                output: new.version,
+                            });
+                            slot.version = new.version;
+                        }
+                    }
+                    expected.sort_by_key(|e| e.binding);
+                    require(
+                        expected == *carried
+                            && after.slots.iter().all(|(id, s)| {
                                 frame.slots.contains_key(id)
                                     || matches!(
-                                        slot.declaration.ty,
-                                        Type::Bool | Type::Unit | Type::Num(..)
+                                        s.declaration.ty,
+                                        Type::Num(..) | Type::Bool | Type::Unit
                                     )
                             }),
-                            *site,
-                            "iteration work changes outer bindings or leaves owned state",
-                        )?;
-                    }
-                    if stop.is_some_and(|s| s.returns()) {
-                        require(
-                            frame.slots.values().all(|slot| {
-                                !slot.live
-                                    || !matches!(
-                                        slot.declaration.ty,
-                                        Type::Resource(_) | Type::SecretSource(_)
-                                    )
-                            }),
-                            *site,
-                            "loop return leaves a live resource",
-                        )?;
-                    }
-                    require(
-                        matches!(self.term(condition, c, &mut frame)?, Type::Bool)
-                            && strides.len() == body.statements.len()
-                            && body
-                                .statements
-                                .iter()
-                                .all(|s| matches!(s, Instruction::Set(..))),
                         *site,
-                        "invalid affine loop",
+                        "invalid loop edge or iteration-local resource",
                     )?;
-                    frame = self
-                        .body(body, c, frame)?
-                        .ok_or_else(|| site.error("missing loop backedge"))?;
                 }
                 Instruction::Close { site, handle } => {
                     require(c.allows(Effect::Disk), *site, "file close requires Disk")?;
@@ -568,6 +585,11 @@ impl<'a> Validator<'a, '_> {
                     *site,
                     "cycle carries an owned resource or active loan",
                 )?;
+                require(
+                    self.ir.native_block(body)?.exit.all_resume(),
+                    *site,
+                    "cycle contains a function exit",
+                )?;
                 let id = input.declaration.name.offset;
                 let before = frame.clone();
                 let after = self
@@ -607,7 +629,7 @@ impl<'a> Validator<'a, '_> {
                 )?;
                 Ok(None)
             }
-            End::Fallthrough { site, versions } => {
+            End::Fallthrough { site, versions } | End::Transfer { site, versions, .. } => {
                 let expected: BTreeMap<_, _> = frame
                     .slots
                     .iter()
@@ -622,6 +644,22 @@ impl<'a> Validator<'a, '_> {
                     *site,
                     "fallthrough does not carry the current values",
                 )?;
+                if matches!(body.exit, End::Transfer { .. }) {
+                    require(
+                        frame.slots.values().all(|s| {
+                            s.shared == 0
+                                && !s.exclusive
+                                && (!s.live
+                                    || !matches!(
+                                        s.declaration.ty,
+                                        Type::Resource(_) | Type::SecretSource(_)
+                                    ))
+                        }),
+                        *site,
+                        "invalid transfer ownership",
+                    )?;
+                    return Ok(None);
+                }
                 Ok(Some(frame))
             }
             End::Return { value, trusted } => {

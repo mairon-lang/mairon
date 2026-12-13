@@ -34,6 +34,7 @@ struct Names<'a, 'p> {
     functions: HashMap<&'a str, usize>,
     refinements: HashMap<&'a str, (NumFamily, usize)>,
     locals: Locals<'a>,
+    writable: HashSet<usize>,
     join_version: &'p mut usize,
 }
 
@@ -129,6 +130,9 @@ impl<'a> Names<'a, '_> {
                     if self.locals.insert(name.text, (id, id)).is_some() {
                         return Err("duplicate source local".into());
                     }
+                    if *mutable {
+                        self.writable.insert(id);
+                    }
                     if *mutable || annotation.is_some() {
                         transitions.insert(
                             id,
@@ -195,30 +199,40 @@ impl<'a> Names<'a, '_> {
                     });
                 }
                 parser::Statement::While {
+                    site,
                     condition,
                     body,
-                    prefix,
-                    stop,
                     ..
                 } => {
                     if depth >= 64 {
                         return Err("loop nesting exceeds limit".into());
                     }
+                    let condition = self.expr(condition)?;
+                    let mut outer = self.locals.clone();
+                    let body = Box::new(self.region(&body.statements, &body.exit, depth + 1)?);
+                    let mut carried = Vec::new();
+                    for (name, (binding, input)) in &mut outer {
+                        let output = self.locals[name].1;
+                        if *input != output {
+                            carried.push(crate::check::native::Carry {
+                                binding: *binding,
+                                input: *input,
+                                output,
+                            });
+                            *input = output;
+                        }
+                    }
+                    carried.sort_by_key(|edge| edge.binding);
+                    self.locals = outer;
                     return Ok(Block {
                         bindings,
                         transitions,
                         exit: Exit::Loop {
-                            prefix: if let Some(p) = prefix {
-                                let outer = self.locals.clone();
-                                let work = self.region(&p.statements, &p.exit, depth + 1)?;
-                                self.locals = outer;
-                                Some(Box::new(work))
-                            } else {
-                                None
-                            },
-                            stop: *stop,
-                            condition: self.expr(condition)?,
-                            body: Box::new(self.region(&body.statements, &body.exit, depth + 1)?),
+                            changes: Vec::new(),
+                            site: site.offset,
+                            carried,
+                            condition,
+                            body,
                             next: Box::new(self.region(
                                 &statements[index + 1..],
                                 exit,
@@ -251,41 +265,39 @@ impl<'a> Names<'a, '_> {
                         if depth >= 64 {
                             return Err("cycle nesting exceeds limit".into());
                         }
+                        let outer = self.locals.clone();
                         let body =
                             Box::new(self.region(&source.statements, &source.exit, depth + 1)?);
-                        let Exit::Join { branch, joins, .. } = &body.exit else {
-                            return Err("expected cyclic branch".into());
-                        };
-                        let [join] = joins.as_slice() else {
-                            return Err("expected one carried binding".into());
-                        };
-                        let (input, mut invariant) = match branch.as_ref() {
-                            Exit::If { local, bound, .. } => (
-                                *local,
-                                Some(crate::check::native::Bounds::singleton(*bound)),
-                            ),
-                            Exit::When {
-                                condition: Expr::Local(local),
-                                ..
-                            } => (*local, None),
-                            _ => return Err("unsupported cyclic selector".into()),
-                        };
-                        for arm in branch.arms().ok_or("missing cyclic arms")? {
-                            if let (Some(b), [(_, Expr::Constant(n))]) =
-                                (&mut invariant, arm.bindings.as_slice())
-                            {
-                                b.lo = b.lo.min(*n);
-                                b.hi = b.hi.max(*n);
-                            }
+                        let mut changed = outer.iter().filter_map(|(name, (_, input))| {
+                            let output = self.locals.get(name)?.1;
+                            (*input != output).then_some((*input, output))
+                        });
+                        let (input, output) = changed.next().ok_or("missing cycle edge")?;
+                        if changed.next().is_some() {
+                            return Err("unexpected cyclic input".into());
                         }
+                        self.locals = outer;
                         Exit::Cycle {
                             input,
-                            output: join.version,
-                            invariant,
+                            output,
+                            invariant: None,
                             body,
                         }
                     }
                     parser::Exit::Repeat(_) => Exit::Repeat,
+                    parser::Exit::Break { .. } | parser::Exit::Continue { .. } => {
+                        let mut versions: Vec<_> = self
+                            .locals
+                            .values()
+                            .filter(|(id, _)| self.writable.contains(id))
+                            .copied()
+                            .collect();
+                        versions.sort_unstable();
+                        Exit::Transfer {
+                            leaves: matches!(source, parser::Exit::Break { .. }),
+                            versions,
+                        }
+                    }
                     parser::Exit::Fallthrough(_) => Exit::Resume,
                     parser::Exit::ReturnUnit(_) => Exit::Return(Expr::Unit),
                     parser::Exit::Return(e) => Exit::Return(self.expr(e)?),
@@ -376,6 +388,7 @@ pub(crate) fn check(
                 .collect(),
             refinements,
             locals: HashMap::new(),
+            writable: HashSet::new(),
             join_version: &mut join_version,
         };
 
@@ -412,6 +425,10 @@ pub(crate) fn check(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| e.2.text)?;
     let modules = imports.iter().map(Module::resolved).collect::<Vec<_>>();
+    let domains = super::public::loop_evidence(proof)?;
+    for f in &mut functions {
+        f.body.exit.attach_domains(&domains);
+    }
     let bytes = super::public::encode(entry, &modules, &functions, &refinements)?;
     if bytes != proof {
         return Err("source declarations or body disagree with semantic evidence".into());
@@ -575,7 +592,8 @@ mod tests {
         let error = super::check(&programs, &imports, &[]).unwrap_err();
         assert!(error.contains("requires exported function"), "{error}");
         programs[1].functions[0].public = true;
-        let error = super::check(&programs, &imports, &[]).unwrap_err();
+        let unrelated = super::super::public::encode(0, &[], &[], &[]).unwrap();
+        let error = super::check(&programs, &imports, &unrelated).unwrap_err();
         assert!(error.contains("disagree with semantic evidence"), "{error}");
     }
 }

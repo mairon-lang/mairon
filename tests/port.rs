@@ -107,6 +107,8 @@ fn cl03_unit_requires_an_explicit_typed_return() {
 
 #[test]
 fn affine_induction() {
+    forge("check","type Total = natural where itself == 50 function main() -> natural { start remaining at 13 start produced at 11 while remaining > 0 { bind total: Total to produced + remaining * 3 set remaining to remaining - 1 set produced to produced + 2 } return produced }",Some(""));
+    forge("check", "function main() -> natural { start n at 0 while n < 3 { while n < 2 { if n == 1 { continue } break } set n to n + 1 } return n }", Some("earlier transfers"));
     // The true guard on the previous iteration and the false exit guard
     // must not share a symbol. Even a nonempty loop has reachable exits.
     for source in [
@@ -122,8 +124,12 @@ fn affine_induction() {
     ] { forge("check",source,None); }
     for source in [
         "function main() -> natural { start i at 0 while i < 10 { set i to i - 1 } return i }",
+        "function main() -> natural { start i at 0 while i < 10 { set i to i - 1 set i to i + 2 } return i }",
+        "type Cap = natural where itself <= 10 function main() -> natural { start n: Cap at 0 while n < 10 { set n to n + 2 set n to n - 1 } return n }",
+        "function main() -> natural { start n at 0 start s at 2 while n < 10 { if n == 4 { set s to 0 break } set n to n + 1 } return 5 / s }",
+        "function main() -> natural { start n at 0 while n < 10 { if n == 3 { continue } set n to n + 1 } return n }",
         "function main() -> unit { start x at 0 while true { set x to x + 1 } }",
-        "function main() -> natural { start x at 0 while x < 5 { start y at 0 while y < 5 { set y to y + 1 set x to x + 1 } set x to x + 1 } return x }",
+        "function main() -> natural { start x at 0 while x < 5 { start y at 0 while y < 5 { set y to y + 1 set x to x - 1 } set x to x + 1 } return x }",
         "function main() -> natural { start x at 0 while x < 5 { bind snapshot to x set x to x + 1 } return snapshot }",
         "function main() -> unit { start x at 0 while true { if x == 10 { set x to 0 } else { set x to x + 2 } } }",
         "function main() -> unit { start x at 11 while true { if x == 10 { set x to 0 } else { set x to x + 1 } } }",
@@ -188,6 +194,7 @@ fn cl03_native_indefinite_entry_has_no_result() {
     for program in [
         "function main() -> unit { while true {} }",
         "function main() -> natural { start n at 42 while true { continue } }",
+        "function main() -> unit { start n at 0 while true { if n < 30 { bind old to n set n to old + 1 set n to n + 2 } else { set n to 0 } } }",
         "function main() -> unit { start active at false while true { if active { set active to false } else { set active to true } } }",
         "function main() -> unit { start counter at 0 while true { if counter == 100 { set counter to 0 } else { set counter to counter + 1 } } }",
         "function main() -> natural { if true { while true {} } else { return 7 } }",
@@ -328,6 +335,17 @@ fn cl03_native_affine_loops() {
     };
     for (program, expected) in [
         (include_str!("../examples/process.mai"),1000_i128),
+        ("type Total = natural where itself == 50 function main() -> natural { start remaining at 13 start produced at 11 while remaining > 0 { bind prev to produced bind total: Total to prev + remaining * 3 set remaining to remaining - 1 set produced to prev + 1 set produced to produced + 2 } return produced }",50),
+        ("function main() -> natural { start n at 0 start s at 2 while n < 20 { if n >= 4 { break } set n to n + 1 set s to s + 3 } return s }",14),
+        ("function main() -> natural { start n at 0 start s at 2 while n < 20 { if n >= 4 { return s + 1 } set n to n + 1 set s to s + 3 } return s }",15),
+        ("function main() -> natural { start n at 0 start s at 1 while n < 6 { set n to n + 1 if n < 3 { continue } if n == 4 { continue } set s to s + 3 } return s }",10),
+        ("function main() -> natural { start n at 0 while n < 6 { if n == 3 { start j at 0 while j < 5 { set j to j + 1 if j == 2 { return j + n } } } set n to n + 1 } return 99 }",5),
+        ("function main() -> natural { start n at 0 start s at 1 while n < 4 { start j at 0 while j < 5 { set j to j + 1 if j < 3 { continue } set s to s + 2 } set n to n + 1 } return s }",25),
+        ("function main() -> natural { start x at 0 while x < 5 { start y at 0 while y < 5 { set y to y + 1 set x to x + 1 } set x to x + 1 } return x }",6),
+        ("function main() -> natural { start x at 0 start total at 3 while x < 4 { start j at 0 while j < 5 { set j to j + 1 set total to total + 2 } set x to x + 1 } return total }",43),
+        ("function main() -> natural { start n at 0 while 9 > n { bind old to n set n to 1 + old set n to n + 1 } return n }",10),
+        ("function main() -> natural { start n at 0 start s at 2 while 10 > n { if n < 4 { set s to s + 3 } else { set s to s + 7 } set n to n + 1 } return s }",56),
+        ("type Small = natural where itself <= 100 function work(x: Small) -> natural { return 2 + x } function main() -> natural { start n at 0 while n < 10 { set n to work(n) } return n }",10),
         ("function main() -> natural { start x at 0 while true { while x < 5 { set x to x + 1 if x == 3 { return x } } break } return 99 }",3),
         ("function main() -> natural { start x at 18446744073709551612 while x < 18446744073709551615 { set x to x + 1 } return x }",i128::from(u64::MAX)),
         ("function main() -> integer { start x: integer at -9223372036854775808 while x < -9223372036854775805 { set x to x + 1 } return x }",i128::from(i64::MIN)+3),
@@ -357,12 +375,104 @@ fn cl03_native_affine_loops() {
         let receipt = checked(Command::new(forge).args(["--json","verify"]).arg(&bin));
         let record: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
         assert_eq!(record["result"].to_string(), expected.to_string());
-        assert_eq!(record["function_correspondence"], "universal-symbolic-v3");
+        assert_eq!(record["function_correspondence"], "universal-symbolic-v4");
         // Verify the trillion-iteration program without executing it.
         if expected != 1000000000000 {
             assert_eq!(checked(&mut Command::new(&bin)),format!("{expected}\n").as_bytes());
         }
         fs::remove_file(&bin).unwrap();
+    }
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl03_generated_affine_families() {
+    let dir = std::env::temp_dir().join(format!("forge-generated-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
+    let forge = env!("CARGO_BIN_EXE_forge");
+    for seed in 1..=4usize {
+        let start = seed * 3;
+        let limit = start + 5 * seed + 2;
+        let mut state: Vec<_> = (0..seed).map(|j| seed + j * 7).collect();
+        let initial = state.clone();
+        let mut i = start;
+        while i < limit {
+            for (j, value) in state.iter_mut().enumerate() {
+                *value += (j + 1) * i + seed;
+            }
+            i += 2;
+        }
+        let expected = i + state.iter().sum::<usize>();
+        for variant in 0..3 {
+            let driver = ["index", "position", "cursor"][variant];
+            let mut program = format!("function main() -> natural {{ start {driver} at {start} ");
+            let mut updates = Vec::new();
+            let mut sum = driver.to_string();
+            for (j, value) in initial.iter().enumerate() {
+                let name = format!("value{j}");
+                program.push_str(&format!("start {name} at {value} "));
+                sum.push_str(&format!(" + {name}"));
+                let coefficient = j + 1;
+                updates.push(if variant == 0 {
+                    format!("set {name} to {name} + {driver} * {coefficient} + {seed} ")
+                } else {
+                    format!(
+                        "set {name} to {seed} + {name} set {name} to {coefficient} * old + {name} "
+                    )
+                });
+            }
+            if variant == 0 {
+                program.push_str(&format!(
+                    "while {driver} < {limit} {{ {}set {driver} to {driver} + 2 ",
+                    updates.concat()
+                ));
+            } else {
+                updates.reverse();
+                let step = if variant == 1 {
+                    format!("set {driver} to 1 + old set {driver} to {driver} + 1")
+                } else {
+                    format!("set {driver} to (old + 4) - 2")
+                };
+                program.push_str(&format!(
+                    "while {limit} > {driver} {{ bind old to {driver} {step} {}",
+                    updates.concat()
+                ));
+            }
+            program.push_str(&format!("}} return {sum} }}"));
+            fs::write(&source, &program).unwrap();
+            let run = |cmd: &mut Command| {
+                let output = cmd.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{program}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                output.stdout
+            };
+            run(Command::new(forge)
+                .arg("build")
+                .arg(&source)
+                .arg("-o")
+                .arg(&bin));
+            run(Command::new(forge)
+                .arg("verify")
+                .arg(&bin)
+                .arg("--source")
+                .arg(&source));
+            fs::remove_file(&source).unwrap();
+            let receipt = run(Command::new(forge).args(["--json", "verify"]).arg(&bin));
+            let record: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+            assert_eq!(record["result"], expected, "{program}");
+            assert_eq!(
+                run(&mut Command::new(&bin)),
+                format!("{expected}\n").as_bytes(),
+                "{program}"
+            );
+            fs::remove_file(&bin).unwrap();
+        }
     }
     fs::remove_dir(&dir).unwrap();
 }

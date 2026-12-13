@@ -66,13 +66,16 @@ fn index<'a, 'r>(
                 Instruction::Loop {
                     condition,
                     body,
-                    prefix,
+                    carried,
                     ..
                 } => {
-                    if let Some(prefix) = prefix {
-                        pending.push(prefix);
-                    }
                     work.push(Dependency::Expression(condition));
+                    for edge in carried {
+                        work.extend([
+                            Dependency::Local(edge.input),
+                            Dependency::Local(edge.output),
+                        ]);
+                    }
                     pending.push(body);
                     continue;
                 }
@@ -91,6 +94,9 @@ fn index<'a, 'r>(
             match exit {
                 End::Cycle { body, .. } => pending.push(body),
                 End::Repeat(_) | End::Fallthrough { .. } => (),
+                End::Transfer { versions, .. } => {
+                    work.extend(versions.values().copied().map(Dependency::Local))
+                }
                 End::Return { value, trusted } => {
                     origins.assumption |= trusted.is_some();
                     work.push(Dependency::Expression(value));

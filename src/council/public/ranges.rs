@@ -12,7 +12,7 @@ pub(super) struct VerifiedDomains {
     pub(super) param_bounds: HashMap<(usize, usize), Bounds>,
     pub(super) return_bounds: HashMap<usize, Bounds>,
     pub(super) joined_bounds: HashMap<usize, Bounds>,
-    pub(super) loop_exits: HashMap<usize, Bounds>,
+    pub(super) loop_exits: HashMap<(usize, usize), crate::council::interval::LoopDomain>,
 }
 
 struct Checker<'a> {
@@ -20,7 +20,7 @@ struct Checker<'a> {
     obligations: &'a Obligations<'a>,
     return_bounds: HashMap<usize, Bounds>,
     joined_bounds: HashMap<usize, Bounds>,
-    loop_exits: HashMap<usize, Bounds>,
+    loop_exits: HashMap<(usize, usize), crate::council::interval::LoopDomain>,
     binding_types: &'a HashMap<usize, Signature>,
 }
 
@@ -337,7 +337,14 @@ impl<'a> Checker<'a> {
                         error
                     }
                 })?;
-            self.require(function, ContractSite::Binding(*id), r)?;
+            let site = ContractSite::Binding(*id);
+            let mut checked = r;
+            if self.obligations.contains_key(&(function, site)) {
+                if let (Some(word), Some(range)) = (&mut checked, locals.conserved(expr)) {
+                    word.range = range;
+                }
+            }
+            self.require(function, site, checked)?;
             if let Some(r) = r {
                 let source = if let Expr::Local(source) = expr {
                     Some(*source)
@@ -349,62 +356,47 @@ impl<'a> Checker<'a> {
         }
         match &b.exit {
             Exit::Loop {
-                prefix,
-                stop,
+                site,
+                changes,
                 condition,
                 body,
                 next,
+                carried,
             } => {
-                use crate::council::interval::{Progress, Translation};
-                let t = Translation::read(condition, body, *stop).ok_or("invalid loop")?;
+                let t =
+                    crate::council::induction::Proof::establish(condition, body, carried, &|id| {
+                        super::callee(self.table, id)
+                    })
+                    .ok_or("unsupported mathematical transition")?;
                 self.expr(condition, locals, None)?;
                 let driver = *locals.get(&t.driver).ok_or("unknown loop driver")?;
                 let limit = self
                     .expr(t.limit, locals, Some(driver.family))?
-                    .ok_or("missing numerical limit")?;
-                let progress = Progress::verify(driver.range, t.op, limit.range, t.step)
-                    .ok_or("unproved loop progress")?;
+                    .ok_or("missing limit")?;
+                let domains = t
+                    .domains(driver.range, limit.range, changes, |id| {
+                        locals.get(&id).map(|w| (w.range, w.family))
+                    })
+                    .ok_or("unproved inductive domains")?;
                 let mut invariant = locals.clone();
-                for update in t.updates {
-                    let x = *locals.get(&update.input).ok_or("missing initial range")?;
-                    let controls = update.input == t.driver;
-                    let (header, exit) = match update.delta {
-                        Some(delta) => progress.bounds(x.range, delta, controls, x.family),
-                        None => progress.accumulation(x.range, x.family),
-                    }
-                    .ok_or("unbounded loop state or invalid natural subtraction")?;
-                    if controls {
-                        compare_strategy(header.bounds(), limit.range.bounds())
-                            .ok_or("invalid loop comparison width")?;
-                    }
-                    if let Some(stop) = stop.filter(|_| controls) {
-                        if x.family == NumFamily::Natural && stop.bound < 0 {
-                            return Err("negative natural stop".into());
-                        }
-                        compare_strategy(header.bounds(), Bounds::singleton(stop.bound))
-                            .ok_or("invalid stop comparison")?;
-                        if stop.returns() {
-                            *inferred_return =
-                                Some(inferred_return.map_or(header, |r| r.join(header)));
-                        }
-                    }
-                    let exit = if stop.is_some_and(|s| !s.returns() && !s.skips()) {
-                        header
-                    } else {
-                        exit
-                    };
-                    let word = Word::new(x.family, header);
-                    self.require(function, ContractSite::Binding(update.output), Some(word))?;
-                    invariant.define(update.output, None, word);
-                    invariant.define(update.input, Some(update.output), word);
-                    self.joined_bounds.insert(update.output, header.bounds());
-                    self.loop_exits.insert(update.output, exit.bounds());
-                    locals.define(update.output, None, Word::new(x.family, exit));
+                for (u, d) in domains {
+                    let x = *locals.get(&u.input).ok_or("missing carried input")?;
+                    invariant.header(
+                        u.input,
+                        Word::new(x.family, Range::from_bounds(d.iteration)),
+                        *site,
+                        x.range,
+                        d.change,
+                    );
+                    self.loop_exits.insert((*site, u.output), d);
+                    locals.define(
+                        u.output,
+                        None,
+                        Word::new(x.family, Range::from_bounds(d.exit)),
+                    );
                 }
-                if let Some(work) = prefix {
-                    if !self.block(work, function, ret_family, &mut invariant, inferred_return)? {
-                        return Err("invalid iteration-local completion".into());
-                    }
+                if !self.block(body, function, ret_family, &mut invariant, inferred_return)? {
+                    return Err("invalid backedge".into());
                 }
                 return self.block(next, function, ret_family, locals, inferred_return);
             }
@@ -440,6 +432,7 @@ impl<'a> Checker<'a> {
                 return Ok(false);
             }
             Exit::Repeat => return Ok(false),
+            Exit::Transfer { .. } => return Ok(false),
             Exit::Resume => return Ok(true),
             Exit::Join {
                 branch,

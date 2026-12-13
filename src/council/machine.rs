@@ -393,7 +393,7 @@ fn decode_inst(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SymExpr {
-    Header(usize),
+    Header(usize, usize),
     Param(usize),
     Const(i128),
     Negate(usize),
@@ -647,7 +647,15 @@ struct Incoming {
     bounds: HashMap<usize, Bounds>,
 }
 
+struct LoopTarget {
+    header: usize,
+    after: usize,
+    stable: Stack,
+    cells: Vec<(usize, u32, Width)>,
+    breaks: bool,
+}
 struct FunctionVerifier<'a> {
+    targets: Vec<LoopTarget>,
     func: &'a Function,
     layout: &'a FunctionLayout,
     layout_map: &'a HashMap<usize, &'a FunctionLayout>,
@@ -660,8 +668,7 @@ struct FunctionVerifier<'a> {
     bounds: &'a HashMap<usize, (usize, usize)>,
     return_bounds: &'a HashMap<usize, Bounds>,
     arena: SymArena,
-    joined_bounds: &'a HashMap<usize, Bounds>,
-    loop_exits: &'a HashMap<usize, Bounds>,
+    loop_exits: &'a HashMap<(usize, usize), super::interval::LoopDomain>,
     stores: Vec<(u32, Width)>,
     budget: usize,
     continuations: HashMap<*const Block, usize>,
@@ -1365,7 +1372,7 @@ impl<'a> FunctionVerifier<'a> {
                 if !self.matches_carried_cell(input.state.stack.load(offset, width), incoming) {
                     return Err("wrong cycle initialization".into());
                 }
-                let symbol = self.arena.intern(SymExpr::Header(*output));
+                let symbol = self.arena.intern(SymExpr::Header(*output, *output));
                 let value = if let Some(b) = invariant {
                     if !bounds_fit_width(*b, width) {
                         return Err("cycle cell too narrow".into());
@@ -1381,8 +1388,8 @@ impl<'a> FunctionVerifier<'a> {
                 input.pc = header;
                 let stable = input.state.stack.clone();
                 let edges = self.verify_block(body, input)?;
-                if edges.len() != 2 {
-                    return Err("cycle requires both paths".into());
+                if edges.is_empty() {
+                    return Err("cycle requires a continuing edge".into());
                 }
                 for mut edge in edges {
                     let StepEvent::Backedge(target) =
@@ -1407,14 +1414,8 @@ impl<'a> FunctionVerifier<'a> {
                 }
                 Ok(Vec::new())
             }
-            Exit::Loop {
-                prefix,
-                stop,
-                condition,
-                body,
-                next,
-            } => {
-                let exit = self.verify_loop(condition, body, prefix.as_deref(), *stop, input)?;
+            Exit::Loop { next, .. } => {
+                let exit = self.verify_loop(&block.exit, input)?;
                 self.verify_block(next, exit)
             }
             Exit::Repeat => {
@@ -1424,6 +1425,42 @@ impl<'a> FunctionVerifier<'a> {
                     return Err("native code lacks the required identity backedge".into());
                 };
                 self.complete_segment()?;
+                Ok(Vec::new())
+            }
+            Exit::Transfer { leaves, versions } => {
+                let event =
+                    self.step_until_event(input.pc, &mut input.state, &mut input.bounds, true)?;
+                self.complete_segment()?;
+                let loop_target = self.targets.last_mut().ok_or("transfer outside loop")?;
+                if *leaves {
+                    if !matches!(event,StepEvent::Jump(pc) if pc==loop_target.after) {
+                        return Err("wrong break destination".into());
+                    }
+                    loop_target.breaks = true;
+                } else if !matches!(event,StepEvent::Backedge(pc) if pc==loop_target.header) {
+                    return Err("wrong continue destination".into());
+                }
+                let mut expected = loop_target.stable.clone();
+                for &(binding, offset, width) in &loop_target.cells {
+                    let i = versions
+                        .binary_search_by_key(&binding, |v| v.0)
+                        .map_err(|_| "missing transfer input")?;
+                    expected.store(
+                        offset,
+                        width,
+                        *input
+                            .env
+                            .get(&versions[i].1)
+                            .ok_or("unknown transfer input")?,
+                    );
+                }
+                if expected
+                    .0
+                    .iter()
+                    .any(|(at, v)| input.state.stack.0.get(at) != Some(v))
+                {
+                    return Err("invalid transfer state".into());
+                }
                 Ok(Vec::new())
             }
             Exit::Resume => {
@@ -1513,16 +1550,17 @@ impl<'a> FunctionVerifier<'a> {
         }
     }
 
-    fn verify_loop(
-        &mut self,
-        condition: &Expr,
-        body: &Block,
-        prefix: Option<&Block>,
-        stop: Option<crate::parser::Stop>,
-        mut input: Incoming,
-    ) -> Result<Incoming, String> {
-        let t = super::interval::Translation::read(condition, body, stop)
-            .ok_or("unsupported machine loop")?;
+    fn verify_loop(&mut self, region: &Exit, mut input: Incoming) -> Result<Incoming, String> {
+        let Exit::Loop {
+            site,
+            condition,
+            body,
+            carried,
+            ..
+        } = region
+        else {
+            return Err("missing loop".into());
+        };
         let StepEvent::Jump(header) =
             self.step_until_event(input.pc, &mut input.state, &mut input.bounds, true)?
         else {
@@ -1535,34 +1573,34 @@ impl<'a> FunctionVerifier<'a> {
         let start = self
             .stores
             .len()
-            .checked_sub(t.updates.len())
+            .checked_sub(carried.len())
             .ok_or("missing loop initialization stores")?;
         let cells = self.stores[start..].to_vec();
         let mut distinct = HashSet::new();
         input.state.regs.clear();
-        for (u, &(offset, width)) in t.updates.iter().zip(&cells) {
+        for (u, &(offset, width)) in carried.iter().zip(&cells) {
             let initial = input
                 .env
                 .get(&u.input)
                 .and_then(|v| v.id())
                 .ok_or("missing loop input")?;
-            let bounds = *self
-                .joined_bounds
-                .get(&u.output)
-                .ok_or("missing inductive domain")?;
+            let bounds = self
+                .loop_exits
+                .get(&(*site, u.output))
+                .ok_or("missing inductive domain")?
+                .header;
             if !distinct.insert(offset)
                 || !self.matches_carried_cell(input.state.stack.load(offset, width), initial)
                 || !bounds_fit_width(bounds, width)
             {
                 return Err("native loop initialization or cell width mismatch".into());
             }
-            let id = self.arena.intern(SymExpr::Header(u.output));
+            let id = self.arena.intern(SymExpr::Header(*site, u.output));
             input.bounds.insert(id, bounds);
             input.env.insert(u.input, SymVal::Int(id));
             input.env.insert(u.output, SymVal::Int(id));
             input.state.stack.store(offset, width, SymVal::Int(id));
         }
-        let mut expected = input.state.stack.clone();
         let stable = input.state.stack.clone();
         let guard = self.arena.eval_semantic(
             condition,
@@ -1583,149 +1621,74 @@ impl<'a> FunctionVerifier<'a> {
             return Err("native loop guard mismatch".into());
         }
         self.complete_segment()?;
-        // Universal replay has established all translation results lie in
-        // their header ranges on the true edge, including the final overshoot.
-        let mut iteration = input.state.clone();
-        let mut bounds = input.bounds.clone();
-        let yes_pc = if let Some(work) = prefix {
-            let mut edges = self.verify_block(
-                work,
-                Incoming {
-                    pc: yes_pc,
-                    state: iteration,
-                    env: input.env.clone(),
-                    bounds,
-                },
-            )?;
-            if edges.len() != 1 {
-                return Err("iteration-local region requires one backedge continuation".into());
-            }
-            let edge = edges.pop().unwrap();
-            iteration = edge.state;
-            bounds = edge.bounds;
-            edge.pc
-        } else {
-            yes_pc
+        // Replay the actual body using the ordinary expression, call and
+        // branch rules. Each incoming path must restore the same header.
+        let mut start = Incoming {
+            pc: yes_pc,
+            state: input.state.clone(),
+            env: input.env.clone(),
+            bounds: input.bounds.clone(),
         };
-        let mut driver = None;
-        for ((u, (_, expr)), &(offset, width)) in t.updates.iter().zip(&body.bindings).zip(&cells) {
-            let Expr::Binary(op, _, rhs) = expr else {
-                return Err("invalid loop operation".into());
-            };
-            if u.delta.is_none() {
-                continue;
-            }
-            let left = input.env[&u.input].id().ok_or("non-numeric loop cell")?;
-            let right = self
-                .arena
-                .eval_semantic(
-                    rhs,
-                    &input.env,
-                    &mut bounds,
-                    self.func_table,
-                    self.return_bounds,
-                )?
-                .id()
-                .ok_or("invalid loop stride")?;
-            let id = self.arena.semantic_operation(
-                SymExpr::Binary(*op, left, right),
-                self.joined_bounds[&u.output],
-            );
-            if u.input == t.driver {
-                driver = Some(id);
-            }
-            expected.store(offset, width, SymVal::Int(id));
+        for u in carried {
+            let id = start.env[&u.input].id().ok_or("missing header symbol")?;
+            start
+                .bounds
+                .insert(id, self.loop_exits[&(*site, u.output)].iteration);
         }
-        let latch = if let Some(stop) = stop {
-            let driver = driver.ok_or("missing updated loop driver")?;
-            let rhs = self.arena.intern(SymExpr::Const(stop.bound));
-            bounds.insert(rhs, Bounds::singleton(stop.bound));
-            let test = self.arena.semantic_operation(
-                SymExpr::Compare(Comparison::Equal, driver, rhs),
-                Bounds::new(0, 1).unwrap(),
-            );
-            let StepEvent::Branch {
-                cond,
-                yes_pc: early,
-                no_pc: back,
-            } = self.step_until_event(yes_pc, &mut iteration, &mut bounds, true)?
-            else {
-                return Err("missing early exit branch".into());
-            };
-            self.complete_segment()?;
-            if cond.id() != Some(test) {
-                return Err("early exit tests wrong driver or bound".into());
-            }
-            let mut exit = iteration.clone();
-            let event =
-                self.step_until_event(early, &mut exit, &mut bounds.clone(), !stop.returns())?;
-            self.complete_segment()?;
-            if stop.skips() {
-                let StepEvent::Jump(pc) = event else {
-                    return Err("missing continue jump".into());
-                };
-                if !matches!(self.steps.get(pc),Some(Some((Inst::Backedge(target),_))) if *target==header)
-                    || expected
-                        .0
-                        .iter()
-                        .any(|(at, v)| exit.stack.0.get(at) != Some(v))
-                {
-                    return Err("continue does not preserve the loop header".into());
-                }
-                self.visited[pc] = true;
-                let update = t.updates.last().ok_or("missing accumulator")?;
-                let &(offset, width) = cells.last().ok_or("missing accumulator slot")?;
-                let sum = input.env[&update.input].id().ok_or("missing sum value")?;
-                let added = self.arena.semantic_operation(
-                    SymExpr::Binary(Arithmetic::Add, sum, driver),
-                    self.joined_bounds[&update.output],
-                );
-                expected.store(offset, width, SymVal::Int(added));
-            } else if stop.returns() {
-                if !matches!(event,StepEvent::Return(SymVal::Int(id)) if id==driver) {
-                    return Err("wrong early return value".into());
-                }
-            } else {
-                // Both exits must reach the same PC. Only the inductively
-                // established cells are available after this merge.
-                if !matches!(event,StepEvent::Jump(pc) if pc==no_pc)
-                    || expected
-                        .0
-                        .iter()
-                        .any(|(at, v)| exit.stack.0.get(at) != Some(v))
-                    || stable
-                        .0
-                        .iter()
-                        .any(|(at, v)| input.state.stack.0.get(at) != Some(v))
-                {
-                    return Err("loop break violates the continuation state".into());
-                }
-                input.state.stack = stable;
-                input.state.regs.clear();
-            }
-            back
-        } else {
-            yes_pc
-        };
-        let StepEvent::Backedge(target) =
-            self.step_until_event(latch, &mut iteration, &mut bounds, true)?
-        else {
-            return Err("missing native backedge".into());
-        };
-        self.complete_segment()?;
-        if target != header
-            || expected
+        self.targets.push(LoopTarget {
+            header,
+            after: no_pc,
+            stable: stable.clone(),
+            cells: carried
+                .iter()
+                .zip(&cells)
+                .map(|(u, &(offset, width))| (u.binding, offset, width))
+                .collect(),
+            breaks: false,
+        });
+        let edges = self.verify_block(body, start)?;
+        if self.targets.pop().unwrap().breaks {
+            if stable
                 .0
                 .iter()
-                .any(|(offset, cell)| iteration.stack.0.get(offset) != Some(cell))
-        {
-            return Err("native backedge violates the header state".into());
+                .any(|(at, v)| input.state.stack.0.get(at) != Some(v))
+            {
+                return Err("break disagrees with guard exit".into());
+            }
+            input.state.stack = stable.clone();
+            input.state.regs.clear();
         }
-        for update in &t.updates {
-            let id = input.env[&update.output]
-                .id()
-                .ok_or("missing carried value")?;
-            input.bounds.insert(id, self.loop_exits[&update.output]);
+        if edges.is_empty() {
+            return Err("missing native latch".into());
+        }
+        for mut edge in edges {
+            let mut expected = stable.clone();
+            for (u, &(offset, width)) in carried.iter().zip(&cells) {
+                let value = *edge.env.get(&u.output).ok_or("missing edge output")?;
+                expected.store(offset, width, value);
+            }
+            let check = |state: &MachState| {
+                expected
+                    .0
+                    .iter()
+                    .all(|(at, v)| state.stack.0.get(at) == Some(v))
+            };
+            let pc = edge.pc;
+            let StepEvent::Backedge(target) =
+                self.step_until_event(pc, &mut edge.state, &mut edge.bounds, true)?
+            else {
+                return Err("missing native backedge".into());
+            };
+            self.complete_segment()?;
+            if target != header || !check(&edge.state) {
+                return Err("native backedge violates the header state".into());
+            }
+        }
+        for u in carried {
+            let id = input.env[&u.output].id().ok_or("missing carried value")?;
+            input
+                .bounds
+                .insert(id, self.loop_exits[&(*site, u.output)].exit);
         }
         input.pc = no_pc;
         Ok(input)
@@ -2011,9 +1974,9 @@ pub(crate) fn verify_module(
             bounds: program.bounds(),
             return_bounds: program.return_bounds(),
             arena,
-            joined_bounds: program.joined_bounds(),
             loop_exits: program.loop_exits(),
             stores: Vec::new(),
+            targets: Vec::new(),
             budget: MAX_VERIFY_STEPS,
             continuations: HashMap::new(),
         };
@@ -2210,8 +2173,20 @@ mod tests {
                 bindings: vec![(2, Expr::Constant(999)), (3, Expr::Constant(0))],
                 transitions: [(2, declaration), (3, declaration)].into(),
                 exit: Exit::Loop {
-                    prefix: None,
-                    stop: None,
+                    changes: vec![Bounds::singleton(-1), Bounds::singleton(1)],
+                    site: 100,
+                    carried: vec![
+                        crate::check::native::Carry {
+                            binding: 2,
+                            input: 2,
+                            output: 4,
+                        },
+                        crate::check::native::Carry {
+                            binding: 3,
+                            input: 3,
+                            output: 5,
+                        },
+                    ],
                     condition: Expr::Compare(
                         Comparison::Greater,
                         Box::new(Expr::Local(2)),
@@ -2253,14 +2228,20 @@ mod tests {
             council::public::encode(1, &[Module { imports: vec![] }], &[function], &[]).unwrap();
         let verified = council::public::replay_program(&subject).unwrap();
         let ir = shaper::Functions::lower_verified(&verified).unwrap();
-        for change in 0..3 {
+        for change in 0..5 {
             let (entry, modules, mut functions, refinements): (
                 usize,
                 Vec<Module>,
                 Vec<Function>,
                 Vec<NumRefinement>,
             ) = serde_json::from_slice(&subject).unwrap();
-            let Exit::Loop { body, .. } = &mut functions[0].body.exit else {
+            let Exit::Loop {
+                body,
+                changes,
+                carried,
+                ..
+            } = &mut functions[0].body.exit
+            else {
                 panic!("missing loop")
             };
             let Expr::Binary(op, _, n) = &mut body.bindings[0].1 else {
@@ -2269,7 +2250,9 @@ mod tests {
             match change {
                 0 => *op = Arithmetic::Add,
                 1 => **n = Expr::Constant(2),
-                _ => body.bindings.swap(0, 1),
+                2 => body.bindings.swap(0, 1),
+                3 => changes[0] = Bounds::singleton(0),
+                _ => carried[1].input = 2,
             }
             if change == 2 {
                 body.transitions.clear();

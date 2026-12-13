@@ -229,15 +229,14 @@ enum Op {
     Compare(Comparison, Reg, Reg),
     Call(usize, Vec<Reg>),
 }
-#[derive(Clone, Copy)]
-enum Transfer {
-    Break,
-    Return(Reg),
-    SkipAdd { sum: Reg, driver: Reg },
+struct LoopTarget {
+    header: usize,
+    after: usize,
+    cells: Vec<(usize, Reg)>,
 }
 enum End {
     Enter(usize),
-    Backedge(usize, Vec<(Reg, Reg)>, Option<(Reg, Transfer)>),
+    Backedge(usize, Vec<(Reg, Reg)>, Option<usize>),
     Repeat,
     DestroyInputAndReturn(u16),
     Return(Reg),
@@ -268,11 +267,12 @@ pub(crate) struct Functions {
 type Locals = crate::council::interval::ValueFacts<(Reg, Option<(NumFamily, Range)>)>;
 
 struct LowerContext<'a> {
+    targets: std::cell::RefCell<Vec<LoopTarget>>,
     functions: &'a HashMap<usize, &'a crate::check::native::Function>,
     return_bounds: &'a HashMap<usize, Bounds>,
     binding_types: &'a HashMap<usize, Signature>,
     joined_bounds: &'a HashMap<usize, Bounds>,
-    loop_exits: &'a HashMap<usize, Bounds>,
+    loop_exits: &'a HashMap<(usize, usize), crate::council::interval::LoopDomain>,
 }
 
 struct Resume {
@@ -488,7 +488,7 @@ impl Function {
                     end: End::Repeat,
                 });
                 let resume = Resume {
-                    inline: false,
+                    inline: true,
                     target: latch,
                     copies: Vec::new(),
                 };
@@ -508,140 +508,122 @@ impl Function {
                 End::Enter(header)
             }
             Exit::Loop {
-                prefix,
-                stop,
+                site,
+                changes: _,
+                carried,
                 condition,
                 body,
                 next,
             } => {
-                let t = crate::council::interval::Translation::read(condition, body, *stop)
-                    .ok_or("unsupported loop shape")?;
                 let mut header_locals = locals.clone();
-                let mut carried = Vec::new();
-                for update in &t.updates {
-                    let (source, Some((family, _))) = *locals
-                        .get(&update.input)
-                        .ok_or("missing loop initialization")?
+                let mut copies = Vec::new();
+                let mut incoming = Vec::new();
+                for edge in carried {
+                    let (source, Some((family, _))) =
+                        *locals.get(&edge.input).ok_or("missing carried input")?
                     else {
-                        return Err("loop requires integer cells".into());
+                        return Err("missing carried type".into());
                     };
-                    let bounds = *ctx
-                        .joined_bounds
-                        .get(&update.output)
-                        .ok_or("missing inductive bounds")?;
-                    let ty = ValueType::Int(
-                        IntRep::for_bounds(bounds).ok_or("invalid loop cell width")?,
+                    let d = ctx
+                        .loop_exits
+                        .get(&(*site, edge.output))
+                        .ok_or("missing loop domain")?;
+                    let ty =
+                        ValueType::Int(IntRep::for_bounds(d.header).ok_or("missing cell width")?);
+                    let dest = self.emit(&mut instructions, Op::Copy(source), ty, Some(d.header));
+                    let value = (dest, Some((family, Range::from_bounds(d.header))));
+                    header_locals.define(edge.output, None, value);
+                    header_locals.define(edge.input, Some(edge.output), value);
+                    locals.define(
+                        edge.output,
+                        None,
+                        (dest, Some((family, Range::from_bounds(d.exit)))),
                     );
-                    let dest = self.emit(&mut instructions, Op::Copy(source), ty, Some(bounds));
-                    let value = (dest, Some((family, Range::from_bounds(bounds))));
-                    header_locals.define(update.output, None, value);
-                    header_locals.define(update.input, Some(update.output), value);
-                    let exit = Range::from_bounds(ctx.loop_exits[&update.output]);
-                    locals.define(update.output, None, (dest, Some((family, exit))));
-                    carried.push((dest, family, ty, bounds));
+                    // Stage all incoming values before writing any header cell.
+                    let temp = Reg(self.reg_info.len());
+                    self.reg_info.push(RegInfo {
+                        ty,
+                        bounds: Some(d.header),
+                        class: Classification::Public,
+                    });
+                    copies.push((dest, temp));
+                    incoming.push((temp, edge.output));
                 }
                 let mut test = Vec::new();
                 let guard = self
                     .expr(condition, &mut test, &header_locals, ctx, None)?
                     .0;
-                let mut iteration = Vec::new();
-                let mut copies = Vec::new();
-                let mut accumulator = None;
-                for ((_, expr), (dest, family, ty, bounds)) in body.bindings.iter().zip(carried) {
-                    let Expr::Binary(op, _, rhs) = expr else {
-                        return Err("invalid loop translation".into());
+                for edge in carried {
+                    let (_, Some((_, range))) = header_locals
+                        .get_mut(&edge.input)
+                        .ok_or("missing operand")?
+                    else {
+                        return Err("invalid cell".into());
                     };
-                    if matches!(**rhs, Expr::Local(_)) {
-                        accumulator = Some(dest);
-                        continue;
-                    }
-                    let amount = self
-                        .expr(rhs, &mut iteration, &header_locals, ctx, Some(family))?
-                        .0;
-                    let result = self.emit(
-                        &mut iteration,
-                        Op::Binary(*op, dest, amount, family),
-                        ty,
-                        Some(bounds),
-                    );
-                    copies.push((dest, result));
+                    *range = Range::from_bounds(ctx.loop_exits[&(*site, edge.output)].iteration);
                 }
-                let transfer = if let Some(stop) = stop {
-                    let index = t
-                        .updates
-                        .iter()
-                        .position(|u| u.input == t.driver)
-                        .ok_or("missing driver")?;
-                    let value = copies[index].1;
-                    let rhs = self
-                        .expr(
-                            &Expr::Constant(stop.bound),
-                            &mut iteration,
-                            &header_locals,
-                            ctx,
-                            None,
-                        )?
-                        .0;
-                    let guard = self.emit(
-                        &mut iteration,
-                        Op::Compare(Comparison::Equal, value, rhs),
-                        ValueType::Bool,
-                        None,
-                    );
-                    Some((
-                        guard,
-                        if stop.skips() {
-                            Transfer::SkipAdd {
-                                sum: accumulator.ok_or("missing accumulator")?,
-                                driver: value,
-                            }
-                        } else if stop.returns() {
-                            Transfer::Return(value)
-                        } else {
-                            Transfer::Break
-                        },
-                    ))
-                } else {
-                    None
-                };
                 let (after, continues) =
                     self.region(next, locals, ctx, ret_family, resume, None)?;
                 reaches_resume = continues;
                 let latch = self.blocks.len();
                 self.blocks.push(BasicBlock {
-                    instructions: iteration,
+                    instructions: Vec::new(),
                     end: End::Repeat,
                 });
-                let first = if let Some(work) = prefix {
-                    let resume = Resume {
-                        inline: true,
-                        target: latch,
-                        copies: Vec::new(),
-                    };
-                    let (first, continues) = self.region(
-                        work,
-                        &mut header_locals,
-                        ctx,
-                        ret_family,
-                        Some(&resume),
-                        None,
-                    )?;
-                    if !continues {
-                        return Err("missing iteration-local continuation".into());
-                    }
-                    first
-                } else {
-                    latch
+                let link = Resume {
+                    inline: true,
+                    target: latch,
+                    copies: incoming,
                 };
                 let header = self.blocks.len();
                 self.blocks.push(BasicBlock {
                     instructions: test,
-                    end: End::Branch(guard, first, after),
+                    end: End::Repeat,
                 });
-                self.blocks[latch].end = End::Backedge(header, copies, transfer);
+                ctx.targets.borrow_mut().push(LoopTarget {
+                    header,
+                    after,
+                    cells: carried
+                        .iter()
+                        .zip(&copies)
+                        .map(|(e, (reg, _))| (e.binding, *reg))
+                        .collect(),
+                });
+                let (first, continues) = self.region(
+                    body,
+                    &mut header_locals.clone(),
+                    ctx,
+                    ret_family,
+                    Some(&link),
+                    None,
+                )?;
+                if !continues {
+                    return Err("missing backedge".into());
+                }
+                ctx.targets.borrow_mut().pop();
+                self.blocks[header].end = End::Branch(guard, first, after);
+                self.blocks[latch].end = End::Backedge(header, copies, None);
                 End::Enter(header)
             }
             Exit::Repeat => End::Repeat,
+            Exit::Transfer { leaves, versions } => {
+                let stack = ctx.targets.borrow();
+                let target = stack.last().ok_or("transfer outside loop")?;
+                let mut copies = Vec::new();
+                for &(binding, dest) in &target.cells {
+                    let i = versions
+                        .binary_search_by_key(&binding, |v| v.0)
+                        .map_err(|_| "missing transfer binding")?;
+                    let source = locals
+                        .get(&versions[i].1)
+                        .ok_or("missing transfer version")?
+                        .0;
+                    let info = self.reg_info[dest.0];
+                    let temp = self.emit(&mut instructions, Op::Copy(source), info.ty, info.bounds);
+                    copies.push((dest, temp));
+                }
+                End::Backedge(target.header, copies, leaves.then_some(target.after))
+            }
             Exit::Resume => {
                 let resume = resume.ok_or("machine continuation is missing its destination")?;
                 for &(dest, incoming) in &resume.copies {
@@ -867,10 +849,11 @@ impl Functions {
         return_bounds: &HashMap<usize, Bounds>,
         binding_types: &HashMap<usize, Signature>,
         joined_bounds: &HashMap<usize, Bounds>,
-        loop_exits: &HashMap<usize, Bounds>,
+        loop_exits: &HashMap<(usize, usize), crate::council::interval::LoopDomain>,
     ) -> Result<Self, String> {
         let function_table = source_functions.iter().map(|f| (f.id, f)).collect();
         let ctx = LowerContext {
+            targets: Default::default(),
             functions: &function_table,
             return_bounds,
             binding_types,
@@ -1133,21 +1116,10 @@ impl Functions {
                 self.validate_block(f, target, defined, visiting, callees, budget)?
             }
             End::Backedge(header, ref copies, transfer) => {
-                if let Some((guard, result)) = transfer {
-                    if reg_ty(guard, defined)? != ValueType::Bool {
-                        return Err("invalid exit selector".into());
-                    }
-                    if let Transfer::SkipAdd { sum, driver } = result {
-                        if reg_ty(sum, defined)?.int_rep().is_none()
-                            || reg_ty(driver, defined)?.int_rep().is_none()
-                        {
-                            return Err("invalid accumulator operands".into());
-                        }
-                    }
-                    if let Transfer::Return(r) = result {
-                        if !reg_ty(r, defined)?.same_kind(f.result_type) {
-                            return Err("invalid loop return value".into());
-                        }
+                if let Some(after) = transfer {
+                    if !matches!(f.blocks.get(header).map(|b|&b.end),Some(End::Branch(_,_,target)) if *target==after)
+                    {
+                        return Err("invalid break destination".into());
                     }
                 }
                 if !visiting.contains(&header) || !matches!(f.blocks[header].end, End::Branch(..)) {
