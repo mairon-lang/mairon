@@ -87,23 +87,21 @@ Programmers remain responsible for expressing application intent and application
 
 ### 5.4 Inductive verification and indefinite execution
 
-Mairon permits programs to execute indefinitely. Program termination is not a universal prerequisite for security or correctness.
+Mairon permits programs to execute indefinitely. Program termination is not a universal prerequisite for security or correctness. Every repeated state transition must preserve all applicable mathematical, ownership, confidentiality, integrity and resource obligations, regardless of the number of iterations executed.
 
-Every repeated state transition must preserve all applicable mathematical, ownership, confidentiality, integrity and resource obligations, regardless of the number of iterations executed.
+The discovery of inductive invariants, including numerical bounds and mathematical relationships between changing values, is the responsibility of Forge. Programmers express intended application behavior and application-specific contracts; they must not be required to discover, formulate or supply invariants or proof annotations to compensate for limitations in compiler reasoning.
 
-The discovery of inductive invariants, including numerical bounds and mathematical relationships between changing values, is the responsibility of Forge. Application programmers must not be required to discover, formulate or supply loop invariants or proof annotations to compensate for limitations in compiler reasoning.
+Automatic invariant discovery must operate on the mathematical semantics of program state and state transitions rather than depend on a catalogue of recognized source-code patterns. Mathematical reasoning must be composable, extensible and capable of generalizing across semantically equivalent expressions, control-flow arrangements and implementations wherever the applicable mathematical relationships can be established.
 
-Forge must progressively improve its automatic invariant discovery capabilities through sound mathematical analysis, relational reasoning, automated proof discovery and independently verifiable evidence. Programmers remain responsible for expressing intended application behavior and application-specific contracts, not for providing the mathematical derivations necessary to verify them.
+Improvements to Forge must expand its ability to derive mathematical facts across applicable programs through sound mathematical analysis, relational reasoning and automated proof discovery, rather than merely increase the number of individually recognized programming patterns. Specialized mathematical reasoning techniques are permitted where sound, but must not define or restrict the fundamental representation of program control flow.
 
-Inability to establish a required invariant must prevent compilation. Forge must distinguish demonstrated violations from limitations in its current verification capabilities wherever possible. Safe programs that cannot currently be verified should inform the continued development of the compiler rather than motivate unnecessary additions to public language syntax.
+Semantic control flow, mathematical proof discovery, independent proof verification and native compilation must remain architecturally distinct. Introducing a new mathematical discovery technique must not require redesigning the semantics or native execution of existing language constructs. Council must independently establish the validity and applicability of discovered mathematical facts regardless of the technique used to discover them.
 
-Forge must not automatically impose iteration limits, termination conditions, numerical limits or other changes to intended application behavior to make verification succeed.
+Inability to establish a required invariant must prevent compilation. Forge must distinguish demonstrated violations from limitations in its current verification capabilities wherever possible. Safe programs that cannot currently be verified should inform compiler development rather than motivate unnecessary additions to public language syntax. Forge must not automatically impose iteration limits, termination conditions, numerical limits or other changes to intended application behavior to make verification succeed.
 
 Indefinite execution must not imply unbounded numerical state or unbounded accumulation of live resources. Applicable numerical representations, live storage requirements and resource lifetimes must remain within independently established contracts.
 
-Shaper must support verified repeated computation through native cyclic control flow, bounded storage reuse and sound optimizations. Council must independently validate the initialization, preservation and exit obligations of repeated computation and its correspondence to the actual executable.
-
-Inscription must carry independently checkable inductive evidence whose validity does not depend on observing or enumerating every runtime iteration.
+Shaper must support verified repeated computation through native cyclic control flow, bounded storage reuse and sound optimizations. Council must independently validate initialization, intermediate safety, inductive preservation, exit obligations and correspondence to the actual executable. Inscription must carry independently checkable inductive evidence whose validity does not depend on observing or enumerating every runtime iteration.
 
 Termination, progress and execution-time guarantees may constitute additional verification obligations where required by applicable contracts, but must remain distinct from the universal safety obligations of repeated computation.
 
