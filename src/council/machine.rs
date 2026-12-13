@@ -96,6 +96,8 @@ enum Inst {
     SEuclidDiv64(bool),
     Compare64(Comparison, bool),
     TestJz(usize),
+    Repeat,
+    Backedge(usize),
     Jmp(usize),
     Call(u32),
     Ret,
@@ -358,13 +360,21 @@ fn decode_inst(
                 .ok_or("conditional branch outside function")?;
             Ok((Inst::TestJz(target), 8))
         }
+        [0xe9, 0xfb, 0xff, 0xff, 0xff, ..] => Ok((Inst::Repeat, 5)),
         [0xe9, d0, d1, d2, d3, ..] => {
-            let offset = u32::from_le_bytes([*d0, *d1, *d2, *d3]) as usize;
+            let offset = i32::from_le_bytes([*d0, *d1, *d2, *d3]) as isize;
             let target = (pc + 5)
-                .checked_add(offset)
+                .checked_add_signed(offset)
                 .filter(|t| *t < func_bytes.len())
                 .ok_or("unconditional jump outside function")?;
-            Ok((Inst::Jmp(target), 5))
+            Ok((
+                if target < pc {
+                    Inst::Backedge(target)
+                } else {
+                    Inst::Jmp(target)
+                },
+                5,
+            ))
         }
         [0xe8, d0, d1, d2, d3, ..] => {
             let rel = i32::from_le_bytes([*d0, *d1, *d2, *d3]) as i64;
@@ -383,6 +393,7 @@ fn decode_inst(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SymExpr {
+    Header(usize),
     Param(usize),
     Const(i128),
     Negate(usize),
@@ -618,6 +629,8 @@ impl Stack {
 }
 
 enum StepEvent {
+    Backedge(usize),
+    Repeat,
     Return(SymVal),
     Jump(usize),
     Branch {
@@ -647,6 +660,9 @@ struct FunctionVerifier<'a> {
     bounds: &'a HashMap<usize, (usize, usize)>,
     return_bounds: &'a HashMap<usize, Bounds>,
     arena: SymArena,
+    joined_bounds: &'a HashMap<usize, Bounds>,
+    loop_exits: &'a HashMap<usize, Bounds>,
+    stores: Vec<(u32, Width)>,
     budget: usize,
     continuations: HashMap<*const Block, usize>,
 }
@@ -700,6 +716,17 @@ impl<'a> FunctionVerifier<'a> {
         (matches_signed || matches_unsigned).then_some((expected_id, Bounds::singleton(k)))
     }
 
+    // A full-width store does not decide the sign of a high-bit immediate.
+    // The preheader/edge obligation supplies the exact mathematical value.
+    fn matches_carried_cell(&self, stored: Option<SymVal>, expected: usize) -> bool {
+        match stored {
+            Some(SymVal::RawImm64(bits)) => self
+                .resolve_raw_against_expected_const(bits, expected)
+                .is_some(),
+            other => other.and_then(SymVal::id) == Some(expected),
+        }
+    }
+
     fn int_operand(
         val: SymVal,
         path_bounds: &HashMap<usize, Bounds>,
@@ -722,6 +749,7 @@ impl<'a> FunctionVerifier<'a> {
         path_bounds: &mut HashMap<usize, Bounds>,
         stop_at_jump: bool,
     ) -> Result<StepEvent, String> {
+        self.stores.clear();
         let shadow = abi_shadow_space(self.windows);
         let param_regs = abi_param_regs(self.windows);
         loop {
@@ -822,6 +850,7 @@ impl<'a> FunctionVerifier<'a> {
                         _ => val,
                     };
                     state.stack.store(disp, width, stored_val);
+                    self.stores.push((disp, width));
                     pc = next_pc;
                 }
                 Inst::LoadRep(reg, load_rep, disp) => {
@@ -1234,6 +1263,18 @@ impl<'a> FunctionVerifier<'a> {
                     state.regs.insert(AbiReg::Rax, ret_val);
                     pc = next_pc;
                 }
+                Inst::Backedge(target) => {
+                    if state.rsp_allocated != self.frame_size {
+                        return Err("unbalanced native loop frame".into());
+                    }
+                    return Ok(StepEvent::Backedge(target));
+                }
+                Inst::Repeat => {
+                    if state.rsp_allocated != self.frame_size {
+                        return Err("unbalanced stack at loop header".into());
+                    }
+                    return Ok(StepEvent::Repeat);
+                }
                 Inst::Jmp(target) => {
                     if stop_at_jump {
                         if state.rsp_allocated != self.frame_size {
@@ -1303,6 +1344,88 @@ impl<'a> FunctionVerifier<'a> {
             input.env.insert(*id, value);
         }
         match &block.exit {
+            Exit::Cycle {
+                input: initial,
+                output,
+                invariant,
+                body,
+            } => {
+                let StepEvent::Jump(header) =
+                    self.step_until_event(input.pc, &mut input.state, &mut input.bounds, true)?
+                else {
+                    return Err("missing cycle entry".into());
+                };
+                self.complete_segment()?;
+                let &(offset, width) = self.stores.last().ok_or("missing carried store")?;
+                let incoming = input
+                    .env
+                    .get(initial)
+                    .and_then(|v| v.id())
+                    .ok_or("missing cyclic input")?;
+                if !self.matches_carried_cell(input.state.stack.load(offset, width), incoming) {
+                    return Err("wrong cycle initialization".into());
+                }
+                let symbol = self.arena.intern(SymExpr::Header(*output));
+                let value = if let Some(b) = invariant {
+                    if !bounds_fit_width(*b, width) {
+                        return Err("cycle cell too narrow".into());
+                    }
+                    input.bounds.insert(symbol, *b);
+                    SymVal::Int(symbol)
+                } else {
+                    SymVal::Bool(symbol)
+                };
+                input.state.regs.clear();
+                input.state.stack.store(offset, width, value);
+                input.env.insert(*initial, value);
+                input.pc = header;
+                let stable = input.state.stack.clone();
+                let edges = self.verify_block(body, input)?;
+                if edges.len() != 2 {
+                    return Err("cycle requires both paths".into());
+                }
+                for mut edge in edges {
+                    let StepEvent::Backedge(target) =
+                        self.step_until_event(edge.pc, &mut edge.state, &mut edge.bounds, true)?
+                    else {
+                        return Err("missing cyclic backedge".into());
+                    };
+                    self.complete_segment()?;
+                    let stored = edge.state.stack.load(offset, width);
+                    if target != header
+                        || !edge
+                            .env
+                            .get(output)
+                            .and_then(|v| v.id())
+                            .is_some_and(|id| self.matches_carried_cell(stored, id))
+                        || stable.0.iter().any(|(at, cell)| {
+                            *at != offset && edge.state.stack.0.get(at) != Some(cell)
+                        })
+                    {
+                        return Err("cycle fails to restore the inductive frame".into());
+                    }
+                }
+                Ok(Vec::new())
+            }
+            Exit::Loop {
+                prefix,
+                stop,
+                condition,
+                body,
+                next,
+            } => {
+                let exit = self.verify_loop(condition, body, prefix.as_deref(), *stop, input)?;
+                self.verify_block(next, exit)
+            }
+            Exit::Repeat => {
+                let StepEvent::Repeat =
+                    self.step_until_event(input.pc, &mut input.state, &mut input.bounds, false)?
+                else {
+                    return Err("native code lacks the required identity backedge".into());
+                };
+                self.complete_segment()?;
+                Ok(Vec::new())
+            }
             Exit::Resume => {
                 let StepEvent::Jump(target) =
                     self.step_until_event(input.pc, &mut input.state, &mut input.bounds, true)?
@@ -1388,6 +1511,224 @@ impl<'a> FunctionVerifier<'a> {
                 Ok(Vec::new())
             }
         }
+    }
+
+    fn verify_loop(
+        &mut self,
+        condition: &Expr,
+        body: &Block,
+        prefix: Option<&Block>,
+        stop: Option<crate::parser::Stop>,
+        mut input: Incoming,
+    ) -> Result<Incoming, String> {
+        let t = super::interval::Translation::read(condition, body, stop)
+            .ok_or("unsupported machine loop")?;
+        let StepEvent::Jump(header) =
+            self.step_until_event(input.pc, &mut input.state, &mut input.bounds, true)?
+        else {
+            return Err("missing native loop entry".into());
+        };
+        self.complete_segment()?;
+        // The preheader's last stores identify the proposed carried cells.
+        // Validate every incoming value before generalizing the cells. A fresh
+        // symbol prevents aliasing an immutable copy of the initial value.
+        let start = self
+            .stores
+            .len()
+            .checked_sub(t.updates.len())
+            .ok_or("missing loop initialization stores")?;
+        let cells = self.stores[start..].to_vec();
+        let mut distinct = HashSet::new();
+        input.state.regs.clear();
+        for (u, &(offset, width)) in t.updates.iter().zip(&cells) {
+            let initial = input
+                .env
+                .get(&u.input)
+                .and_then(|v| v.id())
+                .ok_or("missing loop input")?;
+            let bounds = *self
+                .joined_bounds
+                .get(&u.output)
+                .ok_or("missing inductive domain")?;
+            if !distinct.insert(offset)
+                || !self.matches_carried_cell(input.state.stack.load(offset, width), initial)
+                || !bounds_fit_width(bounds, width)
+            {
+                return Err("native loop initialization or cell width mismatch".into());
+            }
+            let id = self.arena.intern(SymExpr::Header(u.output));
+            input.bounds.insert(id, bounds);
+            input.env.insert(u.input, SymVal::Int(id));
+            input.env.insert(u.output, SymVal::Int(id));
+            input.state.stack.store(offset, width, SymVal::Int(id));
+        }
+        let mut expected = input.state.stack.clone();
+        let stable = input.state.stack.clone();
+        let guard = self.arena.eval_semantic(
+            condition,
+            &input.env,
+            &mut input.bounds,
+            self.func_table,
+            self.return_bounds,
+        )?;
+        let StepEvent::Branch {
+            cond,
+            yes_pc,
+            no_pc,
+        } = self.step_until_event(header, &mut input.state, &mut input.bounds, true)?
+        else {
+            return Err("expected native loop guard".into());
+        };
+        if guard != cond {
+            return Err("native loop guard mismatch".into());
+        }
+        self.complete_segment()?;
+        // Universal replay has established all translation results lie in
+        // their header ranges on the true edge, including the final overshoot.
+        let mut iteration = input.state.clone();
+        let mut bounds = input.bounds.clone();
+        let yes_pc = if let Some(work) = prefix {
+            let mut edges = self.verify_block(
+                work,
+                Incoming {
+                    pc: yes_pc,
+                    state: iteration,
+                    env: input.env.clone(),
+                    bounds,
+                },
+            )?;
+            if edges.len() != 1 {
+                return Err("iteration-local region requires one backedge continuation".into());
+            }
+            let edge = edges.pop().unwrap();
+            iteration = edge.state;
+            bounds = edge.bounds;
+            edge.pc
+        } else {
+            yes_pc
+        };
+        let mut driver = None;
+        for ((u, (_, expr)), &(offset, width)) in t.updates.iter().zip(&body.bindings).zip(&cells) {
+            let Expr::Binary(op, _, rhs) = expr else {
+                return Err("invalid loop operation".into());
+            };
+            if u.delta.is_none() {
+                continue;
+            }
+            let left = input.env[&u.input].id().ok_or("non-numeric loop cell")?;
+            let right = self
+                .arena
+                .eval_semantic(
+                    rhs,
+                    &input.env,
+                    &mut bounds,
+                    self.func_table,
+                    self.return_bounds,
+                )?
+                .id()
+                .ok_or("invalid loop stride")?;
+            let id = self.arena.semantic_operation(
+                SymExpr::Binary(*op, left, right),
+                self.joined_bounds[&u.output],
+            );
+            if u.input == t.driver {
+                driver = Some(id);
+            }
+            expected.store(offset, width, SymVal::Int(id));
+        }
+        let latch = if let Some(stop) = stop {
+            let driver = driver.ok_or("missing updated loop driver")?;
+            let rhs = self.arena.intern(SymExpr::Const(stop.bound));
+            bounds.insert(rhs, Bounds::singleton(stop.bound));
+            let test = self.arena.semantic_operation(
+                SymExpr::Compare(Comparison::Equal, driver, rhs),
+                Bounds::new(0, 1).unwrap(),
+            );
+            let StepEvent::Branch {
+                cond,
+                yes_pc: early,
+                no_pc: back,
+            } = self.step_until_event(yes_pc, &mut iteration, &mut bounds, true)?
+            else {
+                return Err("missing early exit branch".into());
+            };
+            self.complete_segment()?;
+            if cond.id() != Some(test) {
+                return Err("early exit tests wrong driver or bound".into());
+            }
+            let mut exit = iteration.clone();
+            let event =
+                self.step_until_event(early, &mut exit, &mut bounds.clone(), !stop.returns())?;
+            self.complete_segment()?;
+            if stop.skips() {
+                let StepEvent::Jump(pc) = event else {
+                    return Err("missing continue jump".into());
+                };
+                if !matches!(self.steps.get(pc),Some(Some((Inst::Backedge(target),_))) if *target==header)
+                    || expected
+                        .0
+                        .iter()
+                        .any(|(at, v)| exit.stack.0.get(at) != Some(v))
+                {
+                    return Err("continue does not preserve the loop header".into());
+                }
+                self.visited[pc] = true;
+                let update = t.updates.last().ok_or("missing accumulator")?;
+                let &(offset, width) = cells.last().ok_or("missing accumulator slot")?;
+                let sum = input.env[&update.input].id().ok_or("missing sum value")?;
+                let added = self.arena.semantic_operation(
+                    SymExpr::Binary(Arithmetic::Add, sum, driver),
+                    self.joined_bounds[&update.output],
+                );
+                expected.store(offset, width, SymVal::Int(added));
+            } else if stop.returns() {
+                if !matches!(event,StepEvent::Return(SymVal::Int(id)) if id==driver) {
+                    return Err("wrong early return value".into());
+                }
+            } else {
+                // Both exits must reach the same PC. Only the inductively
+                // established cells are available after this merge.
+                if !matches!(event,StepEvent::Jump(pc) if pc==no_pc)
+                    || expected
+                        .0
+                        .iter()
+                        .any(|(at, v)| exit.stack.0.get(at) != Some(v))
+                    || stable
+                        .0
+                        .iter()
+                        .any(|(at, v)| input.state.stack.0.get(at) != Some(v))
+                {
+                    return Err("loop break violates the continuation state".into());
+                }
+                input.state.stack = stable;
+                input.state.regs.clear();
+            }
+            back
+        } else {
+            yes_pc
+        };
+        let StepEvent::Backedge(target) =
+            self.step_until_event(latch, &mut iteration, &mut bounds, true)?
+        else {
+            return Err("missing native backedge".into());
+        };
+        self.complete_segment()?;
+        if target != header
+            || expected
+                .0
+                .iter()
+                .any(|(offset, cell)| iteration.stack.0.get(offset) != Some(cell))
+        {
+            return Err("native backedge violates the header state".into());
+        }
+        for update in &t.updates {
+            let id = input.env[&update.output]
+                .id()
+                .ok_or("missing carried value")?;
+            input.bounds.insert(id, self.loop_exits[&update.output]);
+        }
+        input.pc = no_pc;
+        Ok(input)
     }
 
     fn complete_segment(&self) -> Result<(), String> {
@@ -1549,6 +1890,7 @@ pub(crate) fn verify_module(
             }
         }
         match (func.result.family(), layout.return_rep) {
+            (Some(_), None) if matches!(func.body.exit, Exit::Cycle { .. } | Exit::Repeat) => (),
             (Some(_), Some(rep)) => {
                 let b = *program
                     .return_bounds()
@@ -1593,7 +1935,7 @@ pub(crate) fn verify_module(
             pc += len;
         }
         for &(inst, _) in steps.iter().flatten() {
-            if let Inst::TestJz(target) | Inst::Jmp(target) = inst {
+            if let Inst::TestJz(target) | Inst::Jmp(target) | Inst::Backedge(target) = inst {
                 if steps.get(target).copied().flatten().is_none() {
                     return Err("native branch splits an instruction".into());
                 }
@@ -1669,6 +2011,9 @@ pub(crate) fn verify_module(
             bounds: program.bounds(),
             return_bounds: program.return_bounds(),
             arena,
+            joined_bounds: program.joined_bounds(),
+            loop_exits: program.loop_exits(),
+            stores: Vec::new(),
             budget: MAX_VERIFY_STEPS,
             continuations: HashMap::new(),
         };
@@ -1844,6 +2189,127 @@ mod tests {
         let ir = shaper::Functions::lower_verified(&verified).unwrap();
         let compiled = ir.compile(windows).expect("expected native compilation");
         (verified, ir, compiled.code, compiled.functions)
+    }
+
+    #[test]
+    fn affine_replay_checks_progress_and_the_decoded_backedge() {
+        use crate::check::native::BindingTransition::{Declare, Set};
+        let declaration = Declare {
+            writable: true,
+            annotation: None,
+        };
+        let update =
+            |op, id| Expr::Binary(op, Box::new(Expr::Local(id)), Box::new(Expr::Constant(1)));
+        let function = Function {
+            id: 1,
+            module: 0,
+            exported: false,
+            parameters: vec![],
+            result: Signature::Num(NumFamily::Natural),
+            body: Block {
+                bindings: vec![(2, Expr::Constant(999)), (3, Expr::Constant(0))],
+                transitions: [(2, declaration), (3, declaration)].into(),
+                exit: Exit::Loop {
+                    prefix: None,
+                    stop: None,
+                    condition: Expr::Compare(
+                        Comparison::Greater,
+                        Box::new(Expr::Local(2)),
+                        Box::new(Expr::Constant(0)),
+                    ),
+                    body: Box::new(Block {
+                        bindings: vec![
+                            (4, update(Arithmetic::Subtract, 2)),
+                            (5, update(Arithmetic::Add, 3)),
+                        ],
+                        transitions: [
+                            (
+                                4,
+                                Set {
+                                    binding: 2,
+                                    previous: 2,
+                                },
+                            ),
+                            (
+                                5,
+                                Set {
+                                    binding: 3,
+                                    previous: 3,
+                                },
+                            ),
+                        ]
+                        .into(),
+                        exit: Exit::Resume,
+                    }),
+                    next: Box::new(Block {
+                        bindings: vec![],
+                        transitions: Default::default(),
+                        exit: Exit::Return(Expr::Local(5)),
+                    }),
+                },
+            },
+        };
+        let subject =
+            council::public::encode(1, &[Module { imports: vec![] }], &[function], &[]).unwrap();
+        let verified = council::public::replay_program(&subject).unwrap();
+        let ir = shaper::Functions::lower_verified(&verified).unwrap();
+        for change in 0..3 {
+            let (entry, modules, mut functions, refinements): (
+                usize,
+                Vec<Module>,
+                Vec<Function>,
+                Vec<NumRefinement>,
+            ) = serde_json::from_slice(&subject).unwrap();
+            let Exit::Loop { body, .. } = &mut functions[0].body.exit else {
+                panic!("missing loop")
+            };
+            let Expr::Binary(op, _, n) = &mut body.bindings[0].1 else {
+                panic!("missing decrement")
+            };
+            match change {
+                0 => *op = Arithmetic::Add,
+                1 => **n = Expr::Constant(2),
+                _ => body.bindings.swap(0, 1),
+            }
+            if change == 2 {
+                body.transitions.clear();
+            }
+            let forged = serde_json::to_vec(&(entry, modules, functions, refinements)).unwrap();
+            assert!(council::public::replay_program(&forged).is_err());
+        }
+        for windows in [false, true] {
+            let compiled = ir.compile(windows).unwrap();
+            verify_module(&compiled.code, windows, &verified, &compiled.functions).unwrap();
+            let layout = compiled
+                .functions
+                .iter()
+                .find(|f| f.id == verified.functions()[0].id)
+                .unwrap();
+            let start = layout.offset as usize;
+            let bytes = &compiled.code[start..start + layout.size as usize];
+            let mut pc = 0;
+            let mut tested = 0;
+            while pc < bytes.len() {
+                let (inst, len) =
+                    decode_inst(bytes, pc, layout.offset, compiled.code.len(), windows).unwrap();
+                let mut changed = compiled.code.clone();
+                match inst {
+                    Inst::Backedge(_) => {
+                        changed[start + pc + 1..start + pc + 5].copy_from_slice(&0i32.to_le_bytes())
+                    }
+                    Inst::Add64 => changed[start + pc + 1] = 0x29,
+                    Inst::Sub64 => changed[start + pc + 1] = 0x01,
+                    _ => {
+                        pc += len;
+                        continue;
+                    }
+                }
+                assert!(verify_module(&changed, windows, &verified, &compiled.functions).is_err());
+                tested += 1;
+                pc += len;
+            }
+            assert_eq!(tested, 3);
+        }
     }
 
     #[test]

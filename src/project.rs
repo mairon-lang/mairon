@@ -457,57 +457,62 @@ fn build_machine(
     }
     let result = admitted.result();
     let ir = shaper::Functions::lower(&admitted)?;
-    let computed = ir.closed_result()?;
-    if let EntryResult::Number(value, result_rep) = result {
-        let computed = computed.ok_or("numeric entry did not produce a machine result")?;
-        if let Some(expr) = native.entry_expression() {
-            if let check::native::Expr::Constant(n) = expr {
-                let word = crate::council::check_word_with_rep(
-                    *n,
-                    result_rep,
-                    &shaper::load_public_result(computed, result_rep),
-                )?;
-                return publish_public(
-                    EntryResult::Number(word.value(), word.rep()),
-                    &[],
-                    Rule::Literal,
-                    &shaper::image::literal(computed, result_rep, cfg!(windows)),
-                    output,
-                    PublicFormat::Entry,
-                );
-            }
-            if let Some((first, addends)) = ir.immediate_add() {
-                let mut proof = vec![0];
-                proof.extend(first.to_le_bytes());
-                for n in &addends {
-                    proof.push(0);
-                    proof.extend(n.to_le_bytes());
-                    proof.push(1);
+    // Cycles require decoded machine correspondence. Never interpret the
+    // machine CFG to obtain a result or fold it to a constant.
+    if !native.functions().iter().any(|f| f.body.cyclic()) {
+        let computed = ir.closed_result()?;
+        if let EntryResult::Number(value, result_rep) = result {
+            let computed = computed.ok_or("numeric entry did not produce a machine result")?;
+            if let Some(expr) = native.entry_expression() {
+                if let check::native::Expr::Constant(n) = expr {
+                    let word = crate::council::check_word_with_rep(
+                        *n,
+                        result_rep,
+                        &shaper::load_public_result(computed, result_rep),
+                    )?;
+                    return publish_public(
+                        EntryResult::Number(word.value(), word.rep()),
+                        &[],
+                        Rule::Literal,
+                        &shaper::image::literal(computed, result_rep, cfg!(windows)),
+                        output,
+                        PublicFormat::Entry,
+                    );
                 }
-                crate::council::inscription::match_expression(expr, &proof)?;
-                let expected = i128::from(crate::council::inscription::replay_expression(&proof)?);
-                let word = crate::council::check_word_with_rep(
-                    expected,
-                    result_rep,
-                    &shaper::load_public_result(computed, result_rep),
-                )?;
-                return publish_public(
-                    EntryResult::Number(word.value(), word.rep()),
-                    &proof,
-                    Rule::NativeAdd,
-                    &shaper::image::addition(first, &addends, cfg!(windows)),
-                    output,
-                    PublicFormat::Entry,
-                );
+                if let Some((first, addends)) = ir.immediate_add() {
+                    let mut proof = vec![0];
+                    proof.extend(first.to_le_bytes());
+                    for n in &addends {
+                        proof.push(0);
+                        proof.extend(n.to_le_bytes());
+                        proof.push(1);
+                    }
+                    crate::council::inscription::match_expression(expr, &proof)?;
+                    let expected =
+                        i128::from(crate::council::inscription::replay_expression(&proof)?);
+                    let word = crate::council::check_word_with_rep(
+                        expected,
+                        result_rep,
+                        &shaper::load_public_result(computed, result_rep),
+                    )?;
+                    return publish_public(
+                        EntryResult::Number(word.value(), word.rep()),
+                        &proof,
+                        Rule::NativeAdd,
+                        &shaper::image::addition(first, &addends, cfg!(windows)),
+                        output,
+                        PublicFormat::Entry,
+                    );
+                }
             }
+            crate::council::check_word_with_rep(
+                value,
+                result_rep,
+                &shaper::load_public_result(computed, result_rep),
+            )?;
+        } else if computed.is_some() {
+            return Err("unit entry unexpectedly produced a machine value".into());
         }
-        crate::council::check_word_with_rep(
-            value,
-            result_rep,
-            &shaper::load_public_result(computed, result_rep),
-        )?;
-    } else if computed.is_some() {
-        return Err("unit entry unexpectedly produced a machine value".into());
     }
     let (rule, image, proof, fallback) = match ir.compile(cfg!(windows)) {
         Ok(compiled) => (
@@ -516,7 +521,9 @@ fn build_machine(
                 EntryResult::Number(_, rep) => {
                     shaper::image::public_leaf(&compiled.code, rep.signed(), cfg!(windows))
                 }
-                EntryResult::Unit => shaper::image::unit_leaf(&compiled.code, cfg!(windows)),
+                EntryResult::Diverges | EntryResult::Unit => {
+                    shaper::image::unit_leaf(&compiled.code, cfg!(windows))
+                }
             },
             crate::council::inscription::encode_machine_proof(
                 native.source_digest(),

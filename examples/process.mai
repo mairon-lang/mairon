@@ -1,0 +1,17 @@
+type Amount = natural where itself <= 1000
+
+function process(total: Amount) -> natural {
+    start remaining at total
+    start processed at 0
+
+    while remaining > 0 {
+        set remaining to remaining - 1
+        set processed to processed + 1
+    }
+
+    return processed
+}
+
+function main() -> natural {
+    return process(1000)
+}

@@ -239,6 +239,12 @@ impl FunctionEmitter<'_> {
                 .ok_or_else(|| EncodeError::invalid("invalid continuation branch patch"))?;
             self.code[patch..patch + 4].copy_from_slice(&dist.to_le_bytes());
         }
+        if self.epilogue_jumps.is_empty() {
+            if self.code.len() > MAX_CODE_SIZE {
+                return Err(EncodeError::code_capacity());
+            }
+            return Ok(());
+        }
         // Patch all returns to the shared epilogue.
         let epilogue = self.code.len();
         for patch_at in std::mem::take(&mut self.epilogue_jumps) {
@@ -454,6 +460,64 @@ impl FunctionEmitter<'_> {
             }
         }
         match b.end {
+            End::Enter(header) => {
+                self.code.extend([0xe9, 0, 0, 0, 0]);
+                self.emit_block(f, header, depth + 1)?;
+            }
+            End::Backedge(header, ref copies, transfer) => {
+                for &(dest, source) in copies {
+                    self.emit_load_rep(
+                        REG_RAX,
+                        self.local_rep(source)?,
+                        self.local_offset(source)?,
+                    );
+                    self.emit_store_rep(REG_RAX, self.local_rep(dest)?, self.local_offset(dest)?);
+                }
+                if let Some((guard, result)) = transfer {
+                    self.emit_load_rep(REG_RAX, self.local_rep(guard)?, self.local_offset(guard)?);
+                    self.code.extend([0x85, 0xc0, 0x0f, 0x84]);
+                    let patch = self.code.len();
+                    self.code.extend([0; 4]);
+                    if let super::Transfer::Return(r) = result {
+                        self.emit_load_rep(REG_RAX, self.local_rep(r)?, self.local_offset(r)?);
+                        self.code.push(0xe9);
+                        self.epilogue_jumps.push(self.code.len());
+                        self.code.extend([0; 4]);
+                    } else {
+                        // A break skips the backedge. Continue skips only
+                        // the accumulator update and reaches the backedge.
+                        self.code.extend([0xe9, 5, 0, 0, 0]);
+                    }
+                    let distance = (self.code.len() - patch - 4) as u32;
+                    self.code[patch..patch + 4].copy_from_slice(&distance.to_le_bytes());
+                    if let super::Transfer::SkipAdd { sum, driver } = result {
+                        let start = self.code.len();
+                        self.emit_load_rep(REG_RAX, self.local_rep(sum)?, self.local_offset(sum)?);
+                        self.emit_load_rep(
+                            REG_RCX,
+                            self.local_rep(driver)?,
+                            self.local_offset(driver)?,
+                        );
+                        self.code.extend([0x48, 0x01, 0xc8]);
+                        self.emit_store_rep(REG_RAX, self.local_rep(sum)?, self.local_offset(sum)?);
+                        let skip = (self.code.len() - start) as u32;
+                        self.code[start - 4..start].copy_from_slice(&skip.to_le_bytes());
+                    }
+                }
+                let target = *self
+                    .block_offsets
+                    .get(&header)
+                    .ok_or_else(|| EncodeError::invalid("missing loop header"))?;
+                let displacement = i32::try_from(target as i64 - self.code.len() as i64 - 5)
+                    .map_err(|_| EncodeError::invalid("invalid loop displacement"))?;
+                self.code.push(0xe9);
+                self.code.extend(displacement.to_le_bytes());
+            }
+            End::Repeat => {
+                // Enter the header once. The backedge changes only RIP.
+                self.code
+                    .extend([0xe9, 0, 0, 0, 0, 0xe9, 0xfb, 0xff, 0xff, 0xff]);
+            }
             End::Jump(target) => {
                 self.code.push(0xe9);
                 let patch = self.code.len();

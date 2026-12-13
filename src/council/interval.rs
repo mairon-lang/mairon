@@ -63,6 +63,187 @@ impl<T> ValueFacts<T> {
     }
 }
 
+pub(crate) struct Update {
+    pub input: usize,
+    pub output: usize,
+    /// None denotes a conditional addition of the freshly updated driver.
+    pub delta: Option<i128>,
+}
+pub(crate) struct Translation<'a> {
+    pub driver: usize,
+    pub limit: &'a crate::check::native::Expr,
+    pub op: Comparison,
+    pub step: i128,
+    pub updates: Vec<Update>,
+}
+
+impl<'a> Translation<'a> {
+    /// Recover coefficients from untrusted semantic instructions. Each read
+    /// must refer to the current version of its own distinct destination.
+    pub(crate) fn read(
+        condition: &'a crate::check::native::Expr,
+        body: &crate::check::native::Block,
+        stop: Option<crate::parser::Stop>,
+    ) -> Option<Self> {
+        use crate::check::native::{BindingTransition, Exit, Expr};
+        let Expr::Compare(op, left, limit) = condition else {
+            return None;
+        };
+        let Expr::Local(driver) = **left else {
+            return None;
+        };
+        if !matches!(**limit, Expr::Local(_) | Expr::Constant(_))
+            || !matches!(body.exit, Exit::Resume)
+        {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut step = None;
+        let mut updates = Vec::new();
+        let mut driver_output = None;
+        for (index, (output, expression)) in body.bindings.iter().enumerate() {
+            let BindingTransition::Set { binding, previous } = body.transitions.get(output)? else {
+                return None;
+            };
+            let Expr::Binary(operation, lhs, rhs) = expression else {
+                return None;
+            };
+            let Expr::Local(input) = &**lhs else {
+                return None;
+            };
+            if input != previous
+                || !seen.insert(binding)
+                || matches!(&**limit,Expr::Local(id) if id==input)
+            {
+                return None;
+            }
+            if index + 1 == body.bindings.len() && stop.is_some_and(|s| s.skips()) {
+                if *operation != Arithmetic::Add
+                    || *op != Comparison::Less
+                    || !matches!(**rhs,Expr::Local(id) if Some(id)==driver_output)
+                {
+                    return None;
+                }
+                updates.push(Update {
+                    input: *input,
+                    output: *output,
+                    delta: None,
+                });
+                continue;
+            }
+            let Expr::Constant(n) = &**rhs else {
+                return None;
+            };
+            if *n < 0 || !Range::literal(*n).fits_native() {
+                return None;
+            }
+            let delta = match operation {
+                Arithmetic::Add => *n,
+                Arithmetic::Subtract => n.checked_neg()?,
+                _ => return None,
+            };
+            if *input == driver {
+                step = Some(delta);
+                driver_output = Some(*output);
+            }
+            updates.push(Update {
+                input: *input,
+                output: *output,
+                delta: Some(delta),
+            });
+        }
+        Some(Self {
+            driver,
+            limit,
+            op: *op,
+            step: step?,
+            updates,
+        })
+    }
+}
+
+/// Exact number of successful tests of a strict monotone guard. This is
+/// mathematics over the admitted inputs, independent of the runtime width.
+pub(crate) fn crossings(x: i128, op: Comparison, limit: i128, step: i128) -> Option<i128> {
+    let (distance, speed) = match op {
+        Comparison::Less if step > 0 => (limit.checked_sub(x)?, step),
+        Comparison::Greater if step < 0 => (x.checked_sub(limit)?, step.checked_neg()?),
+        _ => return None,
+    };
+    if distance <= 0 {
+        return Some(0);
+    }
+    Some(1 + (distance - 1) / speed)
+}
+
+/// Relational induction for translations. The same k indexes every cell.
+/// k=0 establishes the initial vector. A successful guard implies k<N
+/// by strict monotonicity. Each checked translation advances its coordinate
+/// to k+1, so correlations survive even when individual intervals widen.
+pub(crate) struct Progress {
+    pub driver: Range,
+    pub steps: Range,
+}
+impl Progress {
+    /// Each successful test contributes either zero or the new nonnegative
+    /// driver. At most N terms, each bounded by the maximum exit value.
+    pub(crate) fn accumulation(&self, initial: Range, family: NumFamily) -> Option<(Range, Range)> {
+        if family != NumFamily::Natural || initial.0 < 0 || self.driver.0 < 0 {
+            return None;
+        }
+        let upper = initial
+            .1
+            .checked_add(self.steps.1.checked_mul(self.driver.1)?)?;
+        let range = Range(initial.0, upper);
+        range.fits_native().then_some((range, range))
+    }
+    pub(crate) fn verify(initial: Range, op: Comparison, limit: Range, step: i128) -> Option<Self> {
+        let a = crossings(initial.0, op, limit.1, step)?;
+        let b = crossings(initial.1, op, limit.0, step)?;
+        let steps = Range(a.min(b), a.max(b));
+        let driver = if let Some(k) = steps.singleton() {
+            let distance = k.checked_mul(step)?;
+            Range(
+                initial.0.checked_add(distance)?,
+                initial.1.checked_add(distance)?,
+            )
+        } else {
+            let last = match op {
+                Comparison::Less => Range(limit.0, limit.1.checked_sub(1)?.checked_add(step)?),
+                Comparison::Greater => Range(limit.0.checked_add(1)?.checked_add(step)?, limit.1),
+                _ => return None,
+            };
+            if steps.0 == 0 {
+                initial.join(last)
+            } else {
+                last
+            }
+        };
+        Some(Self { driver, steps })
+    }
+    pub(crate) fn bounds(
+        &self,
+        initial: Range,
+        delta: i128,
+        driver: bool,
+        family: NumFamily,
+    ) -> Option<(Range, Range)> {
+        let exit = if driver {
+            self.driver
+        } else {
+            let a = self.steps.0.checked_mul(delta)?;
+            let b = self.steps.1.checked_mul(delta)?;
+            Range(
+                initial.0.checked_add(a.min(b))?,
+                initial.1.checked_add(a.max(b))?,
+            )
+        };
+        let header = initial.join(exit);
+        (header.fits_native() && (family != NumFamily::Natural || header.0 >= 0))
+            .then_some((header, exit))
+    }
+}
+
 impl Range {
     pub(crate) fn bounds(self) -> Bounds {
         Bounds {
@@ -449,6 +630,54 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn translation_domains_cover_all_small_prefixes_and_exits() {
+        use super::{crossings, Comparison, NumFamily, Progress, Range};
+        for lo in -5..=5 {
+            for hi in lo..=5 {
+                for min in -5..=5 {
+                    for max in min..=5 {
+                        for step in [-4, -2, -1, 1, 2, 4] {
+                            let op = if step > 0 {
+                                Comparison::Less
+                            } else {
+                                Comparison::Greater
+                            };
+                            let proof =
+                                Progress::verify(Range(lo, hi), op, Range(min, max), step).unwrap();
+                            let (header, exit) = proof
+                                .bounds(Range(lo, hi), step, true, NumFamily::Integer)
+                                .unwrap();
+                            let (side, last) = proof
+                                .bounds(Range(2, 2), -3, false, NumFamily::Integer)
+                                .unwrap();
+                            for x in lo..=hi {
+                                for limit in min..=max {
+                                    let mut current = x;
+                                    let mut k = 0;
+                                    loop {
+                                        assert!(header.bounds().contains_value(current));
+                                        assert!(side.bounds().contains_value(2 - 3 * k));
+                                        if (step > 0 && current >= limit)
+                                            || (step < 0 && current <= limit)
+                                        {
+                                            break;
+                                        }
+                                        current += step;
+                                        k += 1;
+                                    }
+                                    assert_eq!(crossings(x, op, limit, step), Some(k));
+                                    assert!(exit.bounds().contains_value(current));
+                                    assert!(last.bounds().contains_value(2 - 3 * k));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn infer(source: &str) -> serde_json::Value {
         let p = crate::parser::parse(crate::lexer::lex(source).unwrap(), source.len()).unwrap();
         super::evidence(&[p]).unwrap()

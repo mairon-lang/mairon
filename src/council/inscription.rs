@@ -81,6 +81,7 @@ pub(crate) enum PublicFormat {
     Entry,
     Bindings,
     Continuations,
+    Cycles,
     Unit,
 }
 
@@ -91,11 +92,14 @@ impl PublicFormat {
             Self::Bindings => [9, 3, 2],
             Self::Continuations => [10, 4, 2],
             Self::Unit => [11, 5, 2],
+            Self::Cycles => [12, 6, 2],
         }
     }
 
     pub(crate) fn of(functions: &[crate::check::native::Function]) -> Self {
-        if crate::check::native::uses_unit(functions) {
+        if functions.iter().any(|f| f.body.cyclic()) {
+            Self::Cycles
+        } else if crate::check::native::uses_unit(functions) {
             Self::Unit
         } else if functions.iter().any(|f| f.body.has_continuations()) {
             Self::Continuations
@@ -130,6 +134,7 @@ pub fn append(
             header[15] = encode_rep(rep);
             header[16..24].copy_from_slice(&encode_result_bits(value, rep)?);
         }
+        EntryResult::Diverges => header[15] = 0xfe,
         EntryResult::Unit => header[15] = 0xff,
     }
     header[24..32].copy_from_slice(&(image.len() as u64).to_le_bytes());
@@ -240,7 +245,7 @@ impl Rule {
             )?;
             let signed = match result {
                 EntryResult::Number(_, rep) => Some(rep.signed()),
-                EntryResult::Unit => None,
+                EntryResult::Diverges | EntryResult::Unit => None,
             };
             return Self::check_extended_layout(image, windows, leaf, size, signed);
         }
@@ -377,13 +382,17 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         PublicFormat::Bindings,
         PublicFormat::Continuations,
         PublicFormat::Unit,
+        PublicFormat::Cycles,
     ]
     .into_iter()
     .find(|format| footer[8..11] == format.bytes())
     .ok_or("missing or unsupported public-entry Inscription")?;
     if &footer[..8] != MAGIC
         || (format == PublicFormat::Bindings && !matches!(footer[11], 3 | 6))
-        || (matches!(format, PublicFormat::Continuations | PublicFormat::Unit) && footer[11] != 6)
+        || (matches!(
+            format,
+            PublicFormat::Continuations | PublicFormat::Unit | PublicFormat::Cycles
+        ) && footer[11] != 6)
         || footer[13] != 2
     {
         return Err("missing or unsupported public-entry Inscription".into());
@@ -393,8 +402,16 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         2 => false,
         _ => return Err("unsupported Inscription target".into()),
     };
-    let result = if footer[15] == 0xff {
-        if format != PublicFormat::Unit || footer[14] != 0 || footer[16..24] != [0; 8] {
+    let result = if footer[15] == 0xfe {
+        if format != PublicFormat::Cycles || footer[14] != 0 || footer[16..24] != [0; 8] {
+            return Err("invalid non-returning entry record".into());
+        }
+        EntryResult::Diverges
+    } else if footer[15] == 0xff {
+        if !matches!(format, PublicFormat::Unit | PublicFormat::Cycles)
+            || footer[14] != 0
+            || footer[16..24] != [0; 8]
+        {
             return Err("invalid unit result record".into());
         }
         EntryResult::Unit
@@ -529,6 +546,7 @@ pub fn verify(
             record["result"] = serde_json::json!(result);
             record["representation"] = rep.name().into();
         }
+        EntryResult::Diverges => record["entry_behavior"] = "non-returning".into(),
         EntryResult::Unit => record["result_type"] = "unit".into(),
     }
     record["effect_scope"] = "closed-public-computation".into();
@@ -547,7 +565,9 @@ pub fn verify(
         .into();
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
-        record["function_correspondence"] = if matches!(
+        record["function_correspondence"] = if claim.format == PublicFormat::Cycles {
+            "universal-symbolic-v3"
+        } else if matches!(
             claim.format,
             PublicFormat::Continuations | PublicFormat::Unit
         ) {
@@ -562,6 +582,15 @@ pub fn verify(
             "closed_entry_result": "independent-replay",
             "source_correspondence": false
         });
+        if claim.format == PublicFormat::Cycles {
+            record["verification_coverage"]["cycles"] = "inductive-replay".into();
+        }
+        if claim.result == EntryResult::Diverges {
+            record["verification_coverage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("closed_entry_result");
+        }
         if claim.result == EntryResult::Unit {
             record["verification_coverage"]
                 .as_object_mut()
@@ -773,6 +802,49 @@ pub(crate) fn replay_expression(mut proof: &[u8]) -> Result<u16, String> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn identity_cycle_requires_exact_native_backedge_and_no_completion_claim() {
+        for text in [
+            "function main() -> unit { while true {} }",
+            "function main() -> natural { while true { continue } }",
+        ] {
+            let programs =
+                [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
+            let imports = [std::collections::HashMap::new()];
+            let project =
+                crate::project::AdmittedProject::untrusted_fixture(&programs, &imports).unwrap();
+            let verified = crate::check::check(&project).unwrap();
+            let native = verified.native().unwrap();
+            let admitted = super::super::public::admit(&native).unwrap();
+            assert_eq!(admitted.result(), EntryResult::Diverges);
+            let ir = crate::shaper::Functions::lower(&admitted).unwrap();
+            for windows in [false, true] {
+                let mut module = ir.compile(windows).unwrap();
+                assert_eq!(module.functions[0].return_rep, None);
+                let proof = encode_machine_proof(
+                    native.source_digest(),
+                    admitted.semantic_digest(),
+                    &module.functions,
+                    admitted.subject(),
+                )
+                .unwrap();
+                let image = crate::shaper::image::unit_leaf(&module.code, windows);
+                Rule::Machine
+                    .check_image(&image, windows, EntryResult::Diverges, &proof)
+                    .unwrap();
+                assert!(Rule::Machine
+                    .check_image(&image, windows, EntryResult::Unit, &proof)
+                    .is_err());
+                let n = module.code.len();
+                module.code[n - 4] -= 1;
+                let altered = crate::shaper::image::unit_leaf(&module.code, windows);
+                assert!(Rule::Machine
+                    .check_image(&altered, windows, EntryResult::Diverges, &proof)
+                    .is_err());
+            }
+        }
+    }
 
     #[test]
     fn unit_uses_no_value_slots_and_its_startup_is_independently_checked() {

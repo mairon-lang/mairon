@@ -458,6 +458,135 @@ impl Replay<'_, '_> {
         }
     }
 
+    fn induction(
+        &mut self,
+        condition: &Term,
+        body: &Body,
+        strides: &[Option<i128>],
+        stop: Option<crate::parser::Stop>,
+        c: &Contract,
+        locals: &mut Locals,
+    ) -> Option<(Range, Locals)> {
+        let TermKind::Compare(op, left, right) = &condition.kind else {
+            return None;
+        };
+        let TermKind::Read(driver) = left.kind else {
+            return None;
+        };
+        let initial = locals.get(&driver.version)?.range;
+        let limit = match right.kind {
+            TermKind::Literal(n) => Range::literal(n),
+            TermKind::Read(limit) if !limit.declaration.writable => {
+                locals.get(&limit.version)?.range
+            }
+            _ => return None,
+        };
+        if !limit.fits_native() || body.statements.len() != strides.len() {
+            return None;
+        }
+        let mut updates = Vec::new();
+        let mut seen = HashSet::new();
+        let mut step = None;
+        let mut driver_output = None;
+        for (index, (statement, &stride)) in body.statements.iter().zip(strides).enumerate() {
+            let Instruction::Set(target, value) = statement else {
+                return None;
+            };
+            let TermKind::Arithmetic(operation, lhs, rhs) = &value.kind else {
+                return None;
+            };
+            let TermKind::Read(input) = &lhs.kind else {
+                return None;
+            };
+            if input.version != target.version || !seen.insert(target.declaration.name.offset) {
+                return None;
+            }
+            if index + 1 == strides.len() && stop.is_some_and(|s| s.skips()) {
+                if stride.is_some()
+                    || *operation != Arithmetic::Add
+                    || *op != Comparison::Less
+                    || !matches!(rhs.kind,TermKind::Read(x) if Some(x.version)==driver_output)
+                {
+                    return None;
+                }
+                updates.push((target, None, false));
+                continue;
+            }
+            let stride = stride?;
+            let TermKind::Literal(n) = &rhs.kind else {
+                return None;
+            };
+            if !Range::literal(*n).fits_native()
+                || match operation {
+                    Arithmetic::Add => *n != stride,
+                    Arithmetic::Subtract => n.checked_neg() != Some(stride),
+                    _ => true,
+                }
+            {
+                return None;
+            }
+            let controls = input.version == driver.version;
+            if controls {
+                step = Some(stride);
+                driver_output = Some(target.site.offset);
+            }
+            updates.push((target, Some(stride), controls));
+        }
+        let progress = crate::council::interval::Progress::verify(initial, *op, limit, step?)?;
+        let mut invariant = locals.clone();
+        let mut driver_range = None;
+        for (target, stride, controls) in updates {
+            let word = *locals.get(&target.version)?;
+            let (header, exit) = match stride {
+                Some(d) => progress.bounds(word.range, d, controls, word.family)?,
+                None => progress.accumulation(word.range, word.family)?,
+            };
+            if controls {
+                crate::check::native::compare_strategy(header.bounds(), limit.bounds())?;
+                driver_range = Some(header);
+                if let Some(stop) = stop {
+                    if word.family == NumFamily::Natural && stop.bound < 0
+                        || (stop.returns()
+                            && !matches!(c.result,Type::Num(f,None) if f==word.family))
+                    {
+                        return None;
+                    }
+                    crate::check::native::compare_strategy(
+                        header.bounds(),
+                        crate::check::native::Bounds::singleton(stop.bound),
+                    )?;
+                }
+            }
+            if !self.contract(
+                c,
+                target.site,
+                "loop assignment",
+                target.declaration.ty,
+                Some(Word::ranged(word.family, header)),
+            ) {
+                return None;
+            }
+            let id = target.site.offset;
+            let current = Word::ranged(word.family, header).with_origin(Origin::Local(id));
+            invariant.define(id, None, current);
+            invariant.define(target.version, Some(id), current);
+            locals.define(
+                id,
+                None,
+                Word::ranged(
+                    word.family,
+                    if stop.is_some_and(|s| !s.returns() && !s.skips()) {
+                        header
+                    } else {
+                        exit
+                    },
+                )
+                .with_origin(Origin::Local(id)),
+            );
+        }
+        Some((driver_range?, invariant))
+    }
+
     fn block(
         &mut self,
         body: &Body<'_>,
@@ -479,6 +608,29 @@ impl Replay<'_, '_> {
                     value,
                     Some((target.site, "assignment")),
                 ),
+                Instruction::Loop {
+                    site,
+                    condition,
+                    body,
+                    strides,
+                    prefix,
+                    stop,
+                } => {
+                    if let Some((driver, mut invariant)) =
+                        self.induction(condition, body, strides, *stop, c, locals)
+                    {
+                        if let Some(prefix) = prefix {
+                            self.block(prefix, c, &mut invariant, ret_range);
+                        }
+                        if stop.is_some_and(|s| s.returns()) {
+                            *ret_range = Some(ret_range.map_or(driver, |r| r.join(driver)));
+                        }
+                    } else {
+                        self.coverage.unproved_binding.get_or_insert_with(|| site.property("F1105","bounds","cannot establish finite inductive bounds or preserve the loop binding contracts"));
+                        return false;
+                    }
+                    continue;
+                }
                 Instruction::Close { .. } => continue,
                 Instruction::Branch {
                     site,
@@ -560,6 +712,47 @@ impl Replay<'_, '_> {
             }
         }
         match &body.exit {
+            End::Cycle {
+                site,
+                body,
+                input,
+                output,
+                invariant,
+                ..
+            } => {
+                let mut header = locals.clone();
+                let initialized = match (invariant, locals.get(&input.version)) {
+                    (None, None) => matches!(input.declaration.ty, Type::Bool),
+                    (Some(b), Some(word)) => {
+                        let r = Range::from_bounds(*b);
+                        header.define(input.version, None, Word::ranged(word.family, r));
+                        r.fits_native()
+                            && r.join(word.range) == r
+                            && (word.family != NumFamily::Natural || r.0 >= 0)
+                    }
+                    _ => false,
+                };
+                let valid = initialized
+                    && self.block(body, c, &mut header, ret_range)
+                    && match (invariant, header.get(output)) {
+                        (None, None) => true,
+                        (Some(b), Some(w)) => {
+                            Range::from_bounds(*b).join(w.range) == Range::from_bounds(*b)
+                        }
+                        _ => false,
+                    };
+                if !valid {
+                    self.coverage.unproved_binding.get_or_insert_with(|| {
+                        site.property(
+                            "F1105",
+                            "bounds",
+                            "cycle initialization or backedge escapes its inductive domain",
+                        )
+                    });
+                }
+                return false;
+            }
+            End::Repeat(_) => return false,
             End::Fallthrough { .. } => return true,
             End::Return { value, trusted } => {
                 let word = self.term(value, c, locals);

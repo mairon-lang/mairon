@@ -228,7 +228,9 @@ impl Program {
     }
 
     pub(crate) fn has_continuations(&self) -> bool {
-        self.functions.iter().any(|f| f.body.has_continuations())
+        self.functions
+            .iter()
+            .any(|f| f.body.has_continuations() || f.body.cyclic())
     }
 
     pub(crate) fn uses_unit(&self) -> bool {
@@ -371,8 +373,23 @@ pub enum BindingTransition {
 }
 
 impl Block {
+    pub(crate) fn cyclic(&self) -> bool {
+        match &self.exit {
+            Exit::Cycle { .. } | Exit::Loop { .. } | Exit::Repeat => true,
+            Exit::Join { branch, next, .. } => {
+                next.cyclic()
+                    || branch
+                        .arms()
+                        .is_some_and(|arms| arms.iter().any(|b| b.cyclic()))
+            }
+            Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => yes.cyclic() || no.cyclic(),
+            _ => false,
+        }
+    }
+
     fn may_resume(&self) -> bool {
         match &self.exit {
+            Exit::Loop { next, .. } => next.may_resume(),
             Exit::Resume => true,
             Exit::Join {
                 branch,
@@ -382,17 +399,17 @@ impl Block {
             Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                 yes.may_resume() || no.may_resume()
             }
-            Exit::Return(_) => false,
+            Exit::Cycle { .. } | Exit::Repeat | Exit::Return(_) => false,
         }
     }
 
     pub(crate) fn has_continuations(&self) -> bool {
         match &self.exit {
-            Exit::Join { .. } | Exit::Resume => true,
+            Exit::Loop { .. } | Exit::Join { .. } | Exit::Resume => true,
             Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                 yes.has_continuations() || no.has_continuations()
             }
-            Exit::Return(_) => false,
+            Exit::Cycle { .. } | Exit::Repeat | Exit::Return(_) => false,
         }
     }
 
@@ -402,8 +419,8 @@ impl Block {
                 Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                     yes.has_transitions() || no.has_transitions()
                 }
-                Exit::Join { .. } => true,
-                Exit::Return(_) | Exit::Resume => false,
+                Exit::Cycle { .. } | Exit::Loop { .. } | Exit::Join { .. } => true,
+                Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
             }
     }
 
@@ -426,13 +443,28 @@ impl Block {
                             .is_some_and(|arms| arms.iter().any(|arm| arm.has_assignments()))
                         || next.has_assignments()
                 }
-                Exit::Return(_) | Exit::Resume => false,
+                Exit::Cycle { .. } | Exit::Loop { .. } => true,
+                Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
             }
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Exit {
+    Cycle {
+        input: usize,
+        output: usize,
+        invariant: Option<Bounds>,
+        body: Box<Block>,
+    },
+    Loop {
+        prefix: Option<Box<Block>>,
+        stop: Option<parser::Stop>,
+        condition: Expr,
+        body: Box<Block>,
+        next: Box<Block>,
+    },
+    Repeat,
     Resume,
     Join {
         branch: Box<Exit>,
@@ -830,6 +862,43 @@ impl VerifiedProject<'_> {
                         },
                     );
                 }
+                Instruction::Loop {
+                    site,
+                    condition,
+                    body,
+                    prefix,
+                    stop,
+                    ..
+                } => {
+                    if depth >= 64 {
+                        return Err(site.error("native loop nesting exceeds 64 levels"));
+                    }
+                    return Ok(Block {
+                        bindings,
+                        transitions,
+                        exit: Exit::Loop {
+                            prefix: prefix
+                                .as_ref()
+                                .map(|p| {
+                                    self.native_region(&p.statements, &p.exit, depth + 1)
+                                        .map(Box::new)
+                                })
+                                .transpose()?,
+                            stop: *stop,
+                            condition: self.native_expr(condition)?,
+                            body: Box::new(self.native_region(
+                                &body.statements,
+                                &body.exit,
+                                depth + 1,
+                            )?),
+                            next: Box::new(self.native_region(
+                                &statements[index + 1..],
+                                exit,
+                                depth + 1,
+                            )?),
+                        },
+                    });
+                }
                 Instruction::Close { site, .. } => {
                     return Err(site.error("native file operations are unsupported"))
                 }
@@ -875,6 +944,19 @@ impl VerifiedProject<'_> {
 
     fn native_exit(&self, exit: &End<'_>, depth: usize) -> Result<Exit, Diagnostic> {
         Ok(match exit {
+            End::Cycle {
+                input,
+                output,
+                invariant,
+                body,
+                ..
+            } => Exit::Cycle {
+                input: input.version,
+                output: *output,
+                invariant: *invariant,
+                body: Box::new(self.native_region(&body.statements, &body.exit, depth + 1)?),
+            },
+            End::Repeat(_) => Exit::Repeat,
             End::Fallthrough { .. } => Exit::Resume,
             End::Return {
                 value,

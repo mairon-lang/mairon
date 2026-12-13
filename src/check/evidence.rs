@@ -74,8 +74,14 @@ fn source_sites(
                             );
                         }
                         Statement::While {
-                            condition, body, ..
+                            condition,
+                            body,
+                            prefix,
+                            ..
                         } => {
+                            if let Some(prefix) = prefix {
+                                blocks.push(prefix);
+                            }
                             expressions.push(condition);
                             blocks.push(body);
                         }
@@ -91,7 +97,9 @@ fn source_sites(
                     Exit::Open {
                         success, failure, ..
                     } => blocks.extend([success.as_ref(), failure.as_ref()]),
-                    Exit::Fallthrough(_)
+                    Exit::Cycle(_, body) => blocks.push(body),
+                    Exit::Repeat(_)
+                    | Exit::Fallthrough(_)
                     | Exit::ReturnUnit(_)
                     | Exit::Break { .. }
                     | Exit::Continue { .. } => (),
@@ -133,11 +141,40 @@ fn source_sites(
     Ok(sites)
 }
 
+pub(super) fn contains_repetition(programs: &[Program]) -> bool {
+    let mut pending: Vec<_> = programs
+        .iter()
+        .flat_map(|p| p.functions.iter().map(|f| &f.body))
+        .collect();
+    while let Some(block) = pending.pop() {
+        for statement in &block.statements {
+            match statement {
+                Statement::While { .. } => return true,
+                Statement::Branch { branch, .. } => {
+                    pending.extend(branch.arms().into_iter().flatten())
+                }
+                _ => (),
+            }
+        }
+        if matches!(block.exit, Exit::Cycle(..) | Exit::Repeat(_)) {
+            return true;
+        }
+        pending.extend(block.exit.arms().into_iter().flatten());
+    }
+    false
+}
+
 pub(crate) fn verify_call_record(
     programs: &[Program<'_>],
     imports: &[HashMap<String, usize>],
     record: &serde_json::Value,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let repeated = contains_repetition(programs);
+    if repeated && record["cost_scope"] != "static-call-sites"
+        || !repeated && record.get("cost_scope").is_some()
+    {
+        return Err("call certificate scope differs from source control flow".into());
+    }
     let sites =
         source_sites(programs, imports).map_err(|_| "cannot reconstruct source call sites")?;
     if record["sites"] != serde_json::json!(sites) {
@@ -168,12 +205,27 @@ pub(crate) fn verify_call_record(
     if bounds.len() != entries.len() || !valid_call_bounds(&bounds, &edges) {
         return Err("invalid source call-bound certificate".into());
     }
-    Ok(())
+    Ok(repeated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cyclic_call_bounds_require_static_scope() {
+        let source =
+            "function main()->natural{start i at 0 while i < 10 {set i to i + 1} return i}";
+        let programs =
+            [crate::parser::parse(crate::lexer::lex(source).unwrap(), source.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let mut record = serde_json::json!({"sites":[], "bounds":{(source.find("main").unwrap().to_string()):[1,1]}});
+        assert!(verify_call_record(&programs, &imports, &record).is_err());
+        record["cost_scope"] = "static-call-sites".into();
+        assert_eq!(verify_call_record(&programs, &imports, &record), Ok(true));
+        record["cost_scope"] = "runtime".into();
+        assert!(verify_call_record(&programs, &imports, &record).is_err());
+    }
 
     #[test]
     fn admitted_syntax_rejects_missing_extra_and_redirected_calls() {

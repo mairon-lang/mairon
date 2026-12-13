@@ -9,11 +9,11 @@ signed_num  = [ "-" ] number ;
 function    = [ "export" ] "function" name "(" [ parameter { "," parameter } ] ")"
               "->" type_name [ "!" "{" [ name { "," name } ] "}" ]
               block ;
-block       = "{" { statement } [ "return" [ expr ] | "shadow" "{" "return" expr "}" ] "}" ;
+block       = "{" { statement } [ "break" | "continue" | "return" [ expr ] | "shadow" "{" "return" expr "}" ] "}" ;
 statement   = "bind" name [ ":" scalar_type ] "to" expr
             | "start" name [ ":" scalar_type ] "at" expr
             | "set" name "to" expr | "Disk" "." "close" "(" name ")"
-            | conditional ;
+            | conditional | "while" expr block ;
 conditional = "if" expr block [ "else" block ]
             | "if" "bind" name "to" "Disk" "." "open" "(" name ")" block "else" block ;
 relop       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
@@ -36,7 +36,11 @@ A type name resolves to `unit`, `bool`, `natural` (non-negative mathematical int
 
 Continuing arms of a public Boolean conditional reach the following statement. An omitted `else` leaves the preceding state on the false path. Branch-local bindings end at the closing brace of their arm. Every reachable completion requires an explicit `return`. A bare `return` requires `-> unit`. Unit has a single value and no literal syntax. Use an ordinary call to obtain a unit value for a binding, argument, or return expression. A returning `main() -> unit` exits successfully without printing a result.
 
-The parser recognizes `while condition { ... }` and binds `break` and `continue` to the nearest enclosing `while`. Forge rejects loops during verification pending independent inductive checking and native correspondence.
+The parser recognizes `while condition { ... }` and binds `break` and `continue` to the nearest enclosing `while`. Verification supports strict `<` and `>` tests of a mutable counter against a literal or immutable bound. Each repeated update must have the form `set x to x + c` or `set x to x - c` with a nonnegative literal and a distinct target, with an optional final `continue`. The counter must move toward the bound. Check the possible overshoot against the binding type. An unconditional final `break` or `return` gives a single guarded body. A final `if x == c { break }` or `if x == c { return x }` tests the updated counter. The return requires a matching unrefined result type. For increasing natural counters, `if x == c { continue }` may precede one final `set sum to sum + x` on a distinct natural accumulator. More general transfers remain unsupported.
+
+Before the carried updates, a loop may declare iteration-local public scalars and run nested counter loops that update only those locals. Initializers can be literals, reads or pure calls with simple scalar arguments. Native replay requires those calls to have a loop-free call tree. Nested work cannot return from the function or supply values to the outer updates. Each iteration reuses the same frame slots.
+
+A terminal `while true` may be empty, contain just `continue`, or contain one conditional with both arms assigning the tested scalar. Boolean arms assign literals. Numerical guards compare the scalar with a literal and updates use a literal or arithmetic on that scalar with a literal. The interval spanning guard and reset constants must cover the initial value and be preserved by both arms. Unbounded growth is rejected.
 
 Division (`/`) and remainder (`%`) use Euclidean semantics ($a = b \cdot q + r$, $0 \le r < |b|$) with zero divisors and signed `i64::MIN / -1` rejected statically. Mixing already typed `natural` and `integer` values in arithmetic or comparisons is rejected; non-negative literals adapt to the expected family, while negative literals and unary `-` belong exclusively to `integer`. Numerical comparisons require both operands to share a common 64-bit signed or unsigned domain. Forge automatically selects compact 8/16/32/64-bit signed or unsigned internal storage representations and widens intermediate arithmetic to 64 bits. `main()` may return any bounded `natural` or `integer` value up to 64-bit unsigned or signed range.
 

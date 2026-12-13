@@ -63,6 +63,19 @@ fn index<'a, 'r>(
             let (version, value) = match statement {
                 Instruction::Bind(binding, value) => (binding.name.offset, value),
                 Instruction::Set(target, value) => (target.site.offset, value),
+                Instruction::Loop {
+                    condition,
+                    body,
+                    prefix,
+                    ..
+                } => {
+                    if let Some(prefix) = prefix {
+                        pending.push(prefix);
+                    }
+                    work.push(Dependency::Expression(condition));
+                    pending.push(body);
+                    continue;
+                }
                 Instruction::Close { .. } => continue,
                 Instruction::Branch { branch, joins, .. } => {
                     exits.push(branch);
@@ -76,7 +89,8 @@ fn index<'a, 'r>(
         }
         for exit in exits {
             match exit {
-                End::Fallthrough { .. } => (),
+                End::Cycle { body, .. } => pending.push(body),
+                End::Repeat(_) | End::Fallthrough { .. } => (),
                 End::Return { value, trusted } => {
                     origins.assumption |= trusted.is_some();
                     work.push(Dependency::Expression(value));

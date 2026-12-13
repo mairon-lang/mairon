@@ -7,7 +7,7 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 Mairon's ordinary whole-number types are `natural` (nonnegative mathematical integers) and `integer` (signed mathematical integers, including negative values). Neither has a fixed machine width; public fixed-width types such as `u16` or `i64` do not exist. Express meaningful mathematical bounds in `where` clauses (joined with `&&`). Every executable whole-number parameter requires finite mathematical bounds, while return bounds and intermediate widths are inferred automatically. Shaper infers compact 8/16/32/64-bit signed or unsigned native representations and widens intermediates automatically when needed. Mixed arithmetic between `natural` and `integer` is rejected; nonnegative literals adapt to their expected family while negative literals belong to `integer`. Division (`/`) and remainder (`%`) use Euclidean semantics (`a = b * q + r`, `0 <= r < abs(b)`).
 
-Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons, negation, arithmetic, and conditional continuations. A public entry `main()` takes no arguments. A bounded `natural` or `integer` result prints as a decimal line. A `unit` entry completes without output. A `closed-public-machine-verified` receipt covers the closed entry and universal symbolic validation of each compiled x86-64 native function across all permitted inputs. Standalone replay checks recorded parameter and return refinements, inferred representations, and Euclidean arithmetic. Direct guards such as `if n != 0` can establish a safe divisor. Use `forge verify <executable> --source main.mai` to check supported public source projects against artifact evidence.
+Use `forge build main.mai` to build a new sibling executable and `forge verify <executable>` to check its embedded Inscription offline. On Windows x64 and Linux x86-64, pure public programs can use locals, calls, comparisons, negation, arithmetic, and conditional continuations. A public entry `main()` takes no arguments. A bounded `natural` or `integer` result prints as a decimal line. A returning `unit` entry completes without output. A `closed-public-machine-verified` receipt covers the closed entry and universal symbolic validation of each compiled x86-64 native function across all permitted inputs. Standalone replay checks recorded parameter and return refinements, inferred representations, and Euclidean arithmetic. Direct guards such as `if n != 0` can establish a safe divisor. Use `forge verify <executable> --source main.mai` to check supported public source projects against artifact evidence.
 
 Use single quotes to escape a keyword as a name, such as `'shadow'` or `'set'`. `myself` and `itself` are reserved even when quoted. `to` and `at` also work as ordinary names.
 
@@ -26,6 +26,24 @@ function main() -> natural {
 ```
 
 Use `set` with available mutable public whole numbers or Booleans. Each branch has its own state and lexical scope. Forge checks the state from each continuing arm before subsequent statements. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
+
+Use a strict `while` guard on a counter moving toward a literal or immutable bound. In the repeated body, update each changed scalar once by adding or subtracting a constant. Forge infers how the counters change together. You do not write an invariant.
+
+```mairon
+type Amount = natural where itself <= 1000
+
+function process(total: Amount) -> natural {
+    start remaining at total
+    start processed at 0
+    while remaining > 0 {
+        set remaining to remaining - 1
+        set processed to processed + 1
+    }
+    return processed
+}
+```
+
+A final `continue` repeats the test. A body ending in unconditional `break` or `return` runs at most once. An equality test on the updated counter can break or return that counter at the end of the body. An increasing natural counter can also use conditional `continue` before a final addition to an accumulator. Before the updates, you may bind local scalars, call pure loop-free helpers and run nested loops that change only iteration-local state. A final `while true {}` runs indefinitely. Forge also checks some indefinite single-variable updates with a two-arm conditional, including Boolean toggles and bounded counters with explicit resets. A non-returning entry has no output result. See the [grammar](references/grammar.md) for limits.
 
 Wrap a public `natural`, `integer`, or `bool` with `Unseen(value)`. A comparison with either operand protected yields `Unseen<bool>`. Keep the result protected. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations. `UnseenSource<T>` requires a named `natural` refinement admitting the complete `0..=65535` domain with no excluded values, and `UnseenSource.read(input)` preserves that domain in the resulting `Unseen<T>`.
 
@@ -136,4 +154,4 @@ function service_port() -> natural ! {Env} { return configured_port() }
 
 Read [the grammar](references/grammar.md) for supported argument forms and capability names. Use checked code by default. Forge rejects `shadow` and `Shadow` unless the operator supplies a project approval file matching a snapshot authorized by the toolchain distributor. A declared refinement must admit at least one value of its underlying mathematical family, and every whole-number parameter requires finite bounds.
 
-Forge checks the resolved call graph across modules (acyclic calls, maximum static depth 64, maximum 1,000,000 static invocations). `forge --json check file.mai` emits a `forge.check.v1` record on stdout on success and JSON diagnostics on stderr on failure. Council checks that the resolved program matches admitted source and replays resource moves, loans, effects, authority, return provenance, and numeric obligations. Native publication requires separate Council verification.
+Forge checks the resolved call graph across modules (acyclic calls, maximum static depth 64, maximum static call expansion of 1,000,000 sites including the entry, with no bound on repeated runtime calls). `forge --json check file.mai` emits a `forge.check.v1` record on stdout on success and JSON diagnostics on stderr on failure. Council checks that the resolved program matches admitted source and replays resource moves, loans, effects, authority, return provenance, and numeric obligations. Native publication requires separate Council verification.

@@ -66,7 +66,13 @@ fn emit_block(out: &mut String, block: &Block) {
         out.push_str(&format!("let v{id} = {};\n", expression(value)));
     }
     match &block.exit {
-        Exit::Resume | Exit::Join { .. } => unreachable!("checked bootstrap subset"),
+        Exit::Cycle { .. }
+        | Exit::Loop { .. }
+        | Exit::Repeat
+        | Exit::Resume
+        | Exit::Join { .. } => {
+            unreachable!("checked bootstrap subset")
+        }
         Exit::Return(value) => out.push_str(&expression(value)),
         Exit::When { condition, yes, no } => {
             out.push_str(&format!("if {} {{\n", expression(condition)));

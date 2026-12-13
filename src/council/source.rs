@@ -194,7 +194,40 @@ impl<'a> Names<'a, '_> {
                         },
                     });
                 }
-                parser::Statement::Close(..) | parser::Statement::While { .. } => {
+                parser::Statement::While {
+                    condition,
+                    body,
+                    prefix,
+                    stop,
+                    ..
+                } => {
+                    if depth >= 64 {
+                        return Err("loop nesting exceeds limit".into());
+                    }
+                    return Ok(Block {
+                        bindings,
+                        transitions,
+                        exit: Exit::Loop {
+                            prefix: if let Some(p) = prefix {
+                                let outer = self.locals.clone();
+                                let work = self.region(&p.statements, &p.exit, depth + 1)?;
+                                self.locals = outer;
+                                Some(Box::new(work))
+                            } else {
+                                None
+                            },
+                            stop: *stop,
+                            condition: self.expr(condition)?,
+                            body: Box::new(self.region(&body.statements, &body.exit, depth + 1)?),
+                            next: Box::new(self.region(
+                                &statements[index + 1..],
+                                exit,
+                                depth + 1,
+                            )?),
+                        },
+                    });
+                }
+                parser::Statement::Close(..) => {
                     return Err("unsupported public source statement".into())
                 }
             }
@@ -214,6 +247,45 @@ impl<'a> Names<'a, '_> {
         let Some([yes, no]) = source.arms() else {
             return Ok((
                 match source {
+                    parser::Exit::Cycle(_, source) => {
+                        if depth >= 64 {
+                            return Err("cycle nesting exceeds limit".into());
+                        }
+                        let body =
+                            Box::new(self.region(&source.statements, &source.exit, depth + 1)?);
+                        let Exit::Join { branch, joins, .. } = &body.exit else {
+                            return Err("expected cyclic branch".into());
+                        };
+                        let [join] = joins.as_slice() else {
+                            return Err("expected one carried binding".into());
+                        };
+                        let (input, mut invariant) = match branch.as_ref() {
+                            Exit::If { local, bound, .. } => (
+                                *local,
+                                Some(crate::check::native::Bounds::singleton(*bound)),
+                            ),
+                            Exit::When {
+                                condition: Expr::Local(local),
+                                ..
+                            } => (*local, None),
+                            _ => return Err("unsupported cyclic selector".into()),
+                        };
+                        for arm in branch.arms().ok_or("missing cyclic arms")? {
+                            if let (Some(b), [(_, Expr::Constant(n))]) =
+                                (&mut invariant, arm.bindings.as_slice())
+                            {
+                                b.lo = b.lo.min(*n);
+                                b.hi = b.hi.max(*n);
+                            }
+                        }
+                        Exit::Cycle {
+                            input,
+                            output: join.version,
+                            invariant,
+                            body,
+                        }
+                    }
+                    parser::Exit::Repeat(_) => Exit::Repeat,
                     parser::Exit::Fallthrough(_) => Exit::Resume,
                     parser::Exit::ReturnUnit(_) => Exit::Return(Expr::Unit),
                     parser::Exit::Return(e) => Exit::Return(self.expr(e)?),

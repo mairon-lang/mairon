@@ -88,6 +88,18 @@ impl Analysis<'_, '_> {
             let (version, value) = match stmt {
                 Instruction::Bind(declaration, value) => (declaration.name.offset, value),
                 Instruction::Set(target, value) => (target.site.offset, value),
+                Instruction::Loop {
+                    condition,
+                    body,
+                    prefix,
+                    ..
+                } => {
+                    if let Some(prefix) = prefix {
+                        origins = origins.join(self.block(prefix));
+                    }
+                    origins = origins.join(self.expr(condition)).join(self.block(body));
+                    continue;
+                }
                 Instruction::Close { .. } => continue,
                 Instruction::Branch { branch, joins, .. } => {
                     origins = origins.join(self.end(branch));
@@ -112,7 +124,8 @@ impl Analysis<'_, '_> {
 
     fn end(&mut self, exit: &End<'_>) -> Origins {
         match exit {
-            End::Fallthrough { .. } => Origins::default(),
+            End::Cycle { body, .. } => self.block(body),
+            End::Repeat(_) | End::Fallthrough { .. } => Origins::default(),
             End::Return { value, trusted } => {
                 let mut flow = self.expr(value);
                 flow.assumption |= trusted.is_some();

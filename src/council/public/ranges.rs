@@ -12,6 +12,7 @@ pub(super) struct VerifiedDomains {
     pub(super) param_bounds: HashMap<(usize, usize), Bounds>,
     pub(super) return_bounds: HashMap<usize, Bounds>,
     pub(super) joined_bounds: HashMap<usize, Bounds>,
+    pub(super) loop_exits: HashMap<usize, Bounds>,
 }
 
 struct Checker<'a> {
@@ -19,6 +20,7 @@ struct Checker<'a> {
     obligations: &'a Obligations<'a>,
     return_bounds: HashMap<usize, Bounds>,
     joined_bounds: HashMap<usize, Bounds>,
+    loop_exits: HashMap<usize, Bounds>,
     binding_types: &'a HashMap<usize, Signature>,
 }
 
@@ -62,6 +64,7 @@ pub(super) fn verify(
         obligations,
         return_bounds: HashMap::new(),
         joined_bounds: HashMap::new(),
+        loop_exits: HashMap::new(),
         binding_types,
     };
     let mut param_bounds = HashMap::new();
@@ -101,6 +104,10 @@ pub(super) fn verify(
             &mut inferred_return,
         )?;
         if let Some(family) = f.result.family() {
+            if inferred_return.is_none() && matches!(f.body.exit, Exit::Cycle { .. } | Exit::Repeat)
+            {
+                continue;
+            }
             let ret = inferred_return
                 .ok_or("cannot establish finite return bounds for public function")?;
             if family == NumFamily::Natural && ret.0 < 0 {
@@ -118,6 +125,7 @@ pub(super) fn verify(
         param_bounds,
         return_bounds: checker.return_bounds,
         joined_bounds: checker.joined_bounds,
+        loop_exits: checker.loop_exits,
     })
 }
 
@@ -340,6 +348,98 @@ impl<'a> Checker<'a> {
             }
         }
         match &b.exit {
+            Exit::Loop {
+                prefix,
+                stop,
+                condition,
+                body,
+                next,
+            } => {
+                use crate::council::interval::{Progress, Translation};
+                let t = Translation::read(condition, body, *stop).ok_or("invalid loop")?;
+                self.expr(condition, locals, None)?;
+                let driver = *locals.get(&t.driver).ok_or("unknown loop driver")?;
+                let limit = self
+                    .expr(t.limit, locals, Some(driver.family))?
+                    .ok_or("missing numerical limit")?;
+                let progress = Progress::verify(driver.range, t.op, limit.range, t.step)
+                    .ok_or("unproved loop progress")?;
+                let mut invariant = locals.clone();
+                for update in t.updates {
+                    let x = *locals.get(&update.input).ok_or("missing initial range")?;
+                    let controls = update.input == t.driver;
+                    let (header, exit) = match update.delta {
+                        Some(delta) => progress.bounds(x.range, delta, controls, x.family),
+                        None => progress.accumulation(x.range, x.family),
+                    }
+                    .ok_or("unbounded loop state or invalid natural subtraction")?;
+                    if controls {
+                        compare_strategy(header.bounds(), limit.range.bounds())
+                            .ok_or("invalid loop comparison width")?;
+                    }
+                    if let Some(stop) = stop.filter(|_| controls) {
+                        if x.family == NumFamily::Natural && stop.bound < 0 {
+                            return Err("negative natural stop".into());
+                        }
+                        compare_strategy(header.bounds(), Bounds::singleton(stop.bound))
+                            .ok_or("invalid stop comparison")?;
+                        if stop.returns() {
+                            *inferred_return =
+                                Some(inferred_return.map_or(header, |r| r.join(header)));
+                        }
+                    }
+                    let exit = if stop.is_some_and(|s| !s.returns() && !s.skips()) {
+                        header
+                    } else {
+                        exit
+                    };
+                    let word = Word::new(x.family, header);
+                    self.require(function, ContractSite::Binding(update.output), Some(word))?;
+                    invariant.define(update.output, None, word);
+                    invariant.define(update.input, Some(update.output), word);
+                    self.joined_bounds.insert(update.output, header.bounds());
+                    self.loop_exits.insert(update.output, exit.bounds());
+                    locals.define(update.output, None, Word::new(x.family, exit));
+                }
+                if let Some(work) = prefix {
+                    if !self.block(work, function, ret_family, &mut invariant, inferred_return)? {
+                        return Err("invalid iteration-local completion".into());
+                    }
+                }
+                return self.block(next, function, ret_family, locals, inferred_return);
+            }
+            Exit::Cycle {
+                input,
+                output,
+                invariant,
+                body,
+            } => {
+                let mut header = locals.clone();
+                if let Some(b) = invariant {
+                    let x = *locals.get(input).ok_or("missing numeric cycle input")?;
+                    let r = Range::from_bounds(*b);
+                    if !r.fits_native()
+                        || r.join(x.range) != r
+                        || (x.family == NumFamily::Natural && r.0 < 0)
+                    {
+                        return Err("invalid cycle initialization".into());
+                    }
+                    header.define(*input, None, Word::new(x.family, r));
+                }
+                if !self.block(body, function, ret_family, &mut header, inferred_return)? {
+                    return Err("invalid cyclic continuation".into());
+                }
+                if let Some(b) = invariant {
+                    let r = Range::from_bounds(*b);
+                    let back = header.get(output).ok_or("missing cycle output")?;
+                    if r.join(back.range) != r {
+                        return Err("cycle escapes inductive bounds".into());
+                    }
+                    self.joined_bounds.insert(*output, *b);
+                }
+                return Ok(false);
+            }
+            Exit::Repeat => return Ok(false),
             Exit::Resume => return Ok(true),
             Exit::Join {
                 branch,
@@ -354,6 +454,10 @@ impl<'a> Checker<'a> {
                     return Ok(false);
                 }
                 match &edges {
+                    // A returning arm can exhaust the numeric domain. Keep
+                    // checking the emitted continuation with the unrefined
+                    // outer facts when it needs no incoming assignments.
+                    [None, None] if joins.is_empty() => (),
                     [None, None] => {
                         return Err("cannot establish domains for the public continuation".into())
                     }

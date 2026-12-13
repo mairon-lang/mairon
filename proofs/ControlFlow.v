@@ -127,6 +127,87 @@ Section StructuredLoop.
   Qed.
 End StructuredLoop.
 
+(* A shared mathematical index relates every coordinate of a translation.
+   The machine does not have to store this index. *)
+Definition coordinate (initial stride k : Z) := (initial + k * stride)%Z.
+
+Lemma coordinate_initial : forall x d, coordinate x d 0 = x.
+Proof. unfold coordinate. intros. ring. Qed.
+
+Lemma coordinate_preserved : forall x d k,
+  (coordinate x d k + d)%Z = coordinate x d (k + 1).
+Proof. unfold coordinate. intros. ring. Qed.
+
+Theorem coordinates_preserve_linear_relation : forall x y dx dy a b k : Z,
+  (a * dx + b * dy = 0)%Z ->
+  (a * coordinate x dx k + b * coordinate y dy k = a * x + b * y)%Z.
+Proof.
+  unfold coordinate. intros x y dx dy a b k H.
+  replace (a * (x + k * dx) + b * (y + k * dy))%Z
+    with (a * x + b * y + k * (a * dx + b * dy))%Z by ring.
+  rewrite H. ring.
+Qed.
+
+Lemma coordinate_between_endpoints : forall x d k n : Z,
+  (0 <= k <= n)%Z ->
+  ((x <= coordinate x d k <= coordinate x d n) \/
+   (coordinate x d n <= coordinate x d k <= x))%Z.
+Proof.
+  unfold coordinate. intros x d k n H.
+  destruct (Z_le_gt_dec 0 d); [left | right]; split; nia.
+Qed.
+
+(* A crossing witness consists of two endpoint inequalities. For a strict
+   monotone test they justify the entire range without enumerating it. *)
+Lemma increasing_first_crossing : forall x d limit n k : Z,
+  (0 < d)%Z -> (0 <= n)%Z ->
+  (limit <= coordinate x d n)%Z ->
+  (n = 0 \/ coordinate x d (n - 1) < limit)%Z ->
+  (0 <= k)%Z ->
+  ((coordinate x d k < limit)%Z <-> (k < n)%Z).
+Proof.
+  unfold coordinate. intros x d limit n k Hd Hn Hend Hprev Hk.
+  destruct Hprev; split; intros; nia.
+Qed.
+
+Lemma decreasing_first_crossing : forall x d limit n k : Z,
+  (d < 0)%Z -> (0 <= n)%Z ->
+  (coordinate x d n <= limit)%Z ->
+  (n = 0 \/ limit < coordinate x d (n - 1))%Z ->
+  (0 <= k)%Z ->
+  ((limit < coordinate x d k)%Z <-> (k < n)%Z).
+Proof.
+  unfold coordinate. intros x d limit n k Hd Hn Hend Hprev Hk.
+  destruct Hprev; split; intros; nia.
+Qed.
+
+(* Double the sum to avoid division. The skipped contribution is carried
+   separately from the visible accumulator. *)
+Definition sum_relation (x d k added skipped : Z) :=
+  (2 * (added + skipped) = 2 * k * x + k * (k + 1) * d)%Z.
+
+Lemma sum_relation_initial : forall x d, sum_relation x d 0 0 0.
+Proof. unfold sum_relation. intros. ring. Qed.
+
+Lemma sum_relation_step : forall x d k added skipped term omitted : Z,
+  sum_relation x d k added skipped ->
+  (term + omitted = coordinate x d (k + 1))%Z ->
+  sum_relation x d (k + 1) (added + term) (skipped + omitted).
+Proof.
+  unfold sum_relation, coordinate.
+  intros x d k added skipped term omitted Hsum Hterm.
+  replace (2 * (added + term + (skipped + omitted)))%Z with
+    (2 * (added + skipped) + 2 * (term + omitted))%Z by ring.
+  rewrite Hsum, Hterm. ring.
+Qed.
+
+Lemma skipped_or_added_term_preserves_bound : forall k x step sum initial term : Z,
+  (0 <= k)%Z -> (0 <= x)%Z -> (0 < step)%Z ->
+  (initial <= sum <= initial + k * x)%Z ->
+  (term = 0 \/ term = x + step)%Z ->
+  (initial <= sum + term <= initial + (k + 1) * (x + step))%Z.
+Proof. intros k x step sum initial term Hk Hx Hstep Hsum [skip | add]; subst term; split; nia. Qed.
+
 Theorem linear_transfer_preserves_total : forall before_left before_right amount left right total : Z,
   (before_left + before_right = total)%Z ->
   (left = before_left - amount)%Z ->
@@ -170,6 +251,24 @@ Proof.
   - exact bounded.
   - exact execution.
 Qed.
+
+Section IndefiniteSafety.
+  Context {State : Type}.
+  Variable step : State -> State -> Prop.
+  Variable invariant : State -> Prop.
+  Hypothesis progress : forall s, invariant s -> exists next, step s next.
+  Hypothesis preservation : forall s next, invariant s -> step s next -> invariant next.
+
+  Theorem safe_cycle_can_repeat : forall start,
+    invariant start -> runs_forever step start.
+  Proof.
+    cofix run. intros start valid.
+    destruct (progress start valid) as [next edge].
+    econstructor.
+    - exact edge.
+    - apply run. eapply preservation; eauto.
+  Qed.
+End IndefiniteSafety.
 
 Section CyclicCorrespondence.
   Context {Semantic Machine : Type}.

@@ -17,6 +17,7 @@ pub(crate) struct Reg(usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueType {
+    Never,
     Int(IntRep),
     Bool,
     Unit,
@@ -27,14 +28,14 @@ impl ValueType {
         match self {
             Self::Int(rep) => Some(rep),
             Self::Bool => Some(IntRep::U8),
-            Self::Unit => None,
+            Self::Never | Self::Unit => None,
         }
     }
 
     pub(crate) fn int_rep(self) -> Option<IntRep> {
         match self {
             Self::Int(rep) => Some(rep),
-            Self::Bool | Self::Unit => None,
+            Self::Bool | Self::Never | Self::Unit => None,
         }
     }
 
@@ -228,7 +229,16 @@ enum Op {
     Compare(Comparison, Reg, Reg),
     Call(usize, Vec<Reg>),
 }
+#[derive(Clone, Copy)]
+enum Transfer {
+    Break,
+    Return(Reg),
+    SkipAdd { sum: Reg, driver: Reg },
+}
 enum End {
+    Enter(usize),
+    Backedge(usize, Vec<(Reg, Reg)>, Option<(Reg, Transfer)>),
+    Repeat,
     DestroyInputAndReturn(u16),
     Return(Reg),
     Branch(Reg, usize, usize),
@@ -262,9 +272,11 @@ struct LowerContext<'a> {
     return_bounds: &'a HashMap<usize, Bounds>,
     binding_types: &'a HashMap<usize, Signature>,
     joined_bounds: &'a HashMap<usize, Bounds>,
+    loop_exits: &'a HashMap<usize, Bounds>,
 }
 
 struct Resume {
+    inline: bool,
     target: usize,
     copies: Vec<(Reg, usize)>,
 }
@@ -452,6 +464,184 @@ impl Function {
         }
         let mut reaches_resume = false;
         let end = match &b.exit {
+            Exit::Cycle {
+                input,
+                output,
+                invariant,
+                body,
+            } => {
+                let (source, info) = *locals.get(input).ok_or("missing initial cycle value")?;
+                let (ty, domain) = match (info, *invariant) {
+                    (None, None) => (ValueType::Bool, None),
+                    (Some((family, _)), Some(b)) => (
+                        ValueType::Int(IntRep::for_bounds(b).ok_or("cycle width")?),
+                        Some((family, Range::from_bounds(b))),
+                    ),
+                    _ => return Err("invalid cycle input type".into()),
+                };
+                let dest = self.emit(&mut instructions, Op::Copy(source), ty, *invariant);
+                let mut header_locals = locals.clone();
+                header_locals.define(*input, None, (dest, domain));
+                let latch = self.blocks.len();
+                self.blocks.push(BasicBlock {
+                    instructions: Vec::new(),
+                    end: End::Repeat,
+                });
+                let resume = Resume {
+                    inline: false,
+                    target: latch,
+                    copies: Vec::new(),
+                };
+                let (header, continues) = self.region(
+                    body,
+                    &mut header_locals,
+                    ctx,
+                    ret_family,
+                    Some(&resume),
+                    None,
+                )?;
+                if !continues {
+                    return Err("cycle lacks machine continuation".into());
+                }
+                let source = header_locals.get(output).ok_or("missing carried output")?.0;
+                self.blocks[latch].end = End::Backedge(header, vec![(dest, source)], None);
+                End::Enter(header)
+            }
+            Exit::Loop {
+                prefix,
+                stop,
+                condition,
+                body,
+                next,
+            } => {
+                let t = crate::council::interval::Translation::read(condition, body, *stop)
+                    .ok_or("unsupported loop shape")?;
+                let mut header_locals = locals.clone();
+                let mut carried = Vec::new();
+                for update in &t.updates {
+                    let (source, Some((family, _))) = *locals
+                        .get(&update.input)
+                        .ok_or("missing loop initialization")?
+                    else {
+                        return Err("loop requires integer cells".into());
+                    };
+                    let bounds = *ctx
+                        .joined_bounds
+                        .get(&update.output)
+                        .ok_or("missing inductive bounds")?;
+                    let ty = ValueType::Int(
+                        IntRep::for_bounds(bounds).ok_or("invalid loop cell width")?,
+                    );
+                    let dest = self.emit(&mut instructions, Op::Copy(source), ty, Some(bounds));
+                    let value = (dest, Some((family, Range::from_bounds(bounds))));
+                    header_locals.define(update.output, None, value);
+                    header_locals.define(update.input, Some(update.output), value);
+                    let exit = Range::from_bounds(ctx.loop_exits[&update.output]);
+                    locals.define(update.output, None, (dest, Some((family, exit))));
+                    carried.push((dest, family, ty, bounds));
+                }
+                let mut test = Vec::new();
+                let guard = self
+                    .expr(condition, &mut test, &header_locals, ctx, None)?
+                    .0;
+                let mut iteration = Vec::new();
+                let mut copies = Vec::new();
+                let mut accumulator = None;
+                for ((_, expr), (dest, family, ty, bounds)) in body.bindings.iter().zip(carried) {
+                    let Expr::Binary(op, _, rhs) = expr else {
+                        return Err("invalid loop translation".into());
+                    };
+                    if matches!(**rhs, Expr::Local(_)) {
+                        accumulator = Some(dest);
+                        continue;
+                    }
+                    let amount = self
+                        .expr(rhs, &mut iteration, &header_locals, ctx, Some(family))?
+                        .0;
+                    let result = self.emit(
+                        &mut iteration,
+                        Op::Binary(*op, dest, amount, family),
+                        ty,
+                        Some(bounds),
+                    );
+                    copies.push((dest, result));
+                }
+                let transfer = if let Some(stop) = stop {
+                    let index = t
+                        .updates
+                        .iter()
+                        .position(|u| u.input == t.driver)
+                        .ok_or("missing driver")?;
+                    let value = copies[index].1;
+                    let rhs = self
+                        .expr(
+                            &Expr::Constant(stop.bound),
+                            &mut iteration,
+                            &header_locals,
+                            ctx,
+                            None,
+                        )?
+                        .0;
+                    let guard = self.emit(
+                        &mut iteration,
+                        Op::Compare(Comparison::Equal, value, rhs),
+                        ValueType::Bool,
+                        None,
+                    );
+                    Some((
+                        guard,
+                        if stop.skips() {
+                            Transfer::SkipAdd {
+                                sum: accumulator.ok_or("missing accumulator")?,
+                                driver: value,
+                            }
+                        } else if stop.returns() {
+                            Transfer::Return(value)
+                        } else {
+                            Transfer::Break
+                        },
+                    ))
+                } else {
+                    None
+                };
+                let (after, continues) =
+                    self.region(next, locals, ctx, ret_family, resume, None)?;
+                reaches_resume = continues;
+                let latch = self.blocks.len();
+                self.blocks.push(BasicBlock {
+                    instructions: iteration,
+                    end: End::Repeat,
+                });
+                let first = if let Some(work) = prefix {
+                    let resume = Resume {
+                        inline: true,
+                        target: latch,
+                        copies: Vec::new(),
+                    };
+                    let (first, continues) = self.region(
+                        work,
+                        &mut header_locals,
+                        ctx,
+                        ret_family,
+                        Some(&resume),
+                        None,
+                    )?;
+                    if !continues {
+                        return Err("missing iteration-local continuation".into());
+                    }
+                    first
+                } else {
+                    latch
+                };
+                let header = self.blocks.len();
+                self.blocks.push(BasicBlock {
+                    instructions: test,
+                    end: End::Branch(guard, first, after),
+                });
+                self.blocks[latch].end = End::Backedge(header, copies, transfer);
+                End::Enter(header)
+            }
+            Exit::Repeat => End::Repeat,
             Exit::Resume => {
                 let resume = resume.ok_or("machine continuation is missing its destination")?;
                 for &(dest, incoming) in &resume.copies {
@@ -459,7 +649,11 @@ impl Function {
                     instructions.push((dest, Op::Copy(*source)));
                 }
                 reaches_resume = true;
-                End::Jump(resume.target)
+                if resume.inline {
+                    End::Enter(resume.target)
+                } else {
+                    End::Jump(resume.target)
+                }
             }
             Exit::Join {
                 branch,
@@ -486,10 +680,12 @@ impl Function {
                 });
                 let mut resumes = [
                     Resume {
+                        inline: false,
                         target,
                         copies: Vec::new(),
                     },
                     Resume {
+                        inline: false,
                         target,
                         copies: Vec::new(),
                     },
@@ -645,6 +841,7 @@ impl Functions {
             admitted.return_bounds(),
             admitted.binding_types(),
             admitted.joined_bounds(),
+            admitted.loop_exits(),
         )
     }
 
@@ -659,6 +856,7 @@ impl Functions {
             verified.return_bounds(),
             verified.binding_types(),
             verified.joined_bounds(),
+            verified.loop_exits(),
         )
     }
 
@@ -669,6 +867,7 @@ impl Functions {
         return_bounds: &HashMap<usize, Bounds>,
         binding_types: &HashMap<usize, Signature>,
         joined_bounds: &HashMap<usize, Bounds>,
+        loop_exits: &HashMap<usize, Bounds>,
     ) -> Result<Self, String> {
         let function_table = source_functions.iter().map(|f| (f.id, f)).collect();
         let ctx = LowerContext {
@@ -676,6 +875,7 @@ impl Functions {
             return_bounds,
             binding_types,
             joined_bounds,
+            loop_exits,
         };
         let mut functions = HashMap::new();
         let mut order = Vec::with_capacity(source_functions.len());
@@ -720,6 +920,7 @@ impl Functions {
                 }
             }
             let result_rep = match source.result.family() {
+                Some(_) if matches!(source.body.exit, Exit::Cycle { .. } | Exit::Repeat) => None,
                 Some(_) => {
                     let b = *return_bounds
                         .get(&source.id)
@@ -734,7 +935,13 @@ impl Functions {
             let mut f = Function {
                 id: source.id,
                 parameters: Parameters::Public(params),
-                result_type: ValueType::for_signature(source.result, result_rep)?,
+                result_type: if source.result.family().is_some()
+                    && matches!(source.body.exit, Exit::Cycle { .. } | Exit::Repeat)
+                {
+                    ValueType::Never
+                } else {
+                    ValueType::for_signature(source.result, result_rep)?
+                },
                 reg_info,
                 entry: 0,
                 blocks: vec![],
@@ -922,6 +1129,41 @@ impl Functions {
             added.push(dest.0);
         }
         match block.end {
+            End::Enter(target) => {
+                self.validate_block(f, target, defined, visiting, callees, budget)?
+            }
+            End::Backedge(header, ref copies, transfer) => {
+                if let Some((guard, result)) = transfer {
+                    if reg_ty(guard, defined)? != ValueType::Bool {
+                        return Err("invalid exit selector".into());
+                    }
+                    if let Transfer::SkipAdd { sum, driver } = result {
+                        if reg_ty(sum, defined)?.int_rep().is_none()
+                            || reg_ty(driver, defined)?.int_rep().is_none()
+                        {
+                            return Err("invalid accumulator operands".into());
+                        }
+                    }
+                    if let Transfer::Return(r) = result {
+                        if !reg_ty(r, defined)?.same_kind(f.result_type) {
+                            return Err("invalid loop return value".into());
+                        }
+                    }
+                }
+                if !visiting.contains(&header) || !matches!(f.blocks[header].end, End::Branch(..)) {
+                    return Err("invalid machine backedge".into());
+                }
+                let mut written = HashSet::new();
+                for &(dest, source) in copies {
+                    if !written.insert(dest.0)
+                        || reg_ty(dest, defined)? != reg_ty(source, defined)?
+                        || added.contains(&dest.0)
+                    {
+                        return Err("invalid machine loop copy".into());
+                    }
+                }
+            }
+            End::Repeat => (),
             End::DestroyInputAndReturn(_) => {
                 return Err("protected return in public machine block".into())
             }
@@ -1080,6 +1322,9 @@ impl Functions {
             pc = match block.end {
                 End::DestroyInputAndReturn(_) => {
                     return Err("protected return in public function".into())
+                }
+                End::Enter(_) | End::Backedge(..) | End::Repeat => {
+                    return Err("cyclic programs require inductive replay".into())
                 }
                 End::Return(r) => return Ok(read(&frame, r)?),
                 End::Jump(target) => target,

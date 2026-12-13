@@ -78,14 +78,92 @@ pub enum Statement<'a> {
         branch: Box<Exit<'a>>,
     },
     While {
+        prefix: Option<Box<Block<'a>>>,
+        stop: Option<Stop>,
         site: Token<'a>,
         condition: Expression<'a>,
         body: Box<Block<'a>>,
     },
 }
 
+/// Equality on the updated driver, tested before the next header visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stop {
+    pub bound: i128,
+    pub action: Action,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Action {
+    Break,
+    Return,
+    Continue,
+}
+impl Stop {
+    pub fn returns(self) -> bool {
+        self.action == Action::Return
+    }
+    pub fn skips(self) -> bool {
+        self.action == Action::Continue
+    }
+}
+
+fn latch(condition: &Expression, body: &Block, header: Token) -> Option<Stop> {
+    let Expression::Binary(_, lhs, _) = condition else {
+        return None;
+    };
+    let Expression::Atom(driver) = &**lhs else {
+        return None;
+    };
+    let (test, skip) = match body.statements.as_slice() {
+        [.., test, Statement::Set { .. }] => (test, true),
+        [.., test] => (test, false),
+        _ => return None,
+    };
+    let Statement::Branch { branch, .. } = test else {
+        return None;
+    };
+    let Exit::If {
+        name,
+        op,
+        bound,
+        yes,
+        no,
+    } = branch.as_ref()
+    else {
+        return None;
+    };
+    if driver.kind != "identifier"
+        || name.text != driver.text
+        || op.text != "=="
+        || !yes.statements.is_empty()
+        || !no.statements.is_empty()
+        || !matches!(no.exit, Exit::Fallthrough(_))
+        || !matches!(body.exit, Exit::Fallthrough(_))
+    {
+        return None;
+    }
+    let action = match yes.exit {
+        Exit::Continue { header: target, .. } if target == header && skip => Action::Continue,
+        Exit::Break { header: target, .. } if target == header && !skip => Action::Break,
+        Exit::Return(Expression::Atom(result))
+            if !skip && result.kind == "identifier" && result.text == driver.text =>
+        {
+            Action::Return
+        }
+        _ => return None,
+    };
+    Some(Stop {
+        bound: *bound,
+        action,
+    })
+}
+
 #[derive(Debug)]
 pub enum Exit<'a> {
+    /// A literal true guard and an identity transition, with no successor.
+    Repeat(Token<'a>),
+    Cycle(Token<'a>, Box<Block<'a>>),
     Fallthrough(Token<'a>),
     ReturnUnit(Token<'a>),
     Break {
@@ -126,7 +204,9 @@ impl<'a> Exit<'a> {
             Self::Open {
                 success, failure, ..
             } => Some([success, failure]),
-            Self::Return(_)
+            Self::Cycle(..)
+            | Self::Repeat(_)
+            | Self::Return(_)
             | Self::ReturnUnit(_)
             | Self::Shadow(..)
             | Self::Fallthrough(_)
@@ -331,10 +411,74 @@ impl<'a> Parser<'a> {
                 let enclosing = self.enclosing_loop.replace(site);
                 let body = self.block(depth + 1);
                 self.enclosing_loop = enclosing;
+                let mut body = body?;
+                // A tail continue is exactly the ordinary latch. A body with
+                // an unconditional exit has no backedge and uses the existing
+                // conditional join and ownership obligations.
+                if let Exit::Continue { site: end, header } = body.exit {
+                    if header == site {
+                        body.exit = Exit::Fallthrough(end);
+                    }
+                }
+                if matches!(
+                    body.exit,
+                    Exit::Break { .. } | Exit::Return(_) | Exit::ReturnUnit(_)
+                ) {
+                    if let Exit::Break { site: end, header } = body.exit {
+                        if header != site {
+                            return Err(end.error("incorrect loop target"));
+                        }
+                        body.exit = Exit::Fallthrough(end);
+                    }
+                    statements.push(Statement::Branch {
+                        site,
+                        branch: Box::new(Exit::When {
+                            condition,
+                            yes: Box::new(body),
+                            no: Box::new(Block {
+                                statements: Vec::new(),
+                                exit: Exit::Fallthrough(site),
+                            }),
+                        }),
+                    });
+                    continue;
+                }
+                if matches!(&condition, Expression::Atom(token) if token.boolean() && token.text == "true")
+                    && matches!(body.exit, Exit::Fallthrough(_))
+                    && self.tokens.peek().is_some_and(|t| t.text == "}")
+                {
+                    break if body.statements.is_empty() {
+                        Exit::Repeat(site)
+                    } else {
+                        Exit::Cycle(site, Box::new(body))
+                    };
+                }
+                let stop = latch(&condition, &body, site);
+                if let Some(action) = stop {
+                    body.statements
+                        .remove(body.statements.len() - 1 - usize::from(action.skips()));
+                }
+                // Iteration-local work preceding the carried assignments
+                // has its own lifetime. Its declarations cannot escape.
+                let count = body
+                    .statements
+                    .iter()
+                    .take_while(|stmt| {
+                        matches!(stmt, Statement::Bind { .. } | Statement::While { .. })
+                    })
+                    .count();
+                let prefix = (count > 0).then(|| {
+                    Box::new(Block {
+                        statements: body.statements.drain(..count).collect(),
+                        exit: Exit::Fallthrough(site),
+                    })
+                });
                 statements.push(Statement::While {
+                    prefix,
+                    stop,
                     site,
                     condition,
-                    body: Box::new(body?),
+                    body: Box::new(body),
                 });
             } else if let Some(site) = self
                 .tokens

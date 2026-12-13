@@ -179,6 +179,33 @@ impl SourceMatch<'_, '_> {
                 {
                     self.term(term, value, module, function)?
                 }
+                (
+                    Instruction::Loop {
+                        site,
+                        condition,
+                        body,
+                        prefix,
+                        stop,
+                        ..
+                    },
+                    Statement::While {
+                        site: expected,
+                        condition: guard,
+                        body: source,
+                        prefix: source_prefix,
+                        stop: expected_stop,
+                    },
+                ) if site == expected && stop == expected_stop => {
+                    match (prefix, source_prefix) {
+                        (Some(a), Some(b)) => self.block(a, b, module, function)?,
+                        (None, None) => (),
+                        _ => {
+                            return require(false, function, "iteration locals differ from source")
+                        }
+                    };
+                    self.term(condition, guard, module, function)?;
+                    self.block(body, source, module, function)?;
+                }
                 (Instruction::Close { site, handle }, Statement::Close(disk, name))
                     if site == disk && local_matches(*handle, *name) => {}
                 (
@@ -202,6 +229,9 @@ impl SourceMatch<'_, '_> {
         function: Token<'_>,
     ) -> Result<()> {
         let (yes, no) = match (ir, source) {
+            (End::Cycle { site, body, .. }, Exit::Cycle(expected, source)) if site == expected => {
+                return self.block(body, source, module, function)
+            }
             (
                 End::Return {
                     value,
@@ -209,6 +239,7 @@ impl SourceMatch<'_, '_> {
                 },
                 Exit::ReturnUnit(site),
             ) if value.site == *site && matches!(value.kind, TermKind::Unit) => return Ok(()),
+            (End::Repeat(site), Exit::Repeat(expected)) if site == expected => return Ok(()),
             (End::Fallthrough { site, .. }, Exit::Fallthrough(expected)) if site == expected => {
                 return Ok(());
             }

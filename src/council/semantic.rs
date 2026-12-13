@@ -393,6 +393,64 @@ impl<'a> Validator<'a, '_> {
                     )?;
                     destination.version = target.site.offset;
                 }
+                Instruction::Loop {
+                    site,
+                    condition,
+                    body,
+                    strides,
+                    prefix,
+                    stop,
+                } => {
+                    if let Some(prefix) = prefix {
+                        let after = self.body(prefix, c, frame.clone())?.ok_or_else(|| {
+                            site.error("iteration work cannot leave the function")
+                        })?;
+                        require(
+                            frame.slots.iter().all(|(id, old)| {
+                                after.slots.get(id).is_some_and(|new| {
+                                    old.version == new.version
+                                        && old.live == new.live
+                                        && old.shared == new.shared
+                                        && old.exclusive == new.exclusive
+                                })
+                            }) && after.slots.iter().all(|(id, slot)| {
+                                frame.slots.contains_key(id)
+                                    || matches!(
+                                        slot.declaration.ty,
+                                        Type::Bool | Type::Unit | Type::Num(..)
+                                    )
+                            }),
+                            *site,
+                            "iteration work changes outer bindings or leaves owned state",
+                        )?;
+                    }
+                    if stop.is_some_and(|s| s.returns()) {
+                        require(
+                            frame.slots.values().all(|slot| {
+                                !slot.live
+                                    || !matches!(
+                                        slot.declaration.ty,
+                                        Type::Resource(_) | Type::SecretSource(_)
+                                    )
+                            }),
+                            *site,
+                            "loop return leaves a live resource",
+                        )?;
+                    }
+                    require(
+                        matches!(self.term(condition, c, &mut frame)?, Type::Bool)
+                            && strides.len() == body.statements.len()
+                            && body
+                                .statements
+                                .iter()
+                                .all(|s| matches!(s, Instruction::Set(..))),
+                        *site,
+                        "invalid affine loop",
+                    )?;
+                    frame = self
+                        .body(body, c, frame)?
+                        .ok_or_else(|| site.error("missing loop backedge"))?;
+                }
                 Instruction::Close { site, handle } => {
                     require(c.allows(Effect::Disk), *site, "file close requires Disk")?;
                     require(
@@ -490,6 +548,65 @@ impl<'a> Validator<'a, '_> {
             }
         }
         match &body.exit {
+            End::Cycle {
+                site,
+                body,
+                input,
+                output,
+                ..
+            } => {
+                require(
+                    frame.slots.values().all(|slot| {
+                        slot.shared == 0
+                            && !slot.exclusive
+                            && (!slot.live
+                                || !matches!(
+                                    slot.declaration.ty,
+                                    Type::Resource(_) | Type::SecretSource(_)
+                                ))
+                    }),
+                    *site,
+                    "cycle carries an owned resource or active loan",
+                )?;
+                let id = input.declaration.name.offset;
+                let before = frame.clone();
+                let after = self
+                    .body(body, c, frame)?
+                    .ok_or_else(|| site.error("missing backedge"))?;
+                require(
+                    before.slots.iter().all(|(binding, old)| {
+                        after.slots.get(binding).is_some_and(|new| {
+                            new.live == old.live
+                                && new.shared == old.shared
+                                && new.exclusive == old.exclusive
+                                && if *binding == id {
+                                    old.version == input.version && new.version == *output
+                                } else {
+                                    old.version == new.version
+                                }
+                        })
+                    }),
+                    *site,
+                    "invalid cyclic ownership or binding state",
+                )?;
+                Ok(None)
+            }
+            End::Repeat(site) => {
+                require(
+                    frame.slots.values().all(|slot| {
+                        slot.shared == 0
+                            && !slot.exclusive
+                            && (!slot.live
+                                || !matches!(
+                                    slot.declaration.ty,
+                                    Type::Resource(_) | Type::SecretSource(_)
+                                ))
+                    }),
+                    *site,
+                    "invalid ownership at indefinite loop header",
+                )?;
+                Ok(None)
+            }
             End::Fallthrough { site, versions } => {
                 let expected: BTreeMap<_, _> = frame
                     .slots

@@ -80,9 +80,11 @@ impl Reader<'_> {
             self.take(";\n")?;
         }
         match &b.exit {
-            Exit::Resume | Exit::Join { .. } => {
-                return Err("unsupported bootstrap conditional continuation")
-            }
+            Exit::Cycle { .. }
+            | Exit::Loop { .. }
+            | Exit::Repeat
+            | Exit::Resume
+            | Exit::Join { .. } => return Err("unsupported bootstrap conditional continuation"),
             Exit::Return(e) => self.expr(e)?,
             Exit::When { condition, yes, no } => {
                 self.take("if ")?;
@@ -257,7 +259,11 @@ pub fn replay(
             serde_json::json!({"schema":"forge.intervals.v1","outcome":"listed-intervals-verified","interval_evidence":expected}),
         );
     }
-    crate::check::verify_call_record(programs, imports, &record["call_evidence"])?;
+    if crate::check::verify_call_record(programs, imports, &record["call_evidence"])? {
+        return Ok(
+            serde_json::json!({"schema":"forge.call-bounds.v2","outcome":"static-call-bounds-verified","cost_scope":"static-call-sites"}),
+        );
+    }
     Ok(serde_json::json!({"schema":"forge.call-bounds.v1","outcome":"call-bounds-verified"}))
 }
 

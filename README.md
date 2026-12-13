@@ -22,7 +22,7 @@ cargo run --offline -- check examples/port.mai
 
 In `examples/port.mai`, change `443` to `0` and run the command again. Forge rejects the return value because it falls outside the declared range.
 
-The [conditional example](examples/conditional.mai) checks a conditional update and a shared return.
+The [conditional example](examples/conditional.mai) checks a conditional update and a shared return. The [processing example](examples/process.mai) moves a bounded amount between two counters. Forge infers their relationship from the updates.
 
 ## Learn more
 

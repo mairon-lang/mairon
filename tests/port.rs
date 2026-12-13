@@ -106,7 +106,39 @@ fn cl03_unit_requires_an_explicit_typed_return() {
 }
 
 #[test]
+fn affine_induction() {
+    // The true guard on the previous iteration and the false exit guard
+    // must not share a symbol. Even a nonempty loop has reachable exits.
+    for source in [
+        "function main() -> natural { start n at 0 while n < 3 { set n to n + 1 } return 1 / (n - 3) }",
+        "function main() -> natural { start n at 0 while n < 3 { set n to n + 1 } return 1 / 0 }",
+        "function main() -> natural { start i at 0 start s at 0 while i < 10 { set i to i + 1 if i == 3 { continue } set s to s + i } return 10 / s }",
+    ] { forge("check", source, Some("reachability unknown")); }
+    forge("build", "function wait() -> unit { while true {} } function main() -> natural { start x at 0 while x < 3 { bind done to wait() set x to x + 1 } return x }", Some("iteration-local calls require acyclic callees"));
+    for source in [
+        "type Amount = natural where itself <= 1000 function process(total: Amount) -> natural { start remaining at total start processed at 0 while remaining > 0 { set remaining to remaining - 1 set processed to processed + 1 } return processed }",
+        "function main() -> natural { start i at 0 while i < 10 { set i to i + 3 } return i }",
+        "type Amount = natural where itself <= 1000 function count(total: Amount) -> natural { start i at 0 while i < total { set i to i + 1 } return i }",
+    ] { forge("check",source,None); }
+    for source in [
+        "function main() -> natural { start i at 0 while i < 10 { set i to i - 1 } return i }",
+        "function main() -> unit { start x at 0 while true { set x to x + 1 } }",
+        "function main() -> natural { start x at 0 while x < 5 { start y at 0 while y < 5 { set y to y + 1 set x to x + 1 } set x to x + 1 } return x }",
+        "function main() -> natural { start x at 0 while x < 5 { bind snapshot to x set x to x + 1 } return snapshot }",
+        "function main() -> unit { start x at 0 while true { if x == 10 { set x to 0 } else { set x to x + 2 } } }",
+        "function main() -> unit { start x at 11 while true { if x == 10 { set x to 0 } else { set x to x + 1 } } }",
+        "function main() -> natural { start i at 10 while i > 0 { set i to i - 3 } return i }",
+        "type Small = natural where itself <= 10 function main() -> natural { start i: Small at 0 while i < 10 { set i to i + 3 } return i }",
+    ] { forge("check",source,Some("")); }
+}
+
+#[test]
 fn cl03_loop_syntax_requires_a_guard_and_an_enclosing_loop() {
+    forge(
+        "check",
+        "function main() -> unit { bind 'true' to false while 'true' {} }",
+        Some("while requires independent inductive verification"),
+    );
     let source = "
         function main() -> unit {
             while true {
@@ -142,6 +174,76 @@ fn cl03_loop_syntax_requires_a_guard_and_an_enclosing_loop() {
         "function main() -> unit { while true {} continue }",
         Some("continue requires an enclosing while"),
     );
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl03_native_indefinite_entry_has_no_result() {
+    use std::{process::Stdio, time::Duration};
+    let dir = std::env::temp_dir().join(format!("forge-cycle-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let bin = dir.join(format!("cycle{}", std::env::consts::EXE_SUFFIX));
+    let forge = env!("CARGO_BIN_EXE_forge");
+    for program in [
+        "function main() -> unit { while true {} }",
+        "function main() -> natural { start n at 42 while true { continue } }",
+        "function main() -> unit { start active at false while true { if active { set active to false } else { set active to true } } }",
+        "function main() -> unit { start counter at 0 while true { if counter == 100 { set counter to 0 } else { set counter to counter + 1 } } }",
+        "function main() -> natural { if true { while true {} } else { return 7 } }",
+        "function wait() -> unit { while true {} } function main() -> natural { bind done to wait() return 7 }",
+    ] {
+        fs::write(&source, program).unwrap();
+        let build = Command::new(forge)
+            .arg("build")
+            .arg(&source)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let check = Command::new(forge)
+            .arg("verify")
+            .arg(&bin)
+            .arg("--source")
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        fs::remove_file(&source).unwrap();
+        let replay = Command::new(forge)
+            .args(["--json", "verify"])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            replay.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        let record: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+        assert_eq!(record["entry_behavior"], "non-returning");
+        assert!(record.get("result").is_none());
+        assert!(record.get("result_type").is_none());
+        assert!(record["verification_coverage"]
+            .get("closed_entry_result")
+            .is_none());
+        let mut child = Command::new(&bin).stdout(Stdio::piped()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(75));
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        assert!(child.wait_with_output().unwrap().stdout.is_empty());
+        fs::remove_file(&bin).unwrap();
+    }
+    fs::remove_dir(&dir).unwrap();
 }
 
 #[test]
@@ -201,6 +303,64 @@ fn cl03_native_unit_completion_and_call_abi() {
             fs::write(&bin, image).unwrap();
             let rejected = Command::new(forge).arg("verify").arg(&bin).output().unwrap();
             assert!(!rejected.status.success());
+        }
+        fs::remove_file(&bin).unwrap();
+    }
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl03_native_affine_loops() {
+    let dir = std::env::temp_dir().join(format!("forge-affine-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let bin = dir.join(format!("result{}", std::env::consts::EXE_SUFFIX));
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let checked = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    for (program, expected) in [
+        (include_str!("../examples/process.mai"),1000_i128),
+        ("function main() -> natural { start x at 0 while true { while x < 5 { set x to x + 1 if x == 3 { return x } } break } return 99 }",3),
+        ("function main() -> natural { start x at 18446744073709551612 while x < 18446744073709551615 { set x to x + 1 } return x }",i128::from(u64::MAX)),
+        ("function main() -> integer { start x: integer at -9223372036854775808 while x < -9223372036854775805 { set x to x + 1 } return x }",i128::from(i64::MIN)+3),
+        ("function main() -> natural { start outer at 0 while outer < 6 { start j at 0 while j < 5 { set j to j + 1 if j == 2 { break } } set outer to outer + 1 if outer == 4 { break } } return outer }",4),
+        ("function main() -> natural { start outer at 0 while outer < 4 { start inner at 0 while inner < 7 { set inner to inner + 1 if inner == 2 { break } } set outer to outer + 1 } return outer }",4),
+        ("type Small = natural where itself <= 100 function work(x: Small) -> natural { return x + 1 } function main() -> natural { start counter at 0 while counter < 100 { bind old to counter bind value to work(old) set counter to counter + 1 } return counter }",100),
+        ("function main() -> natural { start n at 0 while n < 1000000000000 { set n to n + 1 } return n }",1000000000000),
+        ("function main() -> natural { start n at 0 while n < 1 { set n to n + 1 } return n }",1),
+        ("function main() -> natural { start counter at 0 start sum at 0 while counter < 5 { set counter to counter + 1 if counter == 3 { continue } set sum to sum + counter } return sum }",12),
+        ("function main() -> natural { start i at 2 start s at 7 while i < 10 { set i to i + 3 if i == 6 { continue } set s to s + i } return s }",31),
+        ("function main() -> natural { start counter at 0 while counter < 10 { set counter to counter + 1 if counter == 5 { break } } return counter + 100 }",105),
+        ("function main() -> natural { start counter at 0 while counter < 10 { set counter to counter + 1 if counter == 5 { return counter } } return counter + 100 }",5),
+        ("function main() -> natural { start counter at 0 while counter < 10 { set counter to counter + 3 if counter == 5 { break } } return counter }",12),
+        ("function main() -> natural { start n at 100 while n > 0 { set n to n - 5 } return n }",0),
+        ("function main() -> integer { start n: integer at -10 while n < 6 { set n to n + 3 } return n }",8),
+        ("function main() -> natural { start x at 0 while x < 10 { set x to x + 1 continue } return 100 / x }",10),
+        ("function main() -> natural { start x at 1 while true { while x < 5 { set x to x + 1 } break } return x + 100 }",105),
+        ("function main() -> natural { start x at 0 while x < 5 { set x to x + 1 } while x == 5 { return x } return 0 }",5),
+        ("function main() -> natural { start i at 0 while i < 10 { set i to i + 3 } return i }",12),
+        ("type Amount = natural where itself <= 1000 function count(total: Amount) -> natural { start i at 0 while i < total { set i to i + 1 } return i } function main() -> natural { return count(0) + count(255) + count(1000) }",1255),
+        ("type Cap = natural where itself <= 500 function scale(n: Cap) -> natural { start a at 9 start b at n start c at 7 bind old to b while b > 0 { set c to c + 2 set a to a + 3 set b to b - 1 } return a + c + old } function main() -> natural { return scale(500) }",3016),
+    ] {
+        fs::write(&source,program).unwrap();
+        checked(Command::new(forge).arg("build").arg(&source).arg("-o").arg(&bin));
+        checked(Command::new(forge).arg("verify").arg(&bin).arg("--source").arg(&source));
+        fs::remove_file(&source).unwrap();
+        let receipt = checked(Command::new(forge).args(["--json","verify"]).arg(&bin));
+        let record: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(record["result"].to_string(), expected.to_string());
+        assert_eq!(record["function_correspondence"], "universal-symbolic-v3");
+        // Verify the trillion-iteration program without executing it.
+        if expected != 1000000000000 {
+            assert_eq!(checked(&mut Command::new(&bin)),format!("{expected}\n").as_bytes());
         }
         fs::remove_file(&bin).unwrap();
     }
