@@ -1,6 +1,6 @@
 // Fixed-size, little-endian public envelope (32-byte header + 32-byte SHA-256).
 // Hosted Rule 4 retains its 24-byte header + 32-byte SHA-256 envelope.
-use super::public::EntryResult;
+use super::public::{EntryContract, EntryResult};
 use crate::check::native::IntRep;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -81,7 +81,7 @@ pub(crate) enum PublicFormat {
     Entry,
     Bindings,
     Continuations,
-    Cycles,
+    General,
     Unit,
 }
 
@@ -92,13 +92,13 @@ impl PublicFormat {
             Self::Bindings => [9, 3, 2],
             Self::Continuations => [10, 4, 2],
             Self::Unit => [11, 5, 2],
-            Self::Cycles => [14, 7, 4],
+            Self::General => [15, 8, 5],
         }
     }
 
-    pub(crate) fn of(functions: &[crate::check::native::Function]) -> Self {
-        if functions.iter().any(|f| f.body.cyclic()) {
-            Self::Cycles
+    pub(crate) fn of(functions: &[crate::check::native::Function], result: EntryResult) -> Self {
+        if result == EntryResult::Unclaimed || functions.iter().any(|f| f.body.cyclic()) {
+            Self::General
         } else if crate::check::native::uses_unit(functions) {
             Self::Unit
         } else if functions.iter().any(|f| f.body.has_continuations()) {
@@ -134,6 +134,7 @@ pub fn append(
             header[15] = encode_rep(rep);
             header[16..24].copy_from_slice(&encode_result_bits(value, rep)?);
         }
+        EntryResult::Unclaimed => header[15] = 0xfd,
         EntryResult::Diverges => header[15] = 0xfe,
         EntryResult::Unit => header[15] = 0xff,
     }
@@ -243,10 +244,7 @@ impl Rule {
                 &verified,
                 &parsed.layouts,
             )?;
-            let signed = match result {
-                EntryResult::Number(_, rep) => Some(rep.signed()),
-                EntryResult::Diverges | EntryResult::Unit => None,
-            };
+            let signed = verified.contract().output_signed();
             return Self::check_extended_layout(image, windows, leaf, size, signed);
         }
         let (value, rep) = result.number()?;
@@ -366,6 +364,7 @@ pub struct Claim<'a> {
     pub(crate) result: EntryResult,
     pub windows: bool,
     pub(crate) format: PublicFormat,
+    machine: Option<(EntryContract, bool)>,
 }
 
 pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
@@ -382,7 +381,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         PublicFormat::Bindings,
         PublicFormat::Continuations,
         PublicFormat::Unit,
-        PublicFormat::Cycles,
+        PublicFormat::General,
     ]
     .into_iter()
     .find(|format| footer[8..11] == format.bytes())
@@ -391,7 +390,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         || (format == PublicFormat::Bindings && !matches!(footer[11], 3 | 6))
         || (matches!(
             format,
-            PublicFormat::Continuations | PublicFormat::Unit | PublicFormat::Cycles
+            PublicFormat::Continuations | PublicFormat::Unit | PublicFormat::General
         ) && footer[11] != 6)
         || footer[13] != 2
     {
@@ -402,13 +401,18 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         2 => false,
         _ => return Err("unsupported Inscription target".into()),
     };
-    let result = if footer[15] == 0xfe {
-        if format != PublicFormat::Cycles || footer[14] != 0 || footer[16..24] != [0; 8] {
+    let result = if footer[15] == 0xfd {
+        if format != PublicFormat::General || footer[14] != 0 || footer[16..24] != [0; 8] {
+            return Err("invalid contract-only entry record".into());
+        }
+        EntryResult::Unclaimed
+    } else if footer[15] == 0xfe {
+        if format != PublicFormat::General || footer[14] != 0 || footer[16..24] != [0; 8] {
             return Err("invalid non-returning entry record".into());
         }
         EntryResult::Diverges
     } else if footer[15] == 0xff {
-        if !matches!(format, PublicFormat::Unit | PublicFormat::Cycles)
+        if !matches!(format, PublicFormat::Unit | PublicFormat::General)
             || footer[14] != 0
             || footer[16..24] != [0; 8]
         {
@@ -435,6 +439,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         return Err("invalid Inscription layout".into());
     }
     let proof = &bytes[aligned..base];
+    let mut machine = None;
     let rule = match footer[11] {
         1 if proof.is_empty() => Rule::Literal,
         2 if !proof.is_empty() && i128::from(replay_expression(proof)?) == result.number()?.0 => {
@@ -443,19 +448,23 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         6 => {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            if PublicFormat::of(verified.functions()) != format {
+            if PublicFormat::of(verified.functions(), verified.result()) != format {
                 return Err("public binding evidence disagrees with Inscription version".into());
             }
             if verified.result() != result || verified.semantic_digest() != parsed.semantic_digest {
                 return Err("public derivation disagrees with Inscription".into());
             }
+            machine = Some((
+                verified.contract(),
+                verified.functions().iter().any(|f| f.body.cyclic()),
+            ));
             Rule::Machine
         }
         5 if i128::from(replay_expression(proof)?) == result.number()?.0 => Rule::NativeAdd,
         3 => {
             let verified =
                 super::public::replay_program(proof.get(32..).ok_or("missing source binding")?)?;
-            if PublicFormat::of(verified.functions()) != format {
+            if PublicFormat::of(verified.functions(), verified.result()) != format {
                 return Err("public binding evidence disagrees with Inscription version".into());
             }
             if verified
@@ -482,6 +491,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     }
     rule.check_image(&bytes[..len], windows, result, proof)?;
     Ok(Claim {
+        machine,
         rule,
         result,
         windows,
@@ -546,6 +556,7 @@ pub fn verify(
             record["result"] = serde_json::json!(result);
             record["representation"] = rep.name().into();
         }
+        EntryResult::Unclaimed => record["entry_behavior"] = "unclaimed".into(),
         EntryResult::Diverges => record["entry_behavior"] = "non-returning".into(),
         EntryResult::Unit => record["result_type"] = "unit".into(),
     }
@@ -565,8 +576,8 @@ pub fn verify(
         .into();
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
-        record["function_correspondence"] = if claim.format == PublicFormat::Cycles {
-            "universal-symbolic-v5"
+        record["function_correspondence"] = if claim.format == PublicFormat::General {
+            "universal-symbolic-v6"
         } else if matches!(
             claim.format,
             PublicFormat::Continuations | PublicFormat::Unit
@@ -579,24 +590,32 @@ pub fn verify(
         record["verification_coverage"] = serde_json::json!({
             "semantic_contracts": "independent-replay",
             "machine_correspondence": "universal-symbolic-per-function",
-            "closed_entry_result": "independent-replay",
+            "entry_return_contract": "independent-replay",
             "source_correspondence": false
         });
-        if claim.format == PublicFormat::Cycles {
+        let (contract, cyclic) = claim.machine.ok_or("missing machine entry contract")?;
+        record["return_contract"] = match contract {
+            EntryContract::Unit => serde_json::json!({"type":"unit"}),
+            EntryContract::Number(family, domain) => {
+                let mut info = serde_json::json!({"type":family.name()});
+                if let Some((rep, bounds)) = domain {
+                    info["representation"] = rep.name().into();
+                    info["bounds"] = serde_json::json!([bounds.lo, bounds.hi]);
+                }
+                info
+            }
+        };
+        if cyclic {
             record["verification_coverage"]["cycles"] = "inductive-replay".into();
         }
-        if claim.result == EntryResult::Diverges {
-            record["verification_coverage"]
-                .as_object_mut()
-                .unwrap()
-                .remove("closed_entry_result");
-        }
-        if claim.result == EntryResult::Unit {
-            record["verification_coverage"]
-                .as_object_mut()
-                .unwrap()
-                .remove("closed_entry_result");
-            record["verification_coverage"]["unit_completion"] = "independent-replay".into();
+        let property = match claim.result {
+            EntryResult::Unclaimed => None,
+            EntryResult::Diverges => Some("non_return"),
+            EntryResult::Unit => Some("unit_completion"),
+            EntryResult::Number(..) => Some("closed_entry_result"),
+        };
+        if let Some(name) = property {
+            record["verification_coverage"][name] = "independent-replay".into();
         }
         record["trusted_assumptions"] = serde_json::json!([
             "council-implementation",
@@ -804,6 +823,84 @@ mod unit_tests {
     use super::*;
 
     #[test]
+    fn contract_only_replay_still_checks_semantics_layout_and_startup() {
+        use crate::check::native::{Certificate, Exit, Function, Module, NumRefinement};
+        use crate::council::public;
+        let text="function main() -> natural { start a at true start b at true while a { set a to b set b to false } return 65536 }";
+        let programs =
+            [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];
+        let imports = [std::collections::HashMap::new()];
+        let project =
+            crate::project::AdmittedProject::untrusted_fixture(&programs, &imports).unwrap();
+        let checked = crate::check::check(&project).unwrap();
+        let native = checked.native().unwrap();
+        let admitted = public::admit(&native).unwrap();
+        assert_eq!(admitted.result(), EntryResult::Unclaimed);
+        for remove_certificate in [true, false] {
+            let (entry, modules, mut functions, refinements): (
+                usize,
+                Vec<Module>,
+                Vec<Function>,
+                Vec<NumRefinement>,
+            ) = serde_json::from_slice(admitted.subject()).unwrap();
+            let Exit::Loop { proof, next, .. } = &mut functions[0].body.exit else {
+                panic!("missing loop")
+            };
+            if remove_certificate {
+                *proof = Certificate::Missing;
+            } else {
+                next.exit = Exit::Unreachable;
+            }
+            let forged = public::encode(entry, &modules, &functions, &refinements).unwrap();
+            let err = public::replay_program(&forged).err().unwrap();
+            assert!(
+                err.contains(if remove_certificate {
+                    "inductive domains"
+                } else {
+                    "unjustified unreachable"
+                }),
+                "{err}"
+            );
+        }
+        let ir = crate::shaper::Functions::lower(&admitted).unwrap();
+        for windows in [false, true] {
+            let mut module = ir.compile(windows).unwrap();
+            let encode = |layouts: &[crate::shaper::FunctionLayout]| {
+                encode_machine_proof(
+                    native.source_digest(),
+                    admitted.semantic_digest(),
+                    layouts,
+                    admitted.subject(),
+                )
+                .unwrap()
+            };
+            let proof = encode(&module.functions);
+            let image = crate::shaper::image::public_leaf(&module.code, false, windows);
+            let check = |bytes: &[u8], claim, evidence: &[u8]| {
+                Rule::Machine.check_image(bytes, windows, claim, evidence)
+            };
+            check(&image, EntryResult::Unclaimed, &proof).unwrap();
+            for wrong in [
+                crate::shaper::image::unit_leaf(&module.code, windows),
+                crate::shaper::image::public_leaf(&module.code, true, windows),
+            ] {
+                assert!(check(&wrong, EntryResult::Unclaimed, &proof).is_err());
+            }
+            for false_claim in [
+                EntryResult::Diverges,
+                EntryResult::Unit,
+                EntryResult::Number(65536, IntRep::U32),
+            ] {
+                assert!(check(&image, false_claim, &proof).is_err());
+            }
+            for wrong in [None, Some(IntRep::U8)] {
+                module.functions[0].return_rep = wrong;
+                assert!(check(&image, EntryResult::Unclaimed, &encode(&module.functions)).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn identity_cycle_requires_exact_native_backedge_and_no_completion_claim() {
         for text in [
             "function main() -> unit { while true {} }",
@@ -829,7 +926,12 @@ mod unit_tests {
                     admitted.subject(),
                 )
                 .unwrap();
-                let image = crate::shaper::image::unit_leaf(&module.code, windows);
+                let image = match admitted.contract().output_signed() {
+                    Some(signed) => {
+                        crate::shaper::image::public_leaf(&module.code, signed, windows)
+                    }
+                    None => crate::shaper::image::unit_leaf(&module.code, windows),
+                };
                 Rule::Machine
                     .check_image(&image, windows, EntryResult::Diverges, &proof)
                     .unwrap();
@@ -838,7 +940,12 @@ mod unit_tests {
                     .is_err());
                 let n = module.code.len();
                 module.code[n - 4] -= 1;
-                let altered = crate::shaper::image::unit_leaf(&module.code, windows);
+                let altered = match admitted.contract().output_signed() {
+                    Some(signed) => {
+                        crate::shaper::image::public_leaf(&module.code, signed, windows)
+                    }
+                    None => crate::shaper::image::unit_leaf(&module.code, windows),
+                };
                 assert!(Rule::Machine
                     .check_image(&altered, windows, EntryResult::Diverges, &proof)
                     .is_err());

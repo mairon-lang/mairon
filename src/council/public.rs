@@ -36,8 +36,45 @@ enum ContractSite {
     Return,
 }
 
+/// Mandatory entry ABI derived before attempting any closed computation.
+/// A numeric function without reachable returns has no result cell.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EntryContract {
+    Unit,
+    Number(NumFamily, Option<(IntRep, Bounds)>),
+}
+
+impl EntryContract {
+    fn verified(signature: Signature, bounds: Option<Bounds>) -> Result<Self> {
+        match signature {
+            Signature::Unit if bounds.is_none() => Ok(Self::Unit),
+            Signature::Num(family) | Signature::Refined(family, _) => {
+                let domain = match bounds {
+                    Some(b) => Some((
+                        IntRep::for_bounds(b).ok_or("invalid entry return width")?,
+                        b,
+                    )),
+                    None => None,
+                };
+                Ok(Self::Number(family, domain))
+            }
+            _ => Err("invalid entry return contract".into()),
+        }
+    }
+
+    pub(crate) fn output_signed(self) -> Option<bool> {
+        match self {
+            Self::Unit => None,
+            Self::Number(_, Some((rep, _))) => Some(rep.signed()),
+            Self::Number(family, None) => Some(family == NumFamily::Integer),
+        }
+    }
+}
+
+/// Optional additional property of the closed entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EntryResult {
+    Unclaimed,
     Number(i128, IntRep),
     Diverges,
     Unit,
@@ -47,7 +84,9 @@ impl EntryResult {
     pub(crate) fn number(self) -> Result<(i128, IntRep)> {
         match self {
             Self::Number(value, rep) => Ok((value, rep)),
-            Self::Diverges | Self::Unit => Err("expected an entry returning a whole number".into()),
+            Self::Unclaimed | Self::Diverges | Self::Unit => {
+                Err("expected an entry returning a whole number".into())
+            }
         }
     }
 }
@@ -55,7 +94,7 @@ impl EntryResult {
 /// Independently validated public semantic program decoded from untrusted bytes.
 /// Restricted construction: only `replay_program` may issue this value after
 /// canonical decoding, type/visibility/call-bound checks, universal domain
-/// range checks, and closed entry analysis all succeed.
+/// range checks and mandatory entry contracts succeed.
 pub(crate) struct VerifiedPublicProgram {
     entry: usize,
     functions: Vec<Function>,
@@ -65,6 +104,7 @@ pub(crate) struct VerifiedPublicProgram {
     binding_types: HashMap<usize, Signature>,
     joined_bounds: HashMap<usize, Bounds>,
     loop_exits: HashMap<(usize, usize), super::interval::LoopDomain>,
+    contract: EntryContract,
     result: EntryResult,
     semantic_digest: [u8; 32],
 }
@@ -96,6 +136,9 @@ impl VerifiedPublicProgram {
     pub(crate) fn joined_bounds(&self) -> &HashMap<usize, Bounds> {
         &self.joined_bounds
     }
+    pub(crate) fn contract(&self) -> EntryContract {
+        self.contract
+    }
     pub(crate) fn result(&self) -> EntryResult {
         self.result
     }
@@ -113,6 +156,7 @@ pub(crate) struct AdmittedProgram<'a> {
     binding_types: HashMap<usize, Signature>,
     joined_bounds: HashMap<usize, Bounds>,
     loop_exits: HashMap<(usize, usize), super::interval::LoopDomain>,
+    contract: EntryContract,
     result: EntryResult,
     semantic_digest: [u8; 32],
 }
@@ -138,6 +182,9 @@ impl<'a> AdmittedProgram<'a> {
     }
     pub(crate) fn joined_bounds(&self) -> &HashMap<usize, Bounds> {
         &self.joined_bounds
+    }
+    pub(crate) fn contract(&self) -> EntryContract {
+        self.contract
     }
     pub(crate) fn result(&self) -> EntryResult {
         self.result
@@ -166,6 +213,7 @@ pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
         binding_types: verified.binding_types,
         joined_bounds: verified.joined_bounds,
         loop_exits: verified.loop_exits,
+        contract: verified.contract,
         result: verified.result,
         semantic_digest: verified.semantic_digest,
     })
@@ -386,6 +434,10 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     }
     let verified_domains =
         ranges::verify(&functions, &table, &obligations, &bounds, &binding_types)?;
+    let contract = EntryContract::verified(
+        main.result,
+        verified_domains.return_bounds.get(&entry).copied(),
+    )?;
     let mut steps = MAX_STEPS;
     let value = run_block(
         &main.body,
@@ -396,28 +448,25 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         &mut steps,
         0,
     );
-    let result = match (value, main.result) {
+    let result = match (value, contract) {
         (Err(Stop::Invalid(error)), _) => return Err(error),
+        (Err(Stop::Unavailable), _) => EntryResult::Unclaimed,
         (Err(Stop::Diverges), _) => EntryResult::Diverges,
-        (Ok(Outcome::Return(Value::Unit)), Signature::Unit) => EntryResult::Unit,
-        (Ok(Outcome::Return(Value::Num(result))), Signature::Num(_) | Signature::Refined(..)) => {
-            let main_bounds = verified_domains
-                .return_bounds
-                .get(&entry)
-                .copied()
-                .ok_or("missing verified main return bounds")?;
-            if !main_bounds.contains_value(result) {
+        (Ok(Outcome::Return(Value::Unit)), EntryContract::Unit) => EntryResult::Unit,
+        (
+            Ok(Outcome::Return(Value::Num(result))),
+            EntryContract::Number(_, Some((rep, bounds))),
+        ) => {
+            if !bounds.contains_value(result) {
                 return Err("closed entry result outside verified return bounds".into());
             }
-            let rep = IntRep::for_bounds(main_bounds)
-                .ok_or("main return bounds exceed 64-bit representation")?;
             EntryResult::Number(result, rep)
         }
         _ => return Err("closed entry result disagrees with its declared type".into()),
     };
     let mut hash = Sha256::new();
     hash.update(if functions.iter().any(|f| f.body.cyclic()) {
-        b"mairon-semantic-program-v7"
+        b"mairon-semantic-program-v8"
     } else if crate::check::native::uses_unit(&functions) {
         b"mairon-semantic-program-v4"
     } else if functions.iter().any(|f| f.body.has_continuations()) {
@@ -436,6 +485,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         binding_types,
         joined_bounds: verified_domains.joined_bounds,
         loop_exits: verified_domains.loop_exits,
+        contract,
         result,
         semantic_digest,
     })
@@ -890,9 +940,9 @@ fn compare<T: Ord>(op: Comparison, a: T, b: T) -> bool {
         Comparison::GreaterEqual => a >= b,
     }
 }
-fn charge(steps: &mut usize, depth: usize) -> Result<()> {
+fn charge(steps: &mut usize, depth: usize) -> Replay<()> {
     if depth > 96 || *steps == 0 {
-        return Err("closed evaluation exceeds replay budget".into());
+        return Err(Stop::Unavailable);
     }
     *steps -= 1;
     Ok(())
@@ -911,7 +961,7 @@ fn check_value(
     obligations: &Obligations,
     steps: &mut usize,
     depth: usize,
-) -> Result<Value> {
+) -> Replay<Value> {
     if let Some(obligation) = obligations.get(&(function, site)) {
         let num = value.number()?;
         if obligation.domain.family == NumFamily::Natural && num < 0 {
@@ -925,7 +975,7 @@ fn check_value(
                     ContractSite::Binding(_) => "binding",
                     ContractSite::Return => "return",
                 };
-                return Err(format!("public value violates recorded {kind} refinement"));
+                return Err(format!("public value violates recorded {kind} refinement").into());
             }
         }
     }
@@ -934,6 +984,8 @@ fn check_value(
 // A proven non-return propagates through argument evaluation and calls.
 // Verification errors (including exhaustion) can never prove divergence.
 enum Stop {
+    // Only the optional summary can exhaust its search or lack a rule.
+    Unavailable,
     Invalid(String),
     Diverges,
 }
@@ -1140,7 +1192,7 @@ fn run_block(
                             && run_expr(condition, locals, table, obligations, steps, depth + 1)?
                                 .boolean()?
                         {
-                            return Err("insufficient progress or exact exit evidence".into());
+                            return Err(Stop::Unavailable);
                         }
                     } else {
                         for u in carried {
@@ -1158,7 +1210,7 @@ fn run_block(
                 let initial = locals.get(&t.driver).ok_or("missing driver")?.number()?;
                 let limit =
                     run_expr(t.limit, locals, table, obligations, steps, depth + 1)?.number()?;
-                let (k, returned) = t.finish(initial, limit).ok_or("unproved crossing count")?;
+                let (k, returned) = t.finish(initial, limit).ok_or(Stop::Unavailable)?;
                 if let Some(value) = returned {
                     return Ok(Outcome::Return(Value::Num(
                         value
@@ -1174,7 +1226,7 @@ fn run_block(
                     let delta = update.displacement(initial, t.step, k);
                     let exit = delta
                         .and_then(|d| x.checked_add(d))
-                        .ok_or("unrepresentable loop exit")?;
+                        .ok_or(Stop::Unavailable)?;
                     locals.insert(update.edge.output, Value::Num(exit));
                 }
                 next

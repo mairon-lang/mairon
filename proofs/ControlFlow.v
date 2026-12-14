@@ -443,3 +443,48 @@ Theorem reset_or_move : forall (reset : bool) (x y a b c d : Z),
   let next := if reset then (a,b) else (x+d,y-d) in
   fst next + snd next = c.
 Proof. intros []; simpl; intros; lia. Qed.
+
+(* Partial correctness of an entry can be transported without a witness
+   of termination. None represents divergence, distinct from Some tt when
+   the result type is unit. The correspondence premise is abstract. *)
+Section EntryProperties.
+  Context {Value : Type}.
+  Variables semantic native : option Value -> Prop.
+  Variable contract : Value -> Prop.
+
+  Inductive prediction :=
+  | no_prediction
+  | exact_behavior (outcome : option Value).
+
+  Definition substantiated (runs : option Value -> Prop) (p : prediction) :=
+    match p with
+    | no_prediction => True
+    | exact_behavior out => runs out /\ forall other, runs other -> other = out
+    end.
+
+  Definition return_safe (runs : option Value -> Prop) :=
+    forall v, runs (Some v) -> contract v.
+
+  Hypothesis return_checked : return_safe semantic.
+  Hypothesis corresponds : forall out, semantic out <-> native out.
+
+  Theorem native_partial_correctness : return_safe native.
+  Proof.
+    intros v ran. apply return_checked. apply (proj2 (corresponds _)). exact ran.
+  Qed.
+
+  Theorem transport_prediction : forall p,
+    substantiated semantic p -> substantiated native p.
+  Proof.
+    intros [|out]; simpl.
+    - auto.
+    - intros [ran unique]. split.
+      + apply (proj1 (corresponds out)). exact ran.
+      + intros other observed. apply unique.
+        apply (proj2 (corresponds other)). exact observed.
+  Qed.
+
+  Theorem contract_only_publication :
+    return_safe native /\ substantiated native no_prediction.
+  Proof. split; [apply native_partial_correctness | exact I]. Qed.
+End EntryProperties.

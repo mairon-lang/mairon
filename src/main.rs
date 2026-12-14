@@ -78,6 +78,32 @@ fn json_errors() -> bool {
     env::args_os().nth(1).is_some_and(|s| s == "--json")
 }
 
+fn print_verification(record: &serde_json::Value, source: bool) {
+    let subject = if source {
+        "source and executable"
+    } else {
+        "public entry"
+    };
+    if record["requires_host"] == true {
+        println!(
+            "verified hosted read and discard, returning {} on success",
+            record["result_on_success"]
+        );
+    } else if let Some(value) = record.get("result") {
+        println!("verified {subject} returning {value}");
+    } else if record["entry_behavior"] == "non-returning" {
+        println!("verified non-returning {subject}");
+    } else if record["entry_behavior"] == "unclaimed" {
+        println!(
+            "verified {subject} with {} return contract, no termination or result claim",
+            record["return_contract"]["type"]
+                .as_str()
+                .unwrap_or("public")
+        );
+    } else {
+        println!("verified {subject} returning unit");
+    }
+}
 fn run() -> Result<(), Report> {
     let args: Vec<_> = env::args_os()
         .skip(1 + usize::from(json_errors()))
@@ -97,10 +123,7 @@ fn run() -> Result<(), Report> {
             if json_errors() {
                 println!("{record}")
             } else {
-                println!(
-                    "verified source expression and executable returning {}",
-                    record["result"]
-                )
+                print_verification(&record, true);
             }
             return Ok(());
         }
@@ -111,14 +134,7 @@ fn run() -> Result<(), Report> {
             if json_errors() {
                 println!("{record}");
             } else {
-                if record["requires_host"] == true {
-                    println!(
-                        "verified hosted read and discard, returning {} on success",
-                        record["result_on_success"]
-                    );
-                } else {
-                    println!("verified public entry returning {}", record["result"]);
-                }
+                print_verification(&record, false);
             }
             return Ok(());
         }

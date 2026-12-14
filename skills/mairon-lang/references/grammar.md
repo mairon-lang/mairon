@@ -42,7 +42,23 @@ Forge composes updates through snapshots, local bindings, simple pure calls and 
 
 The same syntax supports loops with no counter. Forge can check several changing Booleans, stable numerical intervals and some conserved sums. For example, start `x` at 0 and `y` at 100. Inside `while true`, use `if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 }`. Both values stay between 0 and 100. The sum at each header is 100.
 
-Verification checks every intermediate operation. Publication also requires an exact result or a proof that the closed entry never returns. A function can return for some arguments and continue indefinitely for others.
+Verification checks every intermediate operation. Native publication requires verified return contracts and machine correspondence. A safe loop can be published even when Forge cannot predict whether it returns or what it returns. A function can return for some arguments and continue indefinitely for others.
+
+This entry takes two steps. The verified numerical return bounds are 1 through 42. The receipt leaves execution behavior unclaimed. Running the program prints 1.
+
+```mairon
+function main() -> natural {
+    start a at true
+    start b at true
+    start n at 1
+    while a {
+        set a to b
+        set b to false
+        if n == 1 { set n to 42 } else { set n to 1 }
+    }
+    return n
+}
+```
 
 Division (`/`) and remainder (`%`) use Euclidean semantics ($a = b \cdot q + r$, $0 \le r < |b|$) with zero divisors and signed `i64::MIN / -1` rejected statically. Mixing already typed `natural` and `integer` values in arithmetic or comparisons is rejected; non-negative literals adapt to the expected family, while negative literals and unary `-` belong exclusively to `integer`. Numerical comparisons require both operands to share a common 64-bit signed or unsigned domain. Forge automatically selects compact 8/16/32/64-bit signed or unsigned internal storage representations and widens intermediate arithmetic to 64 bits. `main()` may return any bounded `natural` or `integer` value up to 64-bit unsigned or signed range.
 

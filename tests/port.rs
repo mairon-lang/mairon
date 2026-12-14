@@ -267,6 +267,133 @@ fn cl03_native_indefinite_entry_has_no_result() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl03_contract_only_native_entries() {
+    use sha2::{Digest, Sha256};
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let dir = std::env::temp_dir().join(format!("forge-contract-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let bin = dir.join(format!("entry{}", std::env::consts::EXE_SUFFIX));
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let delay = "start a at true start b at true while a { set a to b set b to false }";
+    let helper="function run(again: bool) -> natural { start a at true start b at true while a { set a to b set b to again } return 42 }";
+    for (program, ty, expected) in [
+        (
+            format!("function main() -> natural {{ {delay} return 18446744073709551615 }}"),
+            "natural",
+            Some("18446744073709551615\n"),
+        ),
+        (
+            format!("function main() -> integer {{ {delay} return -9223372036854775808 }}"),
+            "integer",
+            Some("-9223372036854775808\n"),
+        ),
+        (
+            format!("function main() -> unit {{ {delay} return }}"),
+            "unit",
+            Some(""),
+        ),
+        (
+            format!("{helper} function main() -> natural {{ return run(false) }}"),
+            "natural",
+            Some("42\n"),
+        ),
+        (
+            format!("{helper} function main() -> natural {{ return run(true) }}"),
+            "natural",
+            None,
+        ),
+    ] {
+        fs::write(&source, &program).unwrap();
+        let checked = |cmd: &mut Command| {
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{program}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        checked(
+            Command::new(forge)
+                .arg("build")
+                .arg(&source)
+                .arg("-o")
+                .arg(&bin),
+        );
+        for with_source in [true, false] {
+            let mut cmd = Command::new(forge);
+            cmd.args(["--json", "verify"])
+                .arg(&bin)
+                .env("FORGE_TRUSTED_Z3", "unavailable");
+            if with_source {
+                cmd.arg("--source").arg(&source);
+            } else {
+                fs::remove_file(&source).unwrap();
+            }
+            let receipt: serde_json::Value = serde_json::from_slice(&checked(&mut cmd)).unwrap();
+            assert_eq!(receipt["entry_behavior"], "unclaimed");
+            assert_eq!(receipt["return_contract"]["type"], ty);
+            assert!(receipt.get("result").is_none() && receipt.get("result_type").is_none());
+            let coverage = &receipt["verification_coverage"];
+            assert_eq!(coverage["source_correspondence"], with_source);
+            assert_eq!(coverage["entry_return_contract"], "independent-replay");
+            assert_eq!(
+                coverage["machine_correspondence"],
+                "universal-symbolic-per-function"
+            );
+            for key in ["closed_entry_result", "unit_completion", "non_return"] {
+                assert!(coverage.get(key).is_none());
+            }
+        }
+        let mut child = Command::new(&bin).stdout(Stdio::piped()).spawn().unwrap();
+        if let Some(stdout) = expected {
+            let start = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(5) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("did not return: {program}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(out.stdout, stdout.as_bytes());
+        } else {
+            std::thread::sleep(Duration::from_millis(75));
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            assert!(child.wait_with_output().unwrap().stdout.is_empty());
+        }
+        let original = fs::read(&bin).unwrap();
+        let at = original.len() - 64;
+        assert_eq!(&original[at + 8..at + 11], &[15, 8, 5]);
+        assert_eq!(original[at + 15], 0xfd);
+        for (offset, byte) in [(15, 0xfe), (15, 0xff), (15, 0), (16, 1), (14, 1)] {
+            let mut forged = original.clone();
+            forged[at + offset] = byte;
+            let digest = Sha256::digest(&forged[..at + 32]);
+            forged[at + 32..].copy_from_slice(&digest);
+            fs::write(&bin, forged).unwrap();
+            assert!(!Command::new(forge)
+                .arg("verify")
+                .arg(&bin)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        fs::remove_file(&bin).unwrap();
+    }
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn cl03_native_unit_completion_and_call_abi() {
     use sha2::{Digest, Sha256};
     let dir = std::env::temp_dir().join(format!("forge-unit-{}", std::process::id()));
@@ -391,7 +518,7 @@ fn cl03_native_affine_loops() {
         let receipt = checked(Command::new(forge).args(["--json","verify"]).arg(&bin));
         let record: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
         assert_eq!(record["result"].to_string(), expected.to_string());
-        assert_eq!(record["function_correspondence"], "universal-symbolic-v5");
+        assert_eq!(record["function_correspondence"], "universal-symbolic-v6");
         // Verify the trillion-iteration program without executing it.
         if expected != 1000000000000 {
             assert_eq!(checked(&mut Command::new(&bin)),format!("{expected}\n").as_bytes());
