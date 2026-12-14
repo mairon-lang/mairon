@@ -379,3 +379,67 @@ Proof.
     (p*x0 + q*y0 + k*(p*dx + q*dy)) by ring.
   rewrite cancel. ring.
 Qed.
+
+(* Both progress-sensitive and progress-independent rules supply predicates
+   on the same state and obligations on the same family of edges. *)
+Section JointInduction.
+  Context {S : Type}.
+  Variable edge : S -> S -> Prop.
+  Variables domain relation : S -> Prop.
+
+  Hypothesis check_image : forall x y, domain x -> relation x ->
+    edge x y -> domain y.
+  Hypothesis check_relation : forall x y, domain x -> relation x ->
+    edge x y -> relation y.
+
+  Lemma joint_preservation : forall x y,
+    domain x /\ relation x -> edge x y -> domain y /\ relation y.
+  Proof. intros x y [d r] step. split; eauto. Qed.
+
+  Theorem joint_prefix : forall start finish,
+    domain start /\ relation start -> prefix edge start finish ->
+    domain finish /\ relation finish.
+  Proof.
+    exact (safe_finite_prefix edge (fun x => domain x /\ relation x)
+      joint_preservation).
+  Qed.
+
+  Variable guard : S -> bool.
+  (* Existence of a continuing edge and guard stability are additional
+     obligations. They are unnecessary for joint_prefix. *)
+  Hypothesis total_body : forall x, domain x -> relation x ->
+    guard x = true -> exists y, edge x y.
+  Hypothesis stable_guard : forall x y, domain x -> relation x ->
+    guard x = true -> edge x y -> guard y = true.
+
+  Theorem stable_entry_runs : forall start, domain start -> relation start ->
+    guard start = true -> runs_forever
+      (fun x y => guard x = true /\ edge x y) start.
+  Proof.
+    cofix run. intros x d r g. destruct (total_body x d r g) as [y step].
+    econstructor 1 with (next := y).
+    - split; assumption.
+    - apply run; eauto.
+  Qed.
+End JointInduction.
+
+Theorem sum_refines_partner : forall x y c l h : Z,
+  x + y = c -> l <= x <= h -> c-h <= y <= c-l.
+Proof. intros; lia. Qed.
+
+(* Checked substitution admits both a translated pair and a constant
+   reset, as well as other affine maps preserving the same equation. *)
+Theorem affine_pair_image : forall x y x' y' c p q b : Z,
+  x+y=c -> x'+y'=p*x+q*y+b -> p=q -> p*c+b=c -> x'+y'=c.
+Proof.
+  intros x y x' y' c p q b original image equal preserved.
+  subst q. rewrite image.
+  replace (p*x + p*y + b) with (p*(x+y)+b) by ring.
+  now rewrite original.
+Qed.
+
+Theorem reset_or_move : forall (reset : bool) (x y a b c d : Z),
+  x+y=c -> a+b=c ->
+  let next := if reset then (a,b) else (x+d,y-d) in
+  fst next + snd next = c.
+Proof. intros []; simpl; intros; lia. Qed.

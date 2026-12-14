@@ -86,9 +86,7 @@ pub enum Statement<'a> {
 
 #[derive(Debug)]
 pub enum Exit<'a> {
-    /// A literal true guard and an identity transition, with no successor.
-    Repeat(Token<'a>),
-    Cycle(Token<'a>, Box<Block<'a>>),
+    Unreachable(Token<'a>),
     Fallthrough(Token<'a>),
     ReturnUnit(Token<'a>),
     Break {
@@ -124,13 +122,14 @@ pub enum Exit<'a> {
 
 impl<'a> Exit<'a> {
     // A one-pass region cannot absorb an edge to the eliminated header.
-    fn transfers_to(&self, site: Token<'a>) -> bool {
+    fn transfers_to(&self, site: Token<'a>, include_continue: bool) -> bool {
         match self {
-            Self::Break { header, .. } | Self::Continue { header, .. } => *header == site,
+            Self::Break { header, .. } => *header == site,
+            Self::Continue { header, .. } => include_continue && *header==site,
             _ => self.arms().is_some_and(|arms| {
                 arms.iter().any(|arm| {
-                    arm.exit.transfers_to(site) || arm.statements.iter().any(|stmt|
-                    matches!(stmt, Statement::Branch { branch, .. } if branch.transfers_to(site)))
+                    arm.exit.transfers_to(site,include_continue) || arm.statements.iter().any(|stmt|
+                    matches!(stmt, Statement::Branch { branch, .. } if branch.transfers_to(site,include_continue)))
                 })
             }),
         }
@@ -142,8 +141,7 @@ impl<'a> Exit<'a> {
             Self::Open {
                 success, failure, ..
             } => Some([success, failure]),
-            Self::Cycle(..)
-            | Self::Repeat(_)
+            Self::Unreachable(_)
             | Self::Return(_)
             | Self::ReturnUnit(_)
             | Self::Shadow(..)
@@ -363,7 +361,7 @@ impl<'a> Parser<'a> {
                     Exit::Break { .. } | Exit::Return(_) | Exit::ReturnUnit(_)
                 ) {
                     if body.statements.iter().any(|stmt|
-                        matches!(stmt, Statement::Branch { branch, .. } if branch.transfers_to(site))) {
+                        matches!(stmt, Statement::Branch { branch, .. } if branch.transfers_to(site,true))) {
                         return Err(site.error("cannot eliminate a loop with earlier transfers"));
                     }
                     if let Exit::Break { site: end, header } = body.exit {
@@ -387,13 +385,15 @@ impl<'a> Parser<'a> {
                 }
                 if matches!(&condition, Expression::Atom(token) if token.boolean() && token.text == "true")
                     && matches!(body.exit, Exit::Fallthrough(_))
+                    && !body.statements.iter().any(|stmt|matches!(stmt,Statement::Branch{branch,..} if branch.transfers_to(site,false)))
                     && self.tokens.peek().is_some_and(|t| t.text == "}")
                 {
-                    break if body.statements.is_empty() {
-                        Exit::Repeat(site)
-                    } else {
-                        Exit::Cycle(site, Box::new(body))
-                    };
+                    statements.push(Statement::While {
+                        site,
+                        condition,
+                        body: Box::new(body),
+                    });
+                    break Exit::Unreachable(site);
                 }
                 statements.push(Statement::While {
                     site,

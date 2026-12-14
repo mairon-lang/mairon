@@ -384,7 +384,7 @@ pub struct Carry {
 impl Block {
     pub(crate) fn cyclic(&self) -> bool {
         match &self.exit {
-            Exit::Cycle { .. } | Exit::Loop { .. } | Exit::Repeat => true,
+            Exit::Loop { .. } => true,
             Exit::Join { branch, next, .. } => {
                 next.cyclic()
                     || branch
@@ -408,7 +408,7 @@ impl Block {
             Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                 yes.may_resume() || no.may_resume()
             }
-            Exit::Cycle { .. } | Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) => false,
+            Exit::Transfer { .. } | Exit::Unreachable | Exit::Return(_) => false,
         }
     }
 
@@ -418,7 +418,7 @@ impl Block {
             Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                 yes.has_continuations() || no.has_continuations()
             }
-            Exit::Cycle { .. } | Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) => false,
+            Exit::Transfer { .. } | Exit::Unreachable | Exit::Return(_) => false,
         }
     }
 
@@ -428,8 +428,8 @@ impl Block {
                 Exit::When { yes, no, .. } | Exit::If { yes, no, .. } => {
                     yes.has_transitions() || no.has_transitions()
                 }
-                Exit::Cycle { .. } | Exit::Loop { .. } | Exit::Join { .. } => true,
-                Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
+                Exit::Loop { .. } | Exit::Join { .. } => true,
+                Exit::Transfer { .. } | Exit::Unreachable | Exit::Return(_) | Exit::Resume => false,
             }
     }
 
@@ -452,8 +452,8 @@ impl Block {
                             .is_some_and(|arms| arms.iter().any(|arm| arm.has_assignments()))
                         || next.has_assignments()
                 }
-                Exit::Cycle { .. } | Exit::Loop { .. } => true,
-                Exit::Transfer { .. } | Exit::Repeat | Exit::Return(_) | Exit::Resume => false,
+                Exit::Loop { .. } => true,
+                Exit::Transfer { .. } | Exit::Unreachable | Exit::Return(_) | Exit::Resume => false,
             }
     }
 }
@@ -464,21 +464,15 @@ pub enum Exit {
         leaves: bool,
         versions: Vec<(usize, usize)>,
     },
-    Cycle {
-        input: usize,
-        output: usize,
-        invariant: Option<Bounds>,
-        body: Box<Block>,
-    },
     Loop {
-        changes: Vec<Bounds>,
+        proof: Certificate,
         site: usize,
         carried: Vec<Carry>,
         condition: Expr,
         body: Box<Block>,
         next: Box<Block>,
     },
-    Repeat,
+    Unreachable,
     Resume,
     Join {
         branch: Box<Exit>,
@@ -499,29 +493,43 @@ pub enum Exit {
         no: Box<Block>,
     },
 }
-#[derive(Default)]
-pub(crate) struct Evidence {
-    pub cycles: std::collections::HashMap<usize, Bounds>,
-    pub changes: std::collections::HashMap<usize, Vec<Bounds>>,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sum {
+    pub left: usize,
+    pub right: usize,
+    pub total: i128,
 }
+
+/// Proof rules carry propositions in carried-coordinate order.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub enum Certificate {
+    #[default]
+    Missing,
+    Indexed(Vec<Bounds>),
+    Inductive {
+        intervals: Vec<Option<Bounds>>,
+        sums: Vec<Sum>,
+    },
+}
+#[derive(Default)]
+pub(crate) struct Evidence(pub std::collections::HashMap<usize, Certificate>);
 impl Exit {
     pub(crate) fn attach_domains(&mut self, domains: &Evidence) {
         match self {
-            Self::Cycle {
-                invariant, output, ..
-            } => *invariant = domains.cycles.get(output).copied(),
             Self::Join { branch, next, .. } => {
                 branch.attach_domains(domains);
                 next.exit.attach_domains(domains);
             }
             Self::Loop {
                 site,
-                changes,
+                proof,
                 body,
                 next,
                 ..
             } => {
-                *changes = domains.changes.get(site).cloned().unwrap_or_default();
+                *proof = domains.0.get(site).cloned().unwrap_or_default();
                 body.exit.attach_domains(domains);
                 next.exit.attach_domains(domains);
             }
@@ -533,12 +541,15 @@ impl Exit {
         }
     }
 
-    pub(crate) fn all_resume(&self) -> bool {
+    pub(crate) fn only_backedges(&self, allow_return: bool) -> bool {
         match self {
-            Self::Resume => true,
-            Self::Join { branch, next, .. } => branch.all_resume() && next.exit.all_resume(),
+            Self::Resume | Self::Transfer { leaves: false, .. } => true,
+            Self::Return(_) => allow_return,
+            Self::Join { branch, next, .. } => {
+                branch.only_backedges(allow_return) && next.exit.only_backedges(allow_return)
+            }
             Self::When { yes, no, .. } | Self::If { yes, no, .. } => {
-                yes.exit.all_resume() && no.exit.all_resume()
+                yes.exit.only_backedges(allow_return) && no.exit.only_backedges(allow_return)
             }
             _ => false,
         }
@@ -938,7 +949,7 @@ impl super::typed::TypedProject<'_> {
                         bindings,
                         transitions,
                         exit: Exit::Loop {
-                            changes: Vec::new(),
+                            proof: Default::default(),
                             site: site.offset,
                             carried: carried.clone(),
                             condition: self.native_expr(condition)?,
@@ -1000,18 +1011,7 @@ impl super::typed::TypedProject<'_> {
 
     fn native_exit(&self, exit: &End<'_>, depth: usize) -> Result<Exit, Diagnostic> {
         Ok(match exit {
-            End::Cycle {
-                input,
-                output,
-                body,
-                ..
-            } => Exit::Cycle {
-                input: input.version,
-                output: *output,
-                invariant: None,
-                body: Box::new(self.native_region(&body.statements, &body.exit, depth + 1)?),
-            },
-            End::Repeat(_) => Exit::Repeat,
+            End::Unreachable(_) => Exit::Unreachable,
             End::Transfer {
                 leaves, versions, ..
             } => Exit::Transfer {

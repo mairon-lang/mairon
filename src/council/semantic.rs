@@ -404,6 +404,19 @@ impl<'a> Validator<'a, '_> {
                         *site,
                         "invalid loop guard",
                     )?;
+                    require(
+                        frame.slots.values().all(|slot| {
+                            slot.shared == 0
+                                && !slot.exclusive
+                                && (!slot.live
+                                    || !matches!(
+                                        slot.declaration.ty,
+                                        Type::Resource(_) | Type::SecretSource(_)
+                                    ))
+                        }),
+                        *site,
+                        "loop carries an owned resource or active loan",
+                    )?;
                     // Check each edge against the lexically nearest header.
                     // An unchanged header binding cannot be reassigned only
                     // on a side exit with no corresponding carried cell.
@@ -565,55 +578,7 @@ impl<'a> Validator<'a, '_> {
             }
         }
         match &body.exit {
-            End::Cycle {
-                site,
-                body,
-                input,
-                output,
-                ..
-            } => {
-                require(
-                    frame.slots.values().all(|slot| {
-                        slot.shared == 0
-                            && !slot.exclusive
-                            && (!slot.live
-                                || !matches!(
-                                    slot.declaration.ty,
-                                    Type::Resource(_) | Type::SecretSource(_)
-                                ))
-                    }),
-                    *site,
-                    "cycle carries an owned resource or active loan",
-                )?;
-                require(
-                    self.ir.native_block(body)?.exit.all_resume(),
-                    *site,
-                    "cycle contains a function exit",
-                )?;
-                let id = input.declaration.name.offset;
-                let before = frame.clone();
-                let after = self
-                    .body(body, c, frame)?
-                    .ok_or_else(|| site.error("missing backedge"))?;
-                require(
-                    before.slots.iter().all(|(binding, old)| {
-                        after.slots.get(binding).is_some_and(|new| {
-                            new.live == old.live
-                                && new.shared == old.shared
-                                && new.exclusive == old.exclusive
-                                && if *binding == id {
-                                    old.version == input.version && new.version == *output
-                                } else {
-                                    old.version == new.version
-                                }
-                        })
-                    }),
-                    *site,
-                    "invalid cyclic ownership or binding state",
-                )?;
-                Ok(None)
-            }
-            End::Repeat(site) => {
+            End::Unreachable(site) => {
                 require(
                     frame.slots.values().all(|slot| {
                         slot.shared == 0

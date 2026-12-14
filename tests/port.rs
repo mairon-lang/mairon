@@ -107,6 +107,11 @@ fn cl03_unit_requires_an_explicit_typed_return() {
 
 #[test]
 fn affine_induction() {
+    // The stuttering edge is safe. Its invariant excludes the false guard.
+    forge("check", "function main() -> natural { start n at 0 while n < 10 { if n == 3 { continue } set n to n + 1 } return n }",None);
+    forge("check", "function main() -> unit { start x at 0 start y at 100 while true { if x == 100 { set x to 0 set y to 99 } else { set x to x + 1 set y to y - 1 } } }",Some(""));
+    forge("check", "function main() -> unit { start a at 0 start b at 0 while true { if a == 5 { set b to b + 1 continue } set a to 5 set b to 0 } }",Some(""));
+
     forge("check","type Total = natural where itself == 50 function main() -> natural { start remaining at 13 start produced at 11 while remaining > 0 { bind total: Total to produced + remaining * 3 set remaining to remaining - 1 set produced to produced + 2 } return produced }",Some(""));
     forge("check", "function main() -> natural { start n at 0 while n < 3 { while n < 2 { if n == 1 { continue } break } set n to n + 1 } return n }", Some("earlier transfers"));
     // The true guard on the previous iteration and the false exit guard
@@ -127,7 +132,6 @@ fn affine_induction() {
         "function main() -> natural { start i at 0 while i < 10 { set i to i - 1 set i to i + 2 } return i }",
         "type Cap = natural where itself <= 10 function main() -> natural { start n: Cap at 0 while n < 10 { set n to n + 2 set n to n - 1 } return n }",
         "function main() -> natural { start n at 0 start s at 2 while n < 10 { if n == 4 { set s to 0 break } set n to n + 1 } return 5 / s }",
-        "function main() -> natural { start n at 0 while n < 10 { if n == 3 { continue } set n to n + 1 } return n }",
         "function main() -> unit { start x at 0 while true { set x to x + 1 } }",
         "function main() -> natural { start x at 0 while x < 5 { start y at 0 while y < 5 { set y to y + 1 set x to x - 1 } set x to x + 1 } return x }",
         "function main() -> natural { start x at 0 while x < 5 { bind snapshot to x set x to x + 1 } return snapshot }",
@@ -142,8 +146,14 @@ fn affine_induction() {
 fn cl03_loop_syntax_requires_a_guard_and_an_enclosing_loop() {
     forge(
         "check",
+        "function main() -> unit { while true { if true { break } } }",
+        Some(""),
+    );
+
+    forge(
+        "check",
         "function main() -> unit { bind 'true' to false while 'true' {} }",
-        Some("while requires independent inductive verification"),
+        Some("reachable function fallthrough"),
     );
     let source = "
         function main() -> unit {
@@ -155,11 +165,7 @@ fn cl03_loop_syntax_requires_a_guard_and_an_enclosing_loop() {
             return
         }";
     forge("parse", source, None);
-    forge(
-        "check",
-        source,
-        Some("while requires independent inductive verification"),
-    );
+    forge("check", source, None);
     forge(
         "check",
         "function main() -> unit { while 0 {} return }",
@@ -193,6 +199,12 @@ fn cl03_native_indefinite_entry_has_no_result() {
     let forge = env!("CARGO_BIN_EXE_forge");
     for program in [
         "function main() -> unit { while true {} }",
+        "function main() -> natural { start n at 0 while n < 10 { if n == 3 { continue } set n to n + 1 } return n }",
+        "type Total = natural where itself == 100 function main() -> unit { start x at 0 start y at 100 while true { bind checkSum: Total to x + y if x == 100 { set x to 0 set y to 100 continue } set x to x + 1 set y to y - 1 } }",
+        "function main() -> unit { start a at false start b at true while true { bind old to a set a to b set b to old } }",
+        "function main() -> unit { start x at 0 start y at 100 while true { if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 } } }",
+        "function main() -> unit { start x at 0 start y at 100 while true { if x < 100 { bind old to y set y to old - 1 set x to 1 + x } else { set y to 100 set x to 0 } } }",
+        "function run(active: bool) -> natural { start x at 0 start y at 100 while active { if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 } } return x + y } function main() -> natural { return run(true) }",
         "function main() -> natural { start n at 42 while true { continue } }",
         "function main() -> unit { start n at 0 while true { if n < 30 { bind old to n set n to old + 1 set n to n + 2 } else { set n to 0 } } }",
         "function main() -> unit { start active at false while true { if active { set active to false } else { set active to true } } }",
@@ -335,6 +347,10 @@ fn cl03_native_affine_loops() {
     };
     for (program, expected) in [
         (include_str!("../examples/process.mai"),1000_i128),
+        ("function main() -> natural { start n at 0 start a at 1 start b at 2 while n < 3 { start j at 0 while j < 4 { set j to j + 1 set a to a + 1 if j == 2 { continue } set b to b + 2 } set n to n + 1 } return a + b }",33),
+        ("function run(active: bool) -> natural { start x at 0 start y at 100 while active { if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 } } return x + y } function main() -> natural { return run(false) }",100),
+        ("function main() -> natural { start active at true start x at 0 start y at 100 while active { if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 } set active to false } return y }",99),
+        ("function main() -> natural { start x at 7 while x != 0 { set x to 0 } return x }",0),
         ("type Total = natural where itself == 50 function main() -> natural { start remaining at 13 start produced at 11 while remaining > 0 { bind prev to produced bind total: Total to prev + remaining * 3 set remaining to remaining - 1 set produced to prev + 1 set produced to produced + 2 } return produced }",50),
         ("function main() -> natural { start n at 0 start s at 2 while n < 20 { if n >= 4 { break } set n to n + 1 set s to s + 3 } return s }",14),
         ("function main() -> natural { start n at 0 start s at 2 while n < 20 { if n >= 4 { return s + 1 } set n to n + 1 set s to s + 3 } return s }",15),
@@ -375,7 +391,7 @@ fn cl03_native_affine_loops() {
         let receipt = checked(Command::new(forge).args(["--json","verify"]).arg(&bin));
         let record: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
         assert_eq!(record["result"].to_string(), expected.to_string());
-        assert_eq!(record["function_correspondence"], "universal-symbolic-v4");
+        assert_eq!(record["function_correspondence"], "universal-symbolic-v5");
         // Verify the trillion-iteration program without executing it.
         if expected != 1000000000000 {
             assert_eq!(checked(&mut Command::new(&bin)),format!("{expected}\n").as_bytes());

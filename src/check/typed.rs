@@ -92,13 +92,7 @@ pub(crate) enum End<'a> {
         leaves: bool,
         versions: BTreeMap<usize, usize>,
     },
-    Cycle {
-        site: Token<'a>,
-        body: Box<Body<'a>>,
-        input: Local<'a>,
-        output: usize,
-    },
-    Repeat(Token<'a>),
+    Unreachable(Token<'a>),
     Fallthrough {
         site: Token<'a>,
         versions: BTreeMap<usize, usize>,
@@ -135,8 +129,7 @@ impl<'a> End<'a> {
             Self::Open {
                 success, failure, ..
             } => Some([success, failure]),
-            Self::Cycle { .. }
-            | Self::Repeat(_)
+            Self::Unreachable(_)
             | Self::Transfer { .. }
             | Self::Return { .. }
             | Self::Fallthrough { .. } => None,
@@ -368,8 +361,7 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
         sites: &mut HashMap<usize, (usize, usize)>,
     ) {
         match exit {
-            End::Cycle { body, .. } => block(body, caller, functions, sites),
-            End::Repeat(_) | End::Transfer { .. } | End::Fallthrough { .. } => {}
+            End::Unreachable(_) | End::Transfer { .. } | End::Fallthrough { .. } => {}
             End::Return { value, .. } => term(value, caller, functions, sites),
             End::When { condition, yes, no } => {
                 term(condition, caller, functions, sites);
@@ -589,36 +581,7 @@ impl<'a> Resolver<'a, '_> {
         scope: &Scope<'a>,
     ) -> Result<End<'a>, Diagnostic> {
         Ok(match exit {
-            Exit::Cycle(site, source) => {
-                let body = Box::new(self.block(function, source, scope.clone())?);
-                let End::Fallthrough { versions, .. } = &body.exit else {
-                    return Err(site.error("missing cycle continuation"));
-                };
-                let mut changed = scope.values().filter_map(|&(declaration, version)| {
-                    let output = *versions.get(&declaration.name.offset)?;
-                    (output != version).then_some((
-                        Local {
-                            site: declaration.name,
-                            declaration,
-                            version,
-                        },
-                        output,
-                    ))
-                });
-                let Some((input, output)) = changed.next() else {
-                    return Err(site.error("missing cycle edge"));
-                };
-                if changed.next().is_some() {
-                    return Err(site.error("cannot establish a joint indefinite domain"));
-                }
-                End::Cycle {
-                    site: *site,
-                    input,
-                    output,
-                    body,
-                }
-            }
-            Exit::Repeat(site) => End::Repeat(*site),
+            Exit::Unreachable(site) => End::Unreachable(*site),
             Exit::Fallthrough(site) => End::Fallthrough {
                 site: *site,
                 versions: Self::scalar_versions(scope),

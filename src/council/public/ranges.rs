@@ -104,8 +104,7 @@ pub(super) fn verify(
             &mut inferred_return,
         )?;
         if let Some(family) = f.result.family() {
-            if inferred_return.is_none() && matches!(f.body.exit, Exit::Cycle { .. } | Exit::Repeat)
-            {
+            if inferred_return.is_none() && f.body.cyclic() {
                 continue;
             }
             let ret = inferred_return
@@ -306,6 +305,11 @@ impl<'a> Checker<'a> {
                 } else {
                     original.excluded
                 };
+                if let Some((other, r)) = arm_locals.complement(id, range) {
+                    if let Some(w) = arm_locals.get_mut(&other) {
+                        w.range = r;
+                    }
+                }
                 *arm_locals.get_mut(&id).unwrap() = Word {
                     range,
                     excluded,
@@ -357,27 +361,21 @@ impl<'a> Checker<'a> {
         match &b.exit {
             Exit::Loop {
                 site,
-                changes,
+                proof,
                 condition,
                 body,
                 next,
                 carried,
             } => {
-                let t =
-                    crate::council::induction::Proof::establish(condition, body, carried, &|id| {
-                        super::callee(self.table, id)
-                    })
-                    .ok_or("unsupported mathematical transition")?;
-                self.expr(condition, locals, None)?;
-                let driver = *locals.get(&t.driver).ok_or("unknown loop driver")?;
-                let limit = self
-                    .expr(t.limit, locals, Some(driver.family))?
-                    .ok_or("missing limit")?;
-                let domains = t
-                    .domains(driver.range, limit.range, changes, |id| {
-                        locals.get(&id).map(|w| (w.range, w.family))
-                    })
-                    .ok_or("unproved inductive domains")?;
+                let domains = crate::council::induction::verify(
+                    condition,
+                    body,
+                    carried,
+                    proof,
+                    |id| locals.get(&id).map(|w| (w.range, w.family)),
+                    &|id| super::callee(self.table, id),
+                )
+                .ok_or("unproved inductive domains")?;
                 let mut invariant = locals.clone();
                 for (u, d) in domains {
                     let x = *locals.get(&u.input).ok_or("missing carried input")?;
@@ -386,7 +384,7 @@ impl<'a> Checker<'a> {
                         Word::new(x.family, Range::from_bounds(d.iteration)),
                         *site,
                         x.range,
-                        d.change,
+                        d,
                     );
                     self.loop_exits.insert((*site, u.output), d);
                     locals.define(
@@ -395,43 +393,13 @@ impl<'a> Checker<'a> {
                         Word::new(x.family, Range::from_bounds(d.exit)),
                     );
                 }
+                self.expr(condition, &invariant, None)?;
                 if !self.block(body, function, ret_family, &mut invariant, inferred_return)? {
                     return Err("invalid backedge".into());
                 }
                 return self.block(next, function, ret_family, locals, inferred_return);
             }
-            Exit::Cycle {
-                input,
-                output,
-                invariant,
-                body,
-            } => {
-                let mut header = locals.clone();
-                if let Some(b) = invariant {
-                    let x = *locals.get(input).ok_or("missing numeric cycle input")?;
-                    let r = Range::from_bounds(*b);
-                    if !r.fits_native()
-                        || r.join(x.range) != r
-                        || (x.family == NumFamily::Natural && r.0 < 0)
-                    {
-                        return Err("invalid cycle initialization".into());
-                    }
-                    header.define(*input, None, Word::new(x.family, r));
-                }
-                if !self.block(body, function, ret_family, &mut header, inferred_return)? {
-                    return Err("invalid cyclic continuation".into());
-                }
-                if let Some(b) = invariant {
-                    let r = Range::from_bounds(*b);
-                    let back = header.get(output).ok_or("missing cycle output")?;
-                    if r.join(back.range) != r {
-                        return Err("cycle escapes inductive bounds".into());
-                    }
-                    self.joined_bounds.insert(*output, *b);
-                }
-                return Ok(false);
-            }
-            Exit::Repeat => return Ok(false),
+            Exit::Unreachable => return Ok(false),
             Exit::Transfer { .. } => return Ok(false),
             Exit::Resume => return Ok(true),
             Exit::Join {

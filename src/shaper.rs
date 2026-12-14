@@ -66,9 +66,8 @@ fn emit_block(out: &mut String, block: &Block) {
         out.push_str(&format!("let v{id} = {};\n", expression(value)));
     }
     match &block.exit {
-        Exit::Cycle { .. }
-        | Exit::Loop { .. }
-        | Exit::Repeat
+        Exit::Loop { .. }
+        | Exit::Unreachable
         | Exit::Transfer { .. }
         | Exit::Resume
         | Exit::Join { .. } => {

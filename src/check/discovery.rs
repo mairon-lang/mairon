@@ -2,10 +2,10 @@
 //! Interpret one semantic region over intervals, join reachable edges and
 //! widen changing endpoints to guard thresholds. Council checks the result
 //! from scratch against the ordinary body, including every intermediate.
-use super::native::{Block, Bounds, Exit, Expr, NumFamily};
+use super::native::{Block, Bounds, Carry, Certificate, Expr, Sum};
+use crate::council::induction::{self, EnvRanges, Proof};
 use crate::council::interval::Range;
-use std::collections::{BTreeSet, HashMap};
-type Env = HashMap<usize, Range>;
+use std::collections::BTreeSet;
 
 /// Propose a pair of linear inequalities per coordinate. Singleton changes
 /// are exact affine equalities against the common visit index.
@@ -36,88 +36,111 @@ pub(crate) fn changes(
         .collect()
 }
 
-fn expr(e: &Expr, env: &Env) -> Option<Range> {
-    match e {
-        Expr::Constant(n) => Some(Range::literal(*n)),
-        Expr::Local(id) => env.get(id).copied(),
-        Expr::Negate(x) => expr(x, env)?.negate(),
-        Expr::Binary(op, x, y) => expr(x, env)?.arithmetic(*op, expr(y, env)?, NumFamily::Integer),
-        _ => None,
-    }
-}
-
-fn transfer(
-    b: &Block,
-    mut env: Env,
-    thresholds: &mut BTreeSet<i128>,
-    budget: &mut usize,
-) -> Option<Env> {
-    *budget = budget.checked_sub(b.bindings.len() + 1)?;
-    for (id, e) in &b.bindings {
-        env.insert(*id, expr(e, &env)?);
-    }
-    match &b.exit {
-        Exit::Resume => Some(env),
-        Exit::Join {
-            branch,
-            joins,
-            next,
-        } => {
-            let mut merged = HashMap::new();
-            for (index, arm) in branch.arms()?.into_iter().enumerate() {
-                let mut edge = env.clone();
-                if let Some((id, cmp, k)) = branch.narrow() {
-                    thresholds.insert(k);
-                    let Some(r) = edge.get(&id)?.branch(cmp, k, index == 0) else {
-                        continue;
-                    };
-                    edge.insert(id, r);
-                }
-                let after = transfer(arm, edge, thresholds, budget)?;
-                for j in joins {
-                    let r = *after.get(&j.incoming[index]?)?;
-                    merged
-                        .entry(j.version)
-                        .and_modify(|prior: &mut Range| *prior = prior.join(r))
-                        .or_insert(r);
+pub(crate) fn propose(
+    guard: &Expr,
+    body: &Block,
+    carried: &[Carry],
+    lookup: impl Fn(usize) -> Option<(Range, super::native::NumFamily)>,
+    resolve: &dyn Fn(usize) -> Option<induction::Callee>,
+) -> Option<Certificate> {
+    if let Some(t) = Proof::establish(guard, body, carried, resolve) {
+        let (initial, family) = lookup(t.driver)?;
+        let limit = match t.limit {
+            Expr::Local(id) => lookup(*id)?.0,
+            Expr::Constant(n) => Range::literal(*n),
+            _ => return None,
+        };
+        if let Some((_, active, _)) = t.active(initial, limit, family) {
+            if let Some(bounds) = changes(&t, active) {
+                let proof = Certificate::Indexed(bounds);
+                if induction::verify(guard, body, carried, &proof, &lookup, resolve).is_some() {
+                    return Some(proof);
                 }
             }
-            env.extend(merged);
-            transfer(next, env, thresholds, budget)
         }
-        _ => None,
     }
-}
-
-pub(crate) fn interval(
-    body: &Block,
-    input: usize,
-    output: usize,
-    initial: Range,
-) -> Option<Bounds> {
-    let mut candidate = initial;
+    let mut candidate: EnvRanges = carried
+        .iter()
+        .filter_map(|u| Some((u.input, lookup(u.input)?.0)))
+        .collect();
+    let mut sums = Vec::new();
+    let mut used = BTreeSet::new();
+    let mut search = 16384usize;
+    for (i, u) in carried.iter().enumerate() {
+        let Some(x) = candidate.get(&u.input).and_then(|r| r.singleton()) else {
+            continue;
+        };
+        if used.contains(&u.input) {
+            continue;
+        }
+        for v in &carried[i + 1..] {
+            if search == 0 {
+                break;
+            }
+            search -= 1;
+            let Some(y) = candidate.get(&v.input).and_then(|r| r.singleton()) else {
+                continue;
+            };
+            if used.contains(&v.input) {
+                continue;
+            }
+            let mut sum = Sum {
+                left: u.input,
+                right: v.input,
+                total: x.checked_add(y)?,
+            };
+            if induction::preserves(body, carried, &sum, &mut search).is_none() {
+                std::mem::swap(&mut sum.left, &mut sum.right);
+                if induction::preserves(body, carried, &sum, &mut search).is_none() {
+                    continue;
+                }
+            }
+            sums.push(sum);
+            used.extend([u.input, v.input]);
+            break;
+        }
+    }
     let mut thresholds = BTreeSet::new();
     let mut budget = 16384;
     for _ in 0..32 {
-        let after = transfer(
+        let after = induction::transfer(
+            &sums,
+            carried,
             body,
-            [(input, candidate)].into(),
+            candidate.clone(),
             &mut thresholds,
             &mut budget,
         )?;
-        let mut next = candidate.join(*after.get(&output)?);
-        if next == candidate {
-            return Some(candidate.bounds());
+        let mut next = candidate.clone();
+        for edge in carried {
+            let Some(&old) = candidate.get(&edge.input) else {
+                continue;
+            };
+            let mut r = old.join(*after.get(&edge.output)?);
+            if r.0 < old.0 {
+                if let Some(&k) = thresholds.range(..=r.0).next_back() {
+                    r.0 = k
+                }
+            }
+            if r.1 > old.1 {
+                if let Some(&k) = thresholds.range(r.1..).next() {
+                    r.1 = k
+                }
+            }
+            next.insert(edge.input, r);
         }
-        if next.0 < candidate.0 {
-            if let Some(&k) = thresholds.range(..=next.0).next_back() {
-                next.0 = k;
+        for sum in &sums {
+            for id in [sum.left, sum.right] {
+                let (other, r) = sum.reflect(id, next[&id])?;
+                next.insert(other, next[&other].join(r));
             }
         }
-        if next.1 > candidate.1 {
-            if let Some(&k) = thresholds.range(next.1..).next() {
-                next.1 = k;
-            }
+        if candidate == next {
+            let intervals = carried
+                .iter()
+                .map(|u| next.get(&u.input).map(|r| r.bounds()))
+                .collect();
+            return Some(Certificate::Inductive { intervals, sums });
         }
         candidate = next;
     }

@@ -81,9 +81,8 @@ impl Reader<'_> {
             self.take(";\n")?;
         }
         match &b.exit {
-            Exit::Cycle { .. }
-            | Exit::Loop { .. }
-            | Exit::Repeat
+            Exit::Loop { .. }
+            | Exit::Unreachable
             | Exit::Transfer { .. }
             | Exit::Resume
             | Exit::Join { .. } => return Err("unsupported bootstrap conditional continuation"),

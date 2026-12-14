@@ -126,8 +126,7 @@ impl Analysis<'_, '_> {
 
     fn end(&mut self, exit: &End<'_>) -> Origins {
         match exit {
-            End::Cycle { body, .. } => self.block(body),
-            End::Repeat(_) | End::Fallthrough { .. } => Origins::default(),
+            End::Unreachable(_) | End::Fallthrough { .. } => Origins::default(),
             End::Transfer { versions, .. } => versions
                 .values()
                 .fold(Origins::default(), |acc, id| acc.join(self.locals[id])),

@@ -91,8 +91,7 @@ fn source_sites(
                     Exit::Open {
                         success, failure, ..
                     } => blocks.extend([success.as_ref(), failure.as_ref()]),
-                    Exit::Cycle(_, body) => blocks.push(body),
-                    Exit::Repeat(_)
+                    Exit::Unreachable(_)
                     | Exit::Fallthrough(_)
                     | Exit::ReturnUnit(_)
                     | Exit::Break { .. }
@@ -150,7 +149,7 @@ pub(super) fn contains_repetition(programs: &[Program]) -> bool {
                 _ => (),
             }
         }
-        if matches!(block.exit, Exit::Cycle(..) | Exit::Repeat(_)) {
+        if matches!(block.exit, Exit::Unreachable(_)) {
             return true;
         }
         pending.extend(block.exit.arms().into_iter().flatten());

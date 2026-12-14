@@ -107,10 +107,10 @@ fn compose(
 /// the result of an already checked expression, never its intermediates.
 pub(super) fn conserved(
     expr: &Expr,
-    equation: impl Fn(usize) -> Option<(usize, Range, i128)>,
+    equation: impl Fn(usize) -> Option<super::interval::Equation>,
 ) -> Option<Range> {
     let form = compose(expr, &Env::new(), &|_| None, &mut 16384, 0)?;
-    let mut slopes = BTreeMap::<usize, i128>::new();
+    let mut slopes = BTreeMap::<_, i128>::new();
     let mut range = Range::literal(form.constant);
     for (id, c) in form.coefficients {
         let (site, initial, delta) = equation(id)?;
@@ -183,7 +183,7 @@ fn paths(
         }
         Exit::Loop {
             site: _,
-            changes: _,
+            proof: _,
             condition,
             body,
             carried,
@@ -527,6 +527,8 @@ impl<'a> Proof<'a> {
             result.push((
                 change.edge,
                 LoopDomain {
+                    indexed: true,
+                    partner: None,
                     change: claim,
                     header: head.bounds(),
                     iteration: iteration.bounds(),
@@ -580,5 +582,346 @@ impl Update {
             total = total.checked_add(sum)?;
         }
         Some(total)
+    }
+}
+
+use crate::check::native::{Bounds, Certificate, Sum};
+use std::collections::BTreeSet;
+pub(crate) type EnvRanges = HashMap<usize, Range>;
+
+/// Check each outgoing sum by substitution modulo the header equality.
+pub(crate) fn preserves(
+    body: &Block,
+    carried: &[Carry],
+    sum: &Sum,
+    budget: &mut usize,
+) -> Option<()> {
+    let a = carried.iter().find(|e| e.input == sum.left)?;
+    let b = carried.iter().find(|e| e.input == sum.right)?;
+    for edge in paths(
+        body,
+        Path {
+            env: Env::new(),
+            region: UNIVERSE,
+            flow: Flow::Resume,
+        },
+        sum.left,
+        &|_| None,
+        budget,
+    )? {
+        if matches!(edge.flow, Flow::Return(_)) {
+            continue;
+        }
+        let current = |u: &Carry| match &edge.flow {
+            Flow::Resume => Some(u.output),
+            Flow::Transfer(_, versions) => {
+                Some(versions[versions.binary_search_by_key(&u.binding, |v| v.0).ok()?].1)
+            }
+            Flow::Return(_) => None,
+        };
+        let mut result = read(&edge.env, current(a)?).plus(read(&edge.env, current(b)?))?;
+        let p = result.coefficients.remove(&a.input).unwrap_or(0);
+        let q = result.coefficients.remove(&b.input).unwrap_or(0);
+        if p != q
+            || !result.coefficients.is_empty()
+            || result.constant.checked_add(p.checked_mul(sum.total)?)? != sum.total
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+fn expr(e: &Expr, env: &EnvRanges) -> Option<Range> {
+    match e {
+        Expr::Constant(n) => Some(Range::literal(*n)),
+        Expr::Local(id) => env.get(id).copied(),
+        Expr::Negate(x) => expr(x, env)?.negate(),
+        Expr::Binary(op, x, y) => expr(x, env)?.arithmetic(*op, expr(y, env)?, NumFamily::Integer),
+        _ => None,
+    }
+}
+
+/// Abstract image of all normal and early edges. Return paths have no
+/// successor state. Breaks use the same enclosure as the loop header.
+pub(crate) fn transfer(
+    sums: &[Sum],
+    carried: &[Carry],
+    b: &Block,
+    env: EnvRanges,
+    thresholds: &mut BTreeSet<i128>,
+    budget: &mut usize,
+) -> Option<EnvRanges> {
+    let mut image = Image {
+        sums,
+        carried,
+        thresholds,
+        budget,
+        outputs: EnvRanges::new(),
+        inputs: env.clone(),
+    };
+    if let Some(after) = image.region(b, env)? {
+        image.record(&after, None)?;
+    }
+    Some(image.outputs)
+}
+struct Image<'a> {
+    sums: &'a [Sum],
+    carried: &'a [Carry],
+    thresholds: &'a mut BTreeSet<i128>,
+    budget: &'a mut usize,
+    outputs: EnvRanges,
+    inputs: EnvRanges,
+}
+impl Image<'_> {
+    fn record(&mut self, env: &EnvRanges, versions: Option<&[(usize, usize)]>) -> Option<()> {
+        *self.budget = self.budget.checked_sub(self.carried.len())?;
+        for u in self.carried {
+            if !self.inputs.contains_key(&u.input) {
+                continue;
+            }
+            let version = match versions {
+                None => u.output,
+                Some(v) => v[v.binary_search_by_key(&u.binding, |e| e.0).ok()?].1,
+            };
+            let r = *env.get(&version)?;
+            self.outputs
+                .entry(u.output)
+                .and_modify(|prior| *prior = prior.join(r))
+                .or_insert(r);
+        }
+        Some(())
+    }
+    fn region(&mut self, b: &Block, mut env: EnvRanges) -> Option<Option<EnvRanges>> {
+        let budget = &mut *self.budget;
+        *budget = budget.checked_sub(b.bindings.len() + 1)?;
+        for (id, e) in &b.bindings {
+            if let Some(r) = expr(e, &env) {
+                env.insert(*id, r);
+            }
+        }
+        match &b.exit {
+            Exit::Resume => Some(Some(env)),
+            Exit::Return(_) => Some(None),
+            Exit::Transfer { versions, .. } => {
+                self.record(&env, Some(versions))?;
+                Some(None)
+            }
+            Exit::Join {
+                branch,
+                joins,
+                next,
+            } => {
+                let mut merged = HashMap::new();
+                let mut active = false;
+                let mut unknown = BTreeSet::new();
+                for (index, arm) in branch.arms()?.into_iter().enumerate() {
+                    *self.budget = self.budget.checked_sub(env.len())?;
+                    let mut edge = env.clone();
+                    if let Some((id, cmp, k)) =
+                        branch.narrow().filter(|(id, _, _)| edge.contains_key(id))
+                    {
+                        self.thresholds.insert(k);
+                        let Some(r) = edge.get(&id)?.branch(cmp, k, index == 0) else {
+                            continue;
+                        };
+                        edge.insert(id, r);
+                        for sum in self.sums {
+                            if let Some((other, complement)) = sum.reflect(id, r) {
+                                edge.insert(other, complement);
+                            }
+                        }
+                    }
+                    let Some(after) = self.region(arm, edge)? else {
+                        continue;
+                    };
+                    active = true;
+                    // Retain facts for unchanged versions only from paths
+                    // that actually reach the continuation.
+                    for id in env.keys() {
+                        let r = *after.get(id)?;
+                        merged
+                            .entry(*id)
+                            .and_modify(|prior: &mut Range| *prior = prior.join(r))
+                            .or_insert(r);
+                    }
+                    for j in joins {
+                        let Some(&r) = after.get(&j.incoming[index]?) else {
+                            unknown.insert(j.version);
+                            continue;
+                        };
+                        merged
+                            .entry(j.version)
+                            .and_modify(|prior: &mut Range| *prior = prior.join(r))
+                            .or_insert(r);
+                    }
+                }
+                merged.retain(|id, _| !unknown.contains(id));
+                env.extend(merged);
+                if !active {
+                    return Some(None);
+                }
+                self.region(next, env)
+            }
+            _ => None,
+        }
+    }
+}
+impl Sum {
+    pub(crate) fn reflect(&self, id: usize, r: Range) -> Option<(usize, Range)> {
+        let other = if id == self.left {
+            self.right
+        } else if id == self.right {
+            self.left
+        } else {
+            return None;
+        };
+        Some((
+            other,
+            Range(self.total.checked_sub(r.1)?, self.total.checked_sub(r.0)?),
+        ))
+    }
+}
+
+/// Independently check the supplied certificate. No fixed-point search or
+/// widening is performed during replay.
+pub(crate) fn verify(
+    guard: &Expr,
+    body: &Block,
+    carried: &[Carry],
+    proof: &Certificate,
+    lookup: impl Fn(usize) -> Option<(Range, NumFamily)>,
+    resolve: &Resolver,
+) -> Option<Vec<(Carry, LoopDomain)>> {
+    match proof {
+        Certificate::Missing => None,
+        Certificate::Indexed(changes) => {
+            let t = Proof::establish(guard, body, carried, resolve)?;
+            let limit = match t.limit {
+                Expr::Local(id) => lookup(*id)?.0,
+                Expr::Constant(k) => Range::literal(*k),
+                _ => return None,
+            };
+            t.domains(lookup(t.driver)?.0, limit, changes, lookup)
+        }
+        Certificate::Inductive { intervals, sums } => {
+            if intervals.len() != carried.len() || sums.len() > carried.len() / 2 {
+                return None;
+            }
+            let mut budget = 16384;
+            let mut partners = HashMap::new();
+            for sum in sums {
+                let (a, b) = (sum.left, sum.right);
+                if lookup(a)?
+                    .0
+                    .singleton()?
+                    .checked_add(lookup(b)?.0.singleton()?)?
+                    != sum.total
+                    || partners.insert(a, (b, sum.total)).is_some()
+                    || partners.insert(b, (a, sum.total)).is_some()
+                {
+                    return None;
+                }
+                preserves(body, carried, sum, &mut budget)?;
+            }
+            let mut header = EnvRanges::new();
+            let mut domains = Vec::new();
+            for (&u, &claim) in carried.iter().zip(intervals) {
+                let Some((initial, family)) = lookup(u.input) else {
+                    if claim.is_some() {
+                        return None;
+                    }
+                    continue;
+                };
+                let bounds = claim?;
+                let r = Range::from_bounds(bounds);
+                if r.join(initial) != r
+                    || !r.fits_native()
+                    || (family == NumFamily::Natural && r.0 < 0)
+                {
+                    return None;
+                }
+                header.insert(u.input, r);
+                domains.push((
+                    u,
+                    LoopDomain {
+                        indexed: false,
+                        partner: partners.get(&u.input).copied(),
+                        change: Bounds::singleton(0),
+                        header: bounds,
+                        iteration: bounds,
+                        exit: bounds,
+                    },
+                ));
+            }
+            let after = transfer(
+                sums,
+                carried,
+                body,
+                header.clone(),
+                &mut BTreeSet::new(),
+                &mut budget,
+            )?;
+            for (u, _) in &domains {
+                let r = header[&u.input];
+                if after.get(&u.output)?.join(r) != r {
+                    return None;
+                }
+            }
+            Some(domains)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn product_replay_rejects_spurious_relations_and_escaping_cells() {
+        let carried = [
+            Carry {
+                binding: 1,
+                input: 1,
+                output: 3,
+            },
+            Carry {
+                binding: 2,
+                input: 2,
+                output: 4,
+            },
+        ];
+        let mut body = Block {
+            bindings: vec![(3, Expr::Local(2)), (4, Expr::Local(1))],
+            transitions: Default::default(),
+            exit: Exit::Resume,
+        };
+        let check = |region: &Block, total, hi| {
+            let proof = Certificate::Inductive {
+                intervals: vec![Bounds::new(0, hi), Bounds::new(0, 100)],
+                sums: vec![Sum {
+                    left: 1,
+                    right: 2,
+                    total,
+                }],
+            };
+            verify(
+                &Expr::Bool(true),
+                region,
+                &carried,
+                &proof,
+                |id| {
+                    Some((
+                        Range::literal(if id == 1 { 0 } else { 100 }),
+                        NumFamily::Natural,
+                    ))
+                },
+                &|_| None,
+            )
+            .is_some()
+        };
+        assert!(check(&body, 100, 100));
+        assert!(!check(&body, 99, 100));
+        assert!(!check(&body, 100, 99));
+        body.bindings[0].1 = Expr::Constant(0);
+        assert!(!check(&body, 100, 100));
     }
 }

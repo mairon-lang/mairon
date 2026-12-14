@@ -228,7 +228,7 @@ impl<'a> Names<'a, '_> {
                         bindings,
                         transitions,
                         exit: Exit::Loop {
-                            changes: Vec::new(),
+                            proof: Default::default(),
                             site: site.offset,
                             carried,
                             condition,
@@ -261,30 +261,7 @@ impl<'a> Names<'a, '_> {
         let Some([yes, no]) = source.arms() else {
             return Ok((
                 match source {
-                    parser::Exit::Cycle(_, source) => {
-                        if depth >= 64 {
-                            return Err("cycle nesting exceeds limit".into());
-                        }
-                        let outer = self.locals.clone();
-                        let body =
-                            Box::new(self.region(&source.statements, &source.exit, depth + 1)?);
-                        let mut changed = outer.iter().filter_map(|(name, (_, input))| {
-                            let output = self.locals.get(name)?.1;
-                            (*input != output).then_some((*input, output))
-                        });
-                        let (input, output) = changed.next().ok_or("missing cycle edge")?;
-                        if changed.next().is_some() {
-                            return Err("unexpected cyclic input".into());
-                        }
-                        self.locals = outer;
-                        Exit::Cycle {
-                            input,
-                            output,
-                            invariant: None,
-                            body,
-                        }
-                    }
-                    parser::Exit::Repeat(_) => Exit::Repeat,
+                    parser::Exit::Unreachable(_) => Exit::Unreachable,
                     parser::Exit::Break { .. } | parser::Exit::Continue { .. } => {
                         let mut versions: Vec<_> = self
                             .locals

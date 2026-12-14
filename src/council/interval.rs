@@ -13,6 +13,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range(pub(crate) i128, pub(crate) i128);
 
+pub(super) type Equation = ((usize, Option<usize>), Range, i128);
+
 /// A scoped map from logical versions to mathematical facts. A direct read
 /// copies the current value and can share its fact entry with the original.
 /// A computed value has its own entry. Branches fork the map so that arm-local
@@ -22,7 +24,8 @@ pub(crate) struct ValueFacts<T> {
     versions: HashMap<usize, usize>,
     facts: HashMap<usize, T>,
     // Indexed by immutable fact slot so snapshots retain their own equation.
-    equations: HashMap<usize, (usize, Range, i128)>,
+    equations: HashMap<usize, Equation>,
+    partners: HashMap<usize, (usize, i128)>,
 }
 
 impl<T> Default for ValueFacts<T> {
@@ -31,6 +34,7 @@ impl<T> Default for ValueFacts<T> {
             versions: HashMap::new(),
             facts: HashMap::new(),
             equations: HashMap::new(),
+            partners: HashMap::new(),
         }
     }
 }
@@ -42,15 +46,38 @@ impl<T> ValueFacts<T> {
         value: T,
         site: usize,
         initial: Range,
-        change: Bounds,
+        domain: LoopDomain,
     ) {
         self.define(version, None, value);
-        if change.lo == change.hi {
+        if let Some(pair) = domain.partner {
+            self.partners.insert(version, pair);
+            // Parameterize x+y=c by x=t and y=c-t. The free parameter is
+            // local to this pair and independent of any visit index.
+            let (other, total) = pair;
+            let (origin, coefficient) = if version < other { (0, 1) } else { (total, -1) };
+            self.equations.insert(
+                self.versions[&version],
+                (
+                    (site, Some(version.min(other))),
+                    Range::literal(origin),
+                    coefficient,
+                ),
+            );
+        }
+        let change = domain.change;
+        if domain.indexed && change.lo == change.hi {
             self.equations
-                .insert(self.versions[&version], (site, initial, change.lo));
+                .insert(self.versions[&version], ((site, None), initial, change.lo));
         }
     }
 
+    pub(crate) fn complement(&self, id: usize, r: Range) -> Option<(usize, Range)> {
+        let &(other, total) = self.partners.get(&id)?;
+        Some((
+            other,
+            Range(total.checked_sub(r.1)?, total.checked_sub(r.0)?),
+        ))
+    }
     pub(crate) fn conserved(&self, expr: &crate::check::native::Expr) -> Option<Range> {
         if self.equations.is_empty() {
             return None;
@@ -72,6 +99,9 @@ impl<T> ValueFacts<T> {
     }
 
     pub(crate) fn define(&mut self, version: usize, source: Option<usize>, value: T) {
+        if let Some((other, _)) = self.partners.remove(&version) {
+            self.partners.remove(&other);
+        }
         // Fact slots and source versions occupy separate namespaces. Rebinding
         // a header never redirects earlier snapshots of the same version.
         let slot = source
@@ -96,6 +126,8 @@ impl<T> ValueFacts<T> {
 /// Domains at the three distinct control-flow boundaries.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoopDomain {
+    pub indexed: bool,
+    pub partner: Option<(usize, i128)>,
     pub change: Bounds,
     pub header: Bounds,
     pub iteration: Bounds,

@@ -225,7 +225,6 @@ pub fn check<'a>(
     let checker = Checker {
         typed: &typed,
         inferred_returns: numeric.inferred_returns(),
-        cycles: &numeric.evidence.cycles,
         loops: &numeric.loops,
     };
     let mut order: Vec<_> = typed.functions.iter().collect();
@@ -425,7 +424,6 @@ fn shadow_sites<'a>(block: &Block<'a>, sites: &mut Vec<Token<'a>>) {
 
 fn shadow_exit_sites<'a>(exit: &Exit<'a>, sites: &mut Vec<Token<'a>>) {
     match exit {
-        Exit::Cycle(_, body) => shadow_sites(body, sites),
         Exit::Shadow(site, _) => sites.push(*site),
         Exit::If { yes, no, .. } | Exit::When { yes, no, .. } => {
             shadow_sites(yes, sites);
@@ -439,7 +437,7 @@ fn shadow_exit_sites<'a>(exit: &Exit<'a>, sites: &mut Vec<Token<'a>>) {
         }
         Exit::Return(_)
         | Exit::ReturnUnit(_)
-        | Exit::Repeat(_)
+        | Exit::Unreachable(_)
         | Exit::Fallthrough(_)
         | Exit::Break { .. }
         | Exit::Continue { .. } => {}
@@ -1096,7 +1094,6 @@ impl<'a> Module<'a> {
 struct Checker<'a, 'r> {
     typed: &'r typed::TypedProject<'a>,
     inferred_returns: &'r HashMap<usize, native::Bounds>,
-    cycles: &'r HashMap<usize, native::Bounds>,
     loops: &'r HashMap<(usize, usize), crate::council::interval::LoopDomain>,
 }
 impl<'a> Checker<'a, '_> {
@@ -1147,11 +1144,6 @@ impl<'a> Checker<'a, '_> {
                     body,
                     carried,
                 } => {
-                    if carried.is_empty() {
-                        return Err(site.error(
-                            "while requires independent inductive verification of the backedge",
-                        ));
-                    }
                     // Header, body and successor facts are intentionally distinct.
                     // A header symbol never reuses a snapshot's solver name.
                     state.facts.inductive = true;
@@ -1162,6 +1154,20 @@ impl<'a> Checker<'a, '_> {
                         frame.facts.assume(format!("(>= {k} 0)"));
                     }
                     for edge in carried {
+                        let slot = state
+                            .locals
+                            .get(&edge.binding)
+                            .ok_or_else(|| site.error("missing loop state"))?;
+                        if matches!(slot.declaration.ty, Type::Bool) {
+                            for (frame, tag) in [(&mut iteration, "body"), (&mut state, "exit")] {
+                                let symbol = format!("{tag}{}_{}", site.offset, edge.output);
+                                frame.facts.declare(&symbol, "Bool");
+                                frame.locals.get_mut(&edge.binding).unwrap().value =
+                                    Value::Bool(symbol);
+                            }
+                            state.locals.get_mut(&edge.binding).unwrap().version = edge.output;
+                            continue;
+                        }
                         let domains=self.loops.get(&(site.offset,edge.output)).ok_or_else(||site.property("F1105","bounds","while requires independent inductive verification of finite bounds and binding contracts"))?;
                         for (frame, bounds, tag) in [
                             (&mut iteration, domains.iteration, "body"),
@@ -1183,13 +1189,37 @@ impl<'a> Checker<'a, '_> {
                                 solver::smt_int(bounds.lo),
                                 solver::smt_int(bounds.hi)
                             ));
-                            let (_, initial) = binding.value.number(*site)?;
-                            let lo = solver::smt_int(domains.change.lo);
-                            let hi = solver::smt_int(domains.change.hi);
-                            frame.facts.assume(format!("(and (<= (+ {initial} (* {k} {lo})) {name}) (<= {name} (+ {initial} (* {k} {hi}))))"));
+                            if domains.indexed {
+                                let (_, initial) = binding.value.number(*site)?;
+                                let lo = solver::smt_int(domains.change.lo);
+                                let hi = solver::smt_int(domains.change.hi);
+                                frame.facts.assume(format!("(and (<= (+ {initial} (* {k} {lo})) {name}) (<= {name} (+ {initial} (* {k} {hi}))))"));
+                            }
                             binding.value = Value::Num(family, name);
                         }
                         state.locals.get_mut(&edge.binding).unwrap().version = edge.output;
+                    }
+                    for edge in carried {
+                        if let Some((other, total)) = self
+                            .loops
+                            .get(&(site.offset, edge.output))
+                            .and_then(|d| d.partner)
+                        {
+                            let partner = carried
+                                .iter()
+                                .find(|e| e.input == other)
+                                .ok_or_else(|| site.error("missing related input"))?;
+                            for (frame, tag) in [(&mut iteration, "body"), (&mut state, "exit")] {
+                                frame.facts.assume(format!(
+                                    "(= (+ {tag}{}_{} {tag}{}_{}) {})",
+                                    site.offset,
+                                    edge.output,
+                                    site.offset,
+                                    partner.output,
+                                    solver::smt_int(total)
+                                ));
+                            }
+                        }
                     }
                     let Value::Bool(guard) = self.eval(function, condition, &mut iteration)? else {
                         return Err(site.error("invalid loop guard"));
@@ -1284,50 +1314,7 @@ impl<'a> Checker<'a, '_> {
             }
         }
         match &block.exit {
-            End::Cycle {
-                site,
-                body,
-                input,
-                output,
-            } => {
-                let invariant = self.cycles.get(output);
-                if invariant.is_none() && !matches!(input.declaration.ty, Type::Bool) {
-                    return Err(site.error(
-                        "cannot establish bounded inductive invariant for indefinite repetition",
-                    ));
-                }
-                let id = input.declaration.name.offset;
-                state.facts.inductive = true;
-                let symbol = format!("h{}", site.offset);
-                let value = if let Some(bounds) = invariant {
-                    state.facts.declare(&symbol, "Int");
-                    state.facts.assume(format!(
-                        "(and (<= {} {symbol}) (<= {symbol} {}))",
-                        solver::smt_int(bounds.lo),
-                        solver::smt_int(bounds.hi)
-                    ));
-                    Value::Num(
-                        input
-                            .declaration
-                            .ty
-                            .num_family()
-                            .ok_or_else(|| site.error("non-numeric cycle"))?,
-                        symbol,
-                    )
-                } else {
-                    state.facts.declare(&symbol, "Bool");
-                    Value::Bool(symbol)
-                };
-                state
-                    .locals
-                    .get_mut(&id)
-                    .ok_or_else(|| site.error("missing loop state"))?
-                    .value = value;
-                self.block(function, body, state)?
-                    .ok_or_else(|| site.error("missing cycle backedge"))?;
-                Ok(None)
-            }
-            End::Repeat(site) => {
+            End::Unreachable(site) => {
                 if state
                     .locals
                     .values()

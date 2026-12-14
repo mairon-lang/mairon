@@ -92,8 +92,7 @@ fn index<'a, 'r>(
         }
         for exit in exits {
             match exit {
-                End::Cycle { body, .. } => pending.push(body),
-                End::Repeat(_) | End::Fallthrough { .. } => (),
+                End::Unreachable(_) | End::Fallthrough { .. } => (),
                 End::Transfer { versions, .. } => {
                     work.extend(versions.values().copied().map(Dependency::Local))
                 }

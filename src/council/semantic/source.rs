@@ -218,9 +218,6 @@ impl SourceMatch<'_, '_> {
         function: Token<'_>,
     ) -> Result<()> {
         let (yes, no) = match (ir, source) {
-            (End::Cycle { site, body, .. }, Exit::Cycle(expected, source)) if site == expected => {
-                return self.block(body, source, module, function)
-            }
             (
                 End::Return {
                     value,
@@ -228,7 +225,9 @@ impl SourceMatch<'_, '_> {
                 },
                 Exit::ReturnUnit(site),
             ) if value.site == *site && matches!(value.kind, TermKind::Unit) => return Ok(()),
-            (End::Repeat(site), Exit::Repeat(expected)) if site == expected => return Ok(()),
+            (End::Unreachable(site), Exit::Unreachable(expected)) if site == expected => {
+                return Ok(())
+            }
             (
                 End::Transfer {
                     site, leaves: true, ..

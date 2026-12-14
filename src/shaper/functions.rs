@@ -464,52 +464,9 @@ impl Function {
         }
         let mut reaches_resume = false;
         let end = match &b.exit {
-            Exit::Cycle {
-                input,
-                output,
-                invariant,
-                body,
-            } => {
-                let (source, info) = *locals.get(input).ok_or("missing initial cycle value")?;
-                let (ty, domain) = match (info, *invariant) {
-                    (None, None) => (ValueType::Bool, None),
-                    (Some((family, _)), Some(b)) => (
-                        ValueType::Int(IntRep::for_bounds(b).ok_or("cycle width")?),
-                        Some((family, Range::from_bounds(b))),
-                    ),
-                    _ => return Err("invalid cycle input type".into()),
-                };
-                let dest = self.emit(&mut instructions, Op::Copy(source), ty, *invariant);
-                let mut header_locals = locals.clone();
-                header_locals.define(*input, None, (dest, domain));
-                let latch = self.blocks.len();
-                self.blocks.push(BasicBlock {
-                    instructions: Vec::new(),
-                    end: End::Repeat,
-                });
-                let resume = Resume {
-                    inline: true,
-                    target: latch,
-                    copies: Vec::new(),
-                };
-                let (header, continues) = self.region(
-                    body,
-                    &mut header_locals,
-                    ctx,
-                    ret_family,
-                    Some(&resume),
-                    None,
-                )?;
-                if !continues {
-                    return Err("cycle lacks machine continuation".into());
-                }
-                let source = header_locals.get(output).ok_or("missing carried output")?.0;
-                self.blocks[latch].end = End::Backedge(header, vec![(dest, source)], None);
-                End::Enter(header)
-            }
             Exit::Loop {
                 site,
-                changes: _,
+                proof: _,
                 carried,
                 condition,
                 body,
@@ -519,31 +476,43 @@ impl Function {
                 let mut copies = Vec::new();
                 let mut incoming = Vec::new();
                 for edge in carried {
-                    let (source, Some((family, _))) =
-                        *locals.get(&edge.input).ok_or("missing carried input")?
-                    else {
-                        return Err("missing carried type".into());
+                    let (source, info) = *locals.get(&edge.input).ok_or("missing carried input")?;
+                    let (ty, bounds, header_info, exit_info) = if let Some((family, _)) = info {
+                        let d = ctx
+                            .loop_exits
+                            .get(&(*site, edge.output))
+                            .ok_or("missing loop domain")?;
+                        (
+                            ValueType::Int(
+                                IntRep::for_bounds(d.header).ok_or("missing cell width")?,
+                            ),
+                            Some(d.header),
+                            Some((family, Range::from_bounds(d.header))),
+                            Some((family, Range::from_bounds(d.exit))),
+                        )
+                    } else {
+                        (ValueType::Bool, None, None, None)
                     };
-                    let d = ctx
-                        .loop_exits
-                        .get(&(*site, edge.output))
-                        .ok_or("missing loop domain")?;
-                    let ty =
-                        ValueType::Int(IntRep::for_bounds(d.header).ok_or("missing cell width")?);
-                    let dest = self.emit(&mut instructions, Op::Copy(source), ty, Some(d.header));
-                    let value = (dest, Some((family, Range::from_bounds(d.header))));
+                    let dest = self.emit(&mut instructions, Op::Copy(source), ty, bounds);
+                    let value = (dest, header_info);
                     header_locals.define(edge.output, None, value);
-                    header_locals.define(edge.input, Some(edge.output), value);
-                    locals.define(
-                        edge.output,
-                        None,
-                        (dest, Some((family, Range::from_bounds(d.exit)))),
-                    );
+                    if let Some(d) = ctx.loop_exits.get(&(*site, edge.output)) {
+                        header_locals.header(
+                            edge.input,
+                            value,
+                            *site,
+                            Range::from_bounds(d.header),
+                            *d,
+                        );
+                    } else {
+                        header_locals.define(edge.input, Some(edge.output), value);
+                    }
+                    locals.define(edge.output, None, (dest, exit_info));
                     // Stage all incoming values before writing any header cell.
                     let temp = Reg(self.reg_info.len());
                     self.reg_info.push(RegInfo {
                         ty,
-                        bounds: Some(d.header),
+                        bounds,
                         class: Classification::Public,
                     });
                     copies.push((dest, temp));
@@ -558,7 +527,7 @@ impl Function {
                         .get_mut(&edge.input)
                         .ok_or("missing operand")?
                     else {
-                        return Err("invalid cell".into());
+                        continue;
                     };
                     *range = Range::from_bounds(ctx.loop_exits[&(*site, edge.output)].iteration);
                 }
@@ -605,7 +574,7 @@ impl Function {
                 self.blocks[latch].end = End::Backedge(header, copies, None);
                 End::Enter(header)
             }
-            Exit::Repeat => End::Repeat,
+            Exit::Unreachable => End::Repeat,
             Exit::Transfer { leaves, versions } => {
                 let stack = ctx.targets.borrow();
                 let target = stack.last().ok_or("transfer outside loop")?;
@@ -798,6 +767,11 @@ impl Function {
             if let Some((id, op, k)) = narrowed {
                 if let Some((reg, Some((fam, orig_range)))) = arm_locals.get(&id).copied() {
                     let range = orig_range.branch(op, k, taken).unwrap_or(orig_range);
+                    if let Some((other, r)) = arm_locals.complement(id, range) {
+                        if let Some((_, Some((_, prior)))) = arm_locals.get_mut(&other) {
+                            *prior = r;
+                        }
+                    }
                     *arm_locals.get_mut(&id).unwrap() = (reg, Some((fam, range)));
                 }
             }
@@ -903,7 +877,7 @@ impl Functions {
                 }
             }
             let result_rep = match source.result.family() {
-                Some(_) if matches!(source.body.exit, Exit::Cycle { .. } | Exit::Repeat) => None,
+                Some(_) if source.body.cyclic() && !return_bounds.contains_key(&source.id) => None,
                 Some(_) => {
                     let b = *return_bounds
                         .get(&source.id)
@@ -919,7 +893,8 @@ impl Functions {
                 id: source.id,
                 parameters: Parameters::Public(params),
                 result_type: if source.result.family().is_some()
-                    && matches!(source.body.exit, Exit::Cycle { .. } | Exit::Repeat)
+                    && source.body.cyclic()
+                    && !return_bounds.contains_key(&source.id)
                 {
                     ValueType::Never
                 } else {

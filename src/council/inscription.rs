@@ -92,7 +92,7 @@ impl PublicFormat {
             Self::Bindings => [9, 3, 2],
             Self::Continuations => [10, 4, 2],
             Self::Unit => [11, 5, 2],
-            Self::Cycles => [13, 6, 3],
+            Self::Cycles => [14, 7, 4],
         }
     }
 
@@ -566,7 +566,7 @@ pub fn verify(
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
         record["function_correspondence"] = if claim.format == PublicFormat::Cycles {
-            "universal-symbolic-v4"
+            "universal-symbolic-v5"
         } else if matches!(
             claim.format,
             PublicFormat::Continuations | PublicFormat::Unit

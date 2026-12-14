@@ -471,10 +471,10 @@ impl Replay<'_, '_> {
         carried: &[crate::check::native::Carry],
         locals: &mut Locals,
     ) -> Option<Locals> {
-        use crate::check::native::{Exit, Expr};
+        use crate::check::native::Exit;
         let guard = self.ir.native_expr(condition).ok()?;
         let region = self.ir.native_block(body).ok()?;
-        let proof = crate::council::induction::Proof::establish(&guard, &region, carried, &|id| {
+        let resolve = |id| {
             let f = self
                 .ir
                 .functions
@@ -498,28 +498,19 @@ impl Replay<'_, '_> {
                     .collect(),
                 value,
             ))
-        })?;
-        let initial = locals.get(&proof.driver)?.range;
-        let limit = match proof.limit {
-            Expr::Local(id) => locals.get(id)?.range,
-            Expr::Constant(n) => Range::literal(*n),
-            _ => return None,
         };
-        let active = proof
-            .active(initial, limit, locals.get(&proof.driver)?.family)?
-            .1;
-        let changes = crate::check::discovery::changes(&proof, active)?;
-        let domains = proof.domains(initial, limit, &changes, |id| {
-            locals.get(&id).map(|w| (w.range, w.family))
-        })?;
-        self.coverage.evidence.changes.insert(site, changes);
+        let lookup = |id| locals.get(&id).map(|w| (w.range, w.family));
+        let proof = crate::check::discovery::propose(&guard, &region, carried, lookup, &resolve)?;
+        let domains =
+            crate::council::induction::verify(&guard, &region, carried, &proof, lookup, &resolve)?;
+        self.coverage.evidence.0.insert(site, proof);
         let mut invariant = locals.clone();
         for (u, d) in domains {
             let word = *locals.get(&u.input)?;
             self.coverage.loops.insert((site, u.output), d);
             let current = Word::ranged(word.family, Range::from_bounds(d.iteration))
                 .with_origin(Origin::Header(site, u.output));
-            invariant.header(u.input, current, site, word.range, d.change);
+            invariant.header(u.input, current, site, word.range, d);
             locals.define(
                 u.output,
                 None,
@@ -560,6 +551,7 @@ impl Replay<'_, '_> {
                     if let Some(mut invariant) =
                         self.induction(site.offset, condition, body, carried, locals)
                     {
+                        self.guard(condition, c, &invariant);
                         self.block(body, c, &mut invariant, ret_range);
                     } else {
                         self.coverage.unproved_binding.get_or_insert_with(|| {
@@ -665,53 +657,7 @@ impl Replay<'_, '_> {
             }
         }
         match &body.exit {
-            End::Cycle {
-                site,
-                body,
-                input,
-                output,
-            } => {
-                let candidate = locals.get(&input.version).and_then(|w| {
-                    let region = self.ir.native_block(body).ok()?;
-                    crate::check::discovery::interval(&region, input.version, *output, w.range)
-                });
-                if let Some(b) = candidate {
-                    self.coverage.evidence.cycles.insert(*output, b);
-                }
-                let invariant = &candidate;
-                let mut header = locals.clone();
-                let initialized = match (invariant, locals.get(&input.version)) {
-                    (None, None) => matches!(input.declaration.ty, Type::Bool),
-                    (Some(b), Some(word)) => {
-                        let r = Range::from_bounds(*b);
-                        header.define(input.version, None, Word::ranged(word.family, r));
-                        r.fits_native()
-                            && r.join(word.range) == r
-                            && (word.family != NumFamily::Natural || r.0 >= 0)
-                    }
-                    _ => false,
-                };
-                let valid = initialized
-                    && self.block(body, c, &mut header, ret_range)
-                    && match (invariant, header.get(output)) {
-                        (None, None) => true,
-                        (Some(b), Some(w)) => {
-                            Range::from_bounds(*b).join(w.range) == Range::from_bounds(*b)
-                        }
-                        _ => false,
-                    };
-                if !valid {
-                    self.coverage.unproved_binding.get_or_insert_with(|| {
-                        site.property(
-                            "F1105",
-                            "bounds",
-                            "cycle initialization or backedge escapes its inductive domain",
-                        )
-                    });
-                }
-                return false;
-            }
-            End::Repeat(_) | End::Transfer { .. } => return false,
+            End::Unreachable(_) | End::Transfer { .. } => return false,
             End::Fallthrough { .. } => return true,
             End::Return { value, trusted } => {
                 let word = self.term(value, c, locals);
@@ -771,6 +717,11 @@ impl Replay<'_, '_> {
                     .range
                     .branch(op, k, outcome)
                     .unwrap_or(original.range);
+                if let Some((other, r)) = locals.complement(id, range) {
+                    if let Some(w) = locals.get_mut(&other) {
+                        w.range = r;
+                    }
+                }
                 let residue = range.singleton().map_or(original.residue, Residue::literal);
                 let comparison = if outcome { op } else { op.negated() };
                 let excluded = if comparison == Comparison::Unequal {

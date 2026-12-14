@@ -621,6 +621,15 @@ impl Stack {
         self.0.insert(offset, (width, value));
     }
 
+    // Boolean literals arrive from the decoder as integer immediates.
+    // Require the very same interned expression and exact cell width.
+    fn agrees(&self, offset: u32, expected: (Width, SymVal)) -> bool {
+        let (width, value) = expected;
+        let actual = self.load(offset, width);
+        actual == Some(value)
+            || matches!((value,actual),(SymVal::Bool(a),Some(SymVal::Int(b))) if a==b)
+    }
+
     fn load(&self, offset: u32, width: Width) -> Option<SymVal> {
         self.0
             .get(&offset)
@@ -648,6 +657,7 @@ struct Incoming {
 }
 
 struct LoopTarget {
+    partners: HashMap<usize, (usize, i128)>,
     header: usize,
     after: usize,
     stable: Stack,
@@ -1351,74 +1361,11 @@ impl<'a> FunctionVerifier<'a> {
             input.env.insert(*id, value);
         }
         match &block.exit {
-            Exit::Cycle {
-                input: initial,
-                output,
-                invariant,
-                body,
-            } => {
-                let StepEvent::Jump(header) =
-                    self.step_until_event(input.pc, &mut input.state, &mut input.bounds, true)?
-                else {
-                    return Err("missing cycle entry".into());
-                };
-                self.complete_segment()?;
-                let &(offset, width) = self.stores.last().ok_or("missing carried store")?;
-                let incoming = input
-                    .env
-                    .get(initial)
-                    .and_then(|v| v.id())
-                    .ok_or("missing cyclic input")?;
-                if !self.matches_carried_cell(input.state.stack.load(offset, width), incoming) {
-                    return Err("wrong cycle initialization".into());
-                }
-                let symbol = self.arena.intern(SymExpr::Header(*output, *output));
-                let value = if let Some(b) = invariant {
-                    if !bounds_fit_width(*b, width) {
-                        return Err("cycle cell too narrow".into());
-                    }
-                    input.bounds.insert(symbol, *b);
-                    SymVal::Int(symbol)
-                } else {
-                    SymVal::Bool(symbol)
-                };
-                input.state.regs.clear();
-                input.state.stack.store(offset, width, value);
-                input.env.insert(*initial, value);
-                input.pc = header;
-                let stable = input.state.stack.clone();
-                let edges = self.verify_block(body, input)?;
-                if edges.is_empty() {
-                    return Err("cycle requires a continuing edge".into());
-                }
-                for mut edge in edges {
-                    let StepEvent::Backedge(target) =
-                        self.step_until_event(edge.pc, &mut edge.state, &mut edge.bounds, true)?
-                    else {
-                        return Err("missing cyclic backedge".into());
-                    };
-                    self.complete_segment()?;
-                    let stored = edge.state.stack.load(offset, width);
-                    if target != header
-                        || !edge
-                            .env
-                            .get(output)
-                            .and_then(|v| v.id())
-                            .is_some_and(|id| self.matches_carried_cell(stored, id))
-                        || stable.0.iter().any(|(at, cell)| {
-                            *at != offset && edge.state.stack.0.get(at) != Some(cell)
-                        })
-                    {
-                        return Err("cycle fails to restore the inductive frame".into());
-                    }
-                }
-                Ok(Vec::new())
-            }
             Exit::Loop { next, .. } => {
                 let exit = self.verify_loop(&block.exit, input)?;
                 self.verify_block(next, exit)
             }
-            Exit::Repeat => {
+            Exit::Unreachable => {
                 let StepEvent::Repeat =
                     self.step_until_event(input.pc, &mut input.state, &mut input.bounds, false)?
                 else {
@@ -1457,7 +1404,7 @@ impl<'a> FunctionVerifier<'a> {
                 if expected
                     .0
                     .iter()
-                    .any(|(at, v)| input.state.stack.0.get(at) != Some(v))
+                    .any(|(at, v)| !input.state.stack.agrees(*at, *v))
                 {
                     return Err("invalid transfer state".into());
                 }
@@ -1584,22 +1531,31 @@ impl<'a> FunctionVerifier<'a> {
                 .get(&u.input)
                 .and_then(|v| v.id())
                 .ok_or("missing loop input")?;
-            let bounds = self
-                .loop_exits
-                .get(&(*site, u.output))
-                .ok_or("missing inductive domain")?
-                .header;
             if !distinct.insert(offset)
                 || !self.matches_carried_cell(input.state.stack.load(offset, width), initial)
-                || !bounds_fit_width(bounds, width)
             {
-                return Err("native loop initialization or cell width mismatch".into());
+                return Err("native loop initialization mismatch".into());
             }
             let id = self.arena.intern(SymExpr::Header(*site, u.output));
-            input.bounds.insert(id, bounds);
-            input.env.insert(u.input, SymVal::Int(id));
-            input.env.insert(u.output, SymVal::Int(id));
-            input.state.stack.store(offset, width, SymVal::Int(id));
+            let value = match input.env[&u.input] {
+                SymVal::Bool(_) => SymVal::Bool(id),
+                SymVal::Int(_) => {
+                    let bounds = self
+                        .loop_exits
+                        .get(&(*site, u.output))
+                        .ok_or("missing inductive domain")?
+                        .header;
+                    if !bounds_fit_width(bounds, width) {
+                        return Err("loop cell too narrow".into());
+                    }
+                    input.bounds.insert(id, bounds);
+                    SymVal::Int(id)
+                }
+                _ => return Err("unsupported carried type".into()),
+            };
+            input.env.insert(u.input, value);
+            input.env.insert(u.output, value);
+            input.state.stack.store(offset, width, value);
         }
         let stable = input.state.stack.clone();
         let guard = self.arena.eval_semantic(
@@ -1617,7 +1573,7 @@ impl<'a> FunctionVerifier<'a> {
         else {
             return Err("expected native loop guard".into());
         };
-        if guard != cond {
+        if guard.id().is_none() || guard.id() != cond.id() {
             return Err("native loop guard mismatch".into());
         }
         self.complete_segment()?;
@@ -1630,12 +1586,22 @@ impl<'a> FunctionVerifier<'a> {
             bounds: input.bounds.clone(),
         };
         for u in carried {
-            let id = start.env[&u.input].id().ok_or("missing header symbol")?;
+            let SymVal::Int(id) = start.env[&u.input] else {
+                continue;
+            };
             start
                 .bounds
                 .insert(id, self.loop_exits[&(*site, u.output)].iteration);
         }
+        let partners = carried
+            .iter()
+            .filter_map(|u| {
+                let (other, total) = self.loop_exits.get(&(*site, u.output))?.partner?;
+                Some((start.env[&u.input].id()?, (start.env[&other].id()?, total)))
+            })
+            .collect();
         self.targets.push(LoopTarget {
+            partners,
             header,
             after: no_pc,
             stable: stable.clone(),
@@ -1651,7 +1617,7 @@ impl<'a> FunctionVerifier<'a> {
             if stable
                 .0
                 .iter()
-                .any(|(at, v)| input.state.stack.0.get(at) != Some(v))
+                .any(|(at, v)| !input.state.stack.agrees(*at, *v))
             {
                 return Err("break disagrees with guard exit".into());
             }
@@ -1667,12 +1633,8 @@ impl<'a> FunctionVerifier<'a> {
                 let value = *edge.env.get(&u.output).ok_or("missing edge output")?;
                 expected.store(offset, width, value);
             }
-            let check = |state: &MachState| {
-                expected
-                    .0
-                    .iter()
-                    .all(|(at, v)| state.stack.0.get(at) == Some(v))
-            };
+            let check =
+                |state: &MachState| expected.0.iter().all(|(at, v)| state.stack.agrees(*at, *v));
             let pc = edge.pc;
             let StepEvent::Backedge(target) =
                 self.step_until_event(pc, &mut edge.state, &mut edge.bounds, true)?
@@ -1685,7 +1647,9 @@ impl<'a> FunctionVerifier<'a> {
             }
         }
         for u in carried {
-            let id = input.env[&u.output].id().ok_or("missing carried value")?;
+            let SymVal::Int(id) = input.env[&u.output] else {
+                continue;
+            };
             input
                 .bounds
                 .insert(id, self.loop_exits[&(*site, u.output)].exit);
@@ -1770,6 +1734,16 @@ impl<'a> FunctionVerifier<'a> {
                             Range::from_bounds(*bound).branch(operation, limit, index == 0)
                         {
                             *bound = range.bounds();
+                            if let Some(&(other, total)) = self
+                                .targets
+                                .iter()
+                                .rev()
+                                .find_map(|t| t.partners.get(symbol))
+                            {
+                                let lo = total.checked_sub(range.1).ok_or("sum overflow")?;
+                                let hi = total.checked_sub(range.0).ok_or("sum overflow")?;
+                                bounds.insert(other, Range(lo, hi).bounds());
+                            }
                         }
                     }
                 }
@@ -1853,7 +1827,8 @@ pub(crate) fn verify_module(
             }
         }
         match (func.result.family(), layout.return_rep) {
-            (Some(_), None) if matches!(func.body.exit, Exit::Cycle { .. } | Exit::Repeat) => (),
+            (Some(_), None)
+                if func.body.cyclic() && !program.return_bounds().contains_key(&func.id) => {}
             (Some(_), Some(rep)) => {
                 let b = *program
                     .return_bounds()
@@ -2173,7 +2148,10 @@ mod tests {
                 bindings: vec![(2, Expr::Constant(999)), (3, Expr::Constant(0))],
                 transitions: [(2, declaration), (3, declaration)].into(),
                 exit: Exit::Loop {
-                    changes: vec![Bounds::singleton(-1), Bounds::singleton(1)],
+                    proof: crate::check::native::Certificate::Indexed(vec![
+                        Bounds::singleton(-1),
+                        Bounds::singleton(1),
+                    ]),
                     site: 100,
                     carried: vec![
                         crate::check::native::Carry {
@@ -2237,7 +2215,7 @@ mod tests {
             ) = serde_json::from_slice(&subject).unwrap();
             let Exit::Loop {
                 body,
-                changes,
+                proof: crate::check::native::Certificate::Indexed(changes),
                 carried,
                 ..
             } = &mut functions[0].body.exit

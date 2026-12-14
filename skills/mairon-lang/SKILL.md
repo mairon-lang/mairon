@@ -27,7 +27,7 @@ function main() -> natural {
 
 Use `set` with available mutable public whole numbers or Booleans. Each branch has its own state and lexical scope. Forge checks the state from each continuing arm before subsequent statements. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
 
-Use a strict `while` guard on a counter moving toward a literal or immutable bound. The counter needs consistent net progress on each repeating path. You can compose assignments, keep snapshots and update other values by different amounts on different paths. Forge infers how the counters change together. You do not write an invariant.
+Use a public Boolean as the `while` guard. For a counted loop, use a strict comparison with a literal or fixed bound and consistent net progress on each repeating path. You can compose assignments, keep snapshots and update other values by different amounts on different paths. Forge infers how the counters change together. You do not write an invariant.
 
 ```mairon
 type Amount = natural where itself <= 1000
@@ -43,7 +43,7 @@ function process(total: Amount) -> natural {
 }
 ```
 
-Use `continue` to retest the nearest guard, `break` to leave the loop and `return` to leave the function. Some nested loops can update outer state. Pure loop-free helpers can contribute to updates. A terminal `while true` supports identity, Boolean toggles and some bounded numerical cycles. A non-returning entry has no output result. See the [grammar](references/grammar.md) for limits.
+Use `continue` to retest the nearest guard, `break` to leave the loop and `return` to leave the function. Some nested loops can update outer state. Pure loop-free helpers can contribute to updates. Loops can also carry several Booleans or bounded numbers without a counter. Forge can infer that two values keep the same sum across opposite updates and simultaneous resets. A final `while true` can run indefinitely. A non-returning entry has no output result. See the [grammar](references/grammar.md) for limits.
 
 Wrap a public `natural`, `integer`, or `bool` with `Unseen(value)`. A comparison with either operand protected yields `Unseen<bool>`. Keep the result protected. Passing, binding, or returning a secret moves it. Keep secret values out of guards and public calculations. `UnseenSource<T>` requires a named `natural` refinement admitting the complete `0..=65535` domain with no excluded values, and `UnseenSource.read(input)` preserves that domain in the resulting `Unseen<T>`.
 

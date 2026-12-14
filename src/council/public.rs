@@ -228,25 +228,18 @@ pub(super) fn loop_evidence(bytes: &[u8]) -> Result<crate::check::native::Eviden
     let mut pending: Vec<_> = functions.iter().map(|f| &f.body.exit).collect();
     while let Some(exit) = pending.pop() {
         match exit {
-            Exit::Cycle {
-                output,
-                invariant: Some(b),
-                ..
-            } => {
-                result.cycles.insert(*output, *b);
-            }
             Exit::Join { branch, next, .. } => {
                 pending.push(branch);
                 pending.push(&next.exit);
             }
             Exit::Loop {
                 site,
-                changes,
+                proof,
                 body,
                 next,
                 ..
             } => {
-                result.changes.insert(*site, changes.clone());
+                result.0.insert(*site, proof.clone());
                 pending.push(&body.exit);
                 pending.push(&next.exit);
             }
@@ -424,7 +417,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     };
     let mut hash = Sha256::new();
     hash.update(if functions.iter().any(|f| f.body.cyclic()) {
-        b"mairon-semantic-program-v6"
+        b"mairon-semantic-program-v7"
     } else if crate::check::native::uses_unit(&functions) {
         b"mairon-semantic-program-v4"
     } else if functions.iter().any(|f| f.body.has_continuations()) {
@@ -675,20 +668,20 @@ impl Structure<'_, '_> {
         match &b.exit {
             Exit::Loop {
                 site,
-                changes,
+                proof: _,
                 carried,
                 condition,
                 body,
                 next,
             } => {
-                if changes.len() != carried.len() || !self.declarations.insert(*site) {
+                if !self.declarations.insert(*site) {
                     return Err("duplicate loop header".into());
                 }
+                let before = self.calls.len();
                 if check_expr(condition, locals, self.table, self.calls, None)? != Scalar::Bool {
                     return Err("invalid loop guard".into());
                 }
                 let mut after = locals.clone();
-                let before = self.calls.len();
                 self.targets.push(
                     locals
                         .iter()
@@ -729,40 +722,19 @@ impl Structure<'_, '_> {
                     locals.remove(&edge.input);
                     locals.insert(edge.output, after[&edge.output]);
                 }
+                if matches!(next.exit, Exit::Unreachable) {
+                    if !matches!(condition, Expr::Bool(true))
+                        || !body.exit.only_backedges(true)
+                        || !next.bindings.is_empty()
+                        || !next.transitions.is_empty()
+                    {
+                        return Err("unjustified unreachable loop successor".into());
+                    }
+                    return Ok(false);
+                }
                 return self.block(next, locals);
             }
-            Exit::Cycle {
-                input,
-                output,
-                invariant,
-                body,
-            } => {
-                let carried = locals
-                    .get(input)
-                    .and_then(|v| v.writable_binding)
-                    .ok_or("missing writable cycle input")?;
-                if !body.exit.all_resume()
-                    || locals[input].ty.family().is_some() != invariant.is_some()
-                {
-                    return Err("invalid cycle guard or continuation".into());
-                }
-                let before = self.calls.len();
-                let mut after = locals.clone();
-                if !self.block(body, &mut after)?
-                    || !after
-                        .get(output)
-                        .is_some_and(|v| v.writable_binding == Some(carried))
-                    || locals
-                        .keys()
-                        .any(|id| id != input && !after.contains_key(id))
-                {
-                    return Err("invalid cycle edge mapping".into());
-                }
-                self.repeated_calls
-                    .extend(self.calls[before..].iter().map(|&(id, _)| id));
-                return Ok(false);
-            }
-            Exit::Repeat => return Ok(false),
+            Exit::Unreachable => return Err("unjustified unreachable exit".into()),
             Exit::Transfer { versions, .. } => {
                 let target = self.targets.last().ok_or("transfer outside loop")?;
                 let mut current: Vec<_> = locals
@@ -1050,8 +1022,43 @@ fn run_expr(
     })
 }
 enum Outcome {
+    Transfer(bool, Vec<(usize, usize)>),
     Return(Value),
     Resume,
+}
+/// A checked interval may exclude every false guard state even when the
+/// guard operands change. This proves no progress property on its own.
+fn forces_guard(
+    expr: &Expr,
+    carried: &[crate::check::native::Carry],
+    intervals: &[Option<Bounds>],
+) -> bool {
+    let Expr::Compare(op, l, r) = expr else {
+        return false;
+    };
+    let (id, comparison, bound) = match (&**l, &**r) {
+        (Expr::Local(id), Expr::Constant(k)) => (*id, *op, *k),
+        (Expr::Constant(k), Expr::Local(id)) => (*id, op.swapped(), *k),
+        _ => return false,
+    };
+    carried.iter().zip(intervals).any(|(u, claim)| {
+        u.input == id
+            && claim.is_some_and(|b| {
+                let r = super::interval::Range::from_bounds(b);
+                r.branch(comparison, bound, true) == Some(r)
+                    && r.branch(comparison, bound, false).is_none()
+            })
+    })
+}
+
+fn stable(expr: &Expr, carried: &[crate::check::native::Carry]) -> bool {
+    match expr {
+        Expr::Local(id) => !carried.iter().any(|u| u.input == *id),
+        Expr::Bool(_) | Expr::Constant(_) | Expr::Unit => true,
+        Expr::Negate(x) => stable(x, carried),
+        Expr::Binary(_, x, y) | Expr::Compare(_, x, y) => stable(x, carried) && stable(y, carried),
+        Expr::Call(..) => false,
+    }
 }
 fn run_block(
     mut b: &Block,
@@ -1087,9 +1094,63 @@ fn run_block(
                 next,
                 ..
             } => {
-                let Exit::Loop { carried, .. } = &b.exit else {
+                let Exit::Loop { carried, proof, .. } = &b.exit else {
                     unreachable!()
                 };
+                if let crate::check::native::Certificate::Inductive { intervals, .. } = proof {
+                    // The safety rule is independent of the closed entry claim.
+                    // A stable guard and total backedges prove non-return.
+                    // Otherwise a single symbolic edge may prove immediate exit.
+                    if run_expr(condition, locals, table, obligations, steps, depth + 1)?
+                        .boolean()?
+                    {
+                        if (stable(condition, carried)
+                            || forces_guard(condition, carried, intervals))
+                            && body.exit.only_backedges(false)
+                        {
+                            return Err(Stop::Diverges);
+                        }
+                        let mut edge = locals.clone();
+                        let (leaves, versions) = match run_block(
+                            body,
+                            function,
+                            &mut edge,
+                            table,
+                            obligations,
+                            steps,
+                            depth + 1,
+                        )? {
+                            outcome @ Outcome::Return(_) => return Ok(outcome),
+                            Outcome::Transfer(leaves, v) => (leaves, Some(v)),
+                            Outcome::Resume => (false, None),
+                        };
+                        for u in carried {
+                            let version = if let Some(v) = &versions {
+                                v[v.binary_search_by_key(&u.binding, |p| p.0)
+                                    .map_err(|_| "missing edge version")?]
+                                .1
+                            } else {
+                                u.output
+                            };
+                            let value = *edge.get(&version).ok_or("missing successor")?;
+                            locals.insert(u.input, value);
+                            locals.insert(u.output, value);
+                        }
+                        if !leaves
+                            && run_expr(condition, locals, table, obligations, steps, depth + 1)?
+                                .boolean()?
+                        {
+                            return Err("insufficient progress or exact exit evidence".into());
+                        }
+                    } else {
+                        for u in carried {
+                            let v = *locals.get(&u.input).ok_or("missing input")?;
+                            locals.insert(u.output, v);
+                        }
+                    }
+                    b = next;
+                    continue;
+                }
                 let t = super::induction::Proof::establish(condition, body, carried, &|id| {
                     callee(table, id)
                 })
@@ -1118,8 +1179,10 @@ fn run_block(
                 }
                 next
             }
-            Exit::Cycle { .. } | Exit::Repeat => return Err(Stop::Diverges),
-            Exit::Transfer { .. } => return Err("unexpected top-level transfer".into()),
+            Exit::Unreachable => return Err("reached impossible successor".into()),
+            Exit::Transfer { leaves, versions } => {
+                return Ok(Outcome::Transfer(*leaves, versions.clone()))
+            }
             Exit::Resume => return Ok(Outcome::Resume),
             Exit::Join {
                 branch,
