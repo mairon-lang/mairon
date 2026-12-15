@@ -1,7 +1,14 @@
 # Grammar accepted by the prototype
 
 ```ebnf
-file        = { "import" name | refinement | resource | function } ;
+file        = { "import" name | refinement | resource | function | composite } ;
+composite   = "bundle" name fields [ "where" relation { "&&" relation } ]
+            | "either" name "{" alternative { alternative } "}" ;
+fields      = "{" { name ":" name } "}" ;
+alternative = name [ fields ] ;
+relation    = field_sum relop field_sum ;
+field_sum   = (* arithmetic using itself.field paths and whole numbers *) ;
+constructor = name [ "." name ] "{" name ":" expr { name ":" expr } "}" ;
 resource    = "linear" "resource" name ;
 refinement  = "type" name "=" ( "natural" | "integer" ) "where" comparison { "&&" comparison } ;
 comparison  = "itself" relop signed_num ;
@@ -12,21 +19,25 @@ function    = [ "export" ] "function" name "(" [ parameter { "," parameter } ] "
 block       = "{" { statement } [ "break" | "continue" | "return" [ expr ] | "shadow" "{" "return" expr "}" ] "}" ;
 statement   = "bind" name [ ":" scalar_type ] "to" expr
             | "start" name [ ":" scalar_type ] "at" expr
-            | "set" name "to" expr | "Disk" "." "close" "(" name ")"
+            | "set" name { "." name } "to" expr | "Disk" "." "close" "(" name ")"
             | conditional | "while" expr block ;
-conditional = "if" expr block [ "else" block ]
+conditional = "if" expr { "&&" expr } block [ "else" (block | conditional) ]
             | "if" "bind" name "to" "Disk" "." "open" "(" name ")" block "else" block ;
 relop       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
 expr        = sum { relop sum } ;
 sum         = product { ( "+" | "-" ) product } ;
 product     = unary { ( "*" | "/" | "%" ) unary } ;
-unary       = "-" unary | primary ;
+unary       = "-" unary | (primary | constructor) { "." name } ;
 primary     = "true" | "false" | number | name | [ name "." ] name "(" [ expr { "," expr } ] ")"
               | "(" expr ")" | ( "show" | "lend" ) name ;
 parameter   = name ":" [ "show" | "lend" ] type_name ;
 type_name   = name | "Unseen" "<" type_name ">" | "UnseenSource" "<" name ">" ;
 scalar_type = "natural" | "integer" | "bool" | name ;
 ```
+
+Composite declarations currently select a single-module, effect-free subset. In that subset a binding annotation may also name a local composite. Use public numbers, Booleans, unit or finite nested composites. Declare one or more alternatives. Write `Light.Red` for a payloadless value. In `x == T.A`, the right side designates the alternative, including when it requires fields. Compare two values of the same declaration for full equality. A returning arm can exclude a variant from a later continuation. In this subset `else if` and short-circuit `&&` are available in conditionals.
+
+Use named, nonempty initializers for bundles and payloads. Fields may appear in any order. Keep the two sides of a bundle predicate in the same numerical family and use `==`, `<`, `<=`, `>` or `>=`. Inputs need finite scalar domains. Use a common return expression or a terminal conditional for functions returning composites. Calls requiring early transfers, loop guards requiring temporaries and unsupported relational proofs can fail verification. Composite entries, imports, effects, resources and protected fields are unsupported in this subset.
 
 `Disk.open` requires a shared `FileRead` parameter bound to the target file. A path literal cannot authorize access. The success arm binds an owned built-in `FileHandle`. `Disk.close` consumes an owned `FileHandle`. Both require the `Disk` capability.
 
@@ -38,7 +49,7 @@ Continuing arms of a public Boolean conditional reach the following statement. A
 
 Use `while condition { ... }` with a public Boolean. `break` and `continue` target the nearest loop. `return` leaves the function. For counted repetition, use a strict `<` or `>` comparison between a changing counter and a literal or fixed bound, in either order. Every repeating path needs the same nonzero net counter step toward the bound. Check intermediate values and possible overshoot against the binding type.
 
-Forge composes updates through snapshots, local bindings, simple pure calls and joined branches. It can bound other values that change by a constant or a linear expression in the counter on each path. Use literal thresholds on the counter for conditional updates and transfers. Some nested loops with fixed bounds can update outer state. Iteration-local calls need a loop-free call tree. Unproved edges fail verification.
+Forge composes updates through snapshots, local bindings, simple pure calls and joined branches. It can bound other values that change by a constant or a linear expression in the counter on each path. Use literal thresholds on the counter for conditional updates and transfers. A literal guard on a carried field can narrow the range inside the body even when a different field changes alternatives. Some nested loops with fixed bounds can update outer state. Iteration-local calls need a loop-free call tree. Unproved edges fail verification.
 
 The same syntax supports loops with no counter. Forge can check several changing Booleans, stable numerical intervals and some conserved sums. For example, start `x` at 0 and `y` at 100. Inside `while true`, use `if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 }`. Both values stay between 0 and 100. The sum at each header is 100.
 

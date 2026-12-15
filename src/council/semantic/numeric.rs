@@ -649,11 +649,12 @@ impl Replay<'_, '_> {
                 }
             }
             if let Some(word) = word {
-                let source = match value.kind {
-                    TermKind::Read(local) => Some(local.version),
-                    _ => None,
-                };
-                locals.define(id, source, word.with_origin(Origin::Local(id)));
+                let word = word.with_origin(Origin::Local(id));
+                if let Ok(e) = self.ir.native_expr(value) {
+                    locals.computed(id, &e, word)
+                } else {
+                    locals.define(id, None, word)
+                }
             }
         }
         match &body.exit {

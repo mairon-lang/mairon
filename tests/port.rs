@@ -4500,3 +4500,295 @@ fn mr036_unseen_source_complete_domain_and_preservation() {
         );
     }
 }
+
+#[test]
+fn cl04_rejects_invalid_structure_and_stale_variants() {
+    for (source,reason) in [
+        ("bundle A{x:natural} bundle B{x:natural} function f()->A{return B{x:0}}","nominal"),
+        ("bundle A{x:natural y:natural} function f()->A{return A{x:1}}","missing"),
+        ("bundle A{x:natural} function f()->A{return A{x:1 x:2}}","duplicate"),
+        ("bundle A{x:natural} function f()->A{return A{y:1}}","unknown"),
+        ("bundle A{x:A}","recursive"),
+        ("bundle A{x:B} either B{Y{z:A}}","recursive"),
+        ("bundle A{x:FileHandle}","copyable"),
+        ("linear resource Socket bundle A{x:Socket}","pure module"),
+        ("bundle A{x:Unseen<bool>}","identifier"),
+        ("bundle A{x:bool} function f()->bool{bind a to A{x:Unseen(true)} return a.x}","unknown"),
+        ("either T{A B} either U{A B} function f(t:T)->bool{return t==U.A}","unrelated"),
+        ("either T{A B} function f(t:T)->bool{return t==T.Z}","unknown alternative"),
+        ("either T{A B{x:natural}} function f()->T{return T.B}","missing"),
+        ("either T{A B{x:natural}} function f(t:T)->natural{return t.x}","established alternative"),
+        ("either T{A B{x:natural}} function f()->natural{start t at T.B{x:2} if t==T.B{set t to T.A return t.x} return 0}","inactive"),
+        ("either T{A B} function f(t:T)->natural{if t==T.A{return 1}}","fallthrough"),
+        ("bundle A{x:natural} function f(a:A)->natural{return a.x}","finite"),
+        ("bundle A{x:natural} function main()->A{return A{x:1}}","entry"),
+        ("type N=natural where itself<=4 bundle A{x:N} function f()->A{return A{x:5}}","5"),
+        ("bundle A{x:integer y:integer}where itself.x<=itself.y function f()->A{return A{x:5 y:-1}}","contract"),
+        ("bundle A{x:natural y:natural}where itself.x+itself.y==100 function f()->A{start a at A{x:100 y:0} set a.x to 90 return a}","100"),
+        ("bundle A{x:natural} function f()->A{bind a to A{x:2} set a.x to 0 return a}","immutable"),
+    ] {forge("check",source,Some(reason))}
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl04_native_values_and_structural_replay() {
+    use sha2::{Digest, Sha256};
+    let mut cases=vec![
+(r#"bundle Allocation { available:natural allocated:natural } where itself.available + itself.allocated == 100
+function main()->natural{start a at Allocation{allocated:0 available:100} bind prev to a set a to Allocation{available:a.available-10 allocated:a.allocated+10} return prev.available+a.allocated}"#.to_owned(),110),
+(r#"type Size = natural where itself <= 100
+either Shape {Square{side:Size} Rectangle{width:Size height:Size}}
+function area(s:Shape)->natural{if s==Shape.Square {return s.side*s.side} else if s==Shape.Rectangle {return s.width*s.height}}
+function main()->natural{bind r to Shape.Rectangle{height:5 width:10} return area(r)}"#.to_owned(),50),
+(r#"bundle Pair {x:natural y:natural}
+function main()->natural{start p at Pair{x:10 y:0} while p.x>0 { set p.x to p.x-1 set p.y to p.y+1 } return p.y}"#.to_owned(),10),
+(r#"type Coord = integer where itself>=-1000 && itself<=1000
+bundle Point{x:Coord y:Coord}
+function origin()->Point{return Point{x:0 y:0}}
+function horizontal(p:Point)->integer{return p.x}
+function main()->integer{start p at origin() set p.x to -42 return horizontal(p)}"#.to_owned(),-42),
+(r#"either Mode{ A B C D E }
+bundle Data {m:Mode enabled:bool}
+function main()->natural{start d at Data{m:Mode.A enabled:true} bind old to d set d.m to Mode.D if d == old { return 7 } return 42}"#.to_owned(),42),
+(r#"either T { A B{v:natural} } function main()->natural{start x at T.A set x to T.B{v:12} if x==T.B && x.v>10 {return x.v} return 0}"#.to_owned(),12),
+    (r#"type N=natural where itself<=30
+    bundle Point {x:N y:N}
+    either T {Absent Present {p:Point}}
+    bundle Box {item:T flag:bool done:unit}
+    function finish()->unit{return}
+    function make(p:Point)->T{return T.Present{p:p}}
+    function read(t:T)->natural{if t==T.Absent{return 0} return t.p.x}
+    function main()->natural{
+        start b at Box{done:finish() flag:true item:make(Point{y:3 x:12})}
+        bind before to b
+        if b.flag {set b.item.p.x to 14}
+        if b==before{return 0}
+        return read(b.item)+read(before.item)
+    }"#.to_owned(),26),
+    ("bundle C{i:natural n:natural} function main()->natural{start c at C{i:0 n:0} while c.i<3{start j at 0 while j<2{set c.n to c.n+3 set j to j+1} set c.i to c.i+1} return c.n}".to_owned(),18),
+    (r#"bundle Allocation { available:natural allocated:natural } where itself.available + itself.allocated == 100
+function main()->natural{start a at Allocation{allocated:0 available:100} while a.available>0 {set a to Allocation{available:a.available-1 allocated:a.allocated+1}} return a.allocated}"#.to_owned(),100),
+    (r#"type N=natural where itself<=100 bundle P {x:N y:N}where itself.x+itself.y==100
+function swap(p:P)->P {return P{x:p.y y:p.x}} function main()->natural{bind p to swap(P{x:30 y:70}) return p.x}"#.to_owned(),70),
+    (r#"type N=natural where itself<=100 either T{None Some{x:N}} function f(t:T)->natural{if t==T.Some && t.x>0{return 10/t.x} return 0} function main()->natural{return f(T.None)}"#.to_owned(),0),
+    (r#"either T {A B C} function f(t:T)->natural{if t==T.A{return 1} if t==T.B{return 2} if t==T.C{return 3}} function main()->natural{return f(T.C)}"#.to_owned(),3),
+    (r#"type Positive=natural where itself>=1 && itself<=20
+    either Measurement{Missing Reading{n:Positive}}
+    function read(m:Measurement)->natural{if m==Measurement.Missing{return 0}return m.n}
+    function main()->natural{return read(Measurement.Missing)}"#.to_owned(),0),
+    ("either T{A B} function main()->natural{bind t to T.A if t==T.A{return 10} return 0}".to_owned(),10),
+    ("bundle P{x:natural y:natural} function main()->natural{start p at P{x:5 y:8}set p to P{x:p.y y:p.x}return p.x*10+p.y}".to_owned(),85),
+    (r#"either Flag {Red Green} bundle C{light:Flag step:natural}function main()->natural{start c at C{light:Flag.Red step:0}while c.step<6{set c.step to c.step+1 if c.light==Flag.Red{set c.light to Flag.Green}else{set c.light to Flag.Red}}if c.light==Flag.Red{return c.step}return 0}"#.to_owned(),6),
+    (r#"either T{A B} function main()->natural{start t at T.A while t==T.A{set t to T.B} if t==T.B{return 1}return 0}"#.to_owned(),1),
+    (r#"either Choice{A B{n:natural}}
+    function choose(b:bool)->Choice{if b{return Choice.A}else{return Choice.B{n:19}}}
+    function main()->natural{bind x to choose(false) if x==Choice.A{return 1} return x.n}"#.to_owned(),19)
+    ];
+    for k in [2, 3, 7, 17] {
+        let tags = (0..k).map(|i| format!("V{i} ")).collect::<String>();
+        let fields = if k % 2 == 0 {
+            format!("n{k}:natural light:Light")
+        } else {
+            format!("light:Light n{k}:natural")
+        };
+        let expr = if k % 2 == 0 {
+            format!("p.n{k} + {k}")
+        } else {
+            format!("{k} + p.n{k}")
+        };
+        cases.push((
+            format!(
+                "either Light{{{tags}}} bundle Item{{{fields}}}
+            function main()->natural{{start p at Item{{light:Light.V0 n{k}:1}}
+            set p.n{k} to {expr} set p.light to Light.V{}
+            if p.light==Light.V0{{return 0}} return p.n{k}*{k}}}",
+                k - 1
+            ),
+            k * (1 + k),
+        ));
+    }
+    let dir = std::env::temp_dir().join(format!("forge-cl04-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let binary = env!("CARGO_BIN_EXE_forge");
+    let source = dir.join("main.mai");
+    for (index, (program, expected)) in cases.iter().enumerate() {
+        let image = dir.join(format!("app{index}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&source, program).unwrap();
+        let build = Command::new(binary)
+            .arg("build")
+            .arg(&source)
+            .arg("-o")
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{program}\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        for assisted in [true, false] {
+            let mut verify = Command::new(binary);
+            verify.args(["--json", "verify"]).arg(&image);
+            if assisted {
+                verify.arg("--source").arg(&source);
+            } else {
+                fs::remove_file(&source).unwrap();
+            }
+            let out = verify.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(record["function_correspondence"], "universal-symbolic-v7");
+        }
+        let run = Command::new(&image).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            expected.to_string()
+        );
+        if index == 1 {
+            let original = fs::read(&image).unwrap();
+            let header = original.len() - 64;
+            assert_eq!(&original[header + 8..header + 12], &[16, 9, 5, 6]);
+            let len =
+                u64::from_le_bytes(original[header + 24..header + 32].try_into().unwrap()) as usize;
+            let proof = len.next_multiple_of(4096);
+            let layout =
+                u32::from_le_bytes(original[proof + 64..proof + 68].try_into().unwrap()) as usize;
+            let start = proof + 68 + layout;
+            assert_eq!(&original[start..start + 2], b"C4");
+            let tag = start
+                + original[start..]
+                    .windows(6)
+                    .position(|w| w == b"Square")
+                    .unwrap();
+            for offset in [header + 8, start + 2, tag, proof + 68, len - 1] {
+                let mut bytes = original.clone();
+                bytes[offset] ^= 1;
+                let digest = Sha256::digest(&bytes[..header + 32]);
+                bytes[header + 32..].copy_from_slice(&digest);
+                let bad = dir.join("invalid");
+                fs::write(&bad, bytes).unwrap();
+                assert!(!Command::new(binary)
+                    .arg("verify")
+                    .arg(&bad)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn cl04_rehashed_native_cells_and_induction_are_checked() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("forge-cl04-replay-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("main.mai");
+    let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        &source,
+        r#"
+        either Flag { Red Green }
+        bundle Counter { light: Flag step: natural }
+        function main() -> natural {
+            start c at Counter { light: Flag.Red step: 1 }
+            while c.step < 6 {
+                set c.step to c.step + 1
+                if c.light == Flag.Red { set c.light to Flag.Green }
+                else { set c.light to Flag.Red }
+            }
+            if c.light == Flag.Red { return c.step }
+            return 0
+        }
+    "#,
+    )
+    .unwrap();
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let build = Command::new(forge)
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::remove_file(source).unwrap();
+    let bytes = fs::read(image).unwrap();
+    let footer = bytes.len() - 64;
+    let read32 =
+        |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    let proof = read32(footer + 24).next_multiple_of(4096);
+    let subject = proof + 68 + read32(proof + 64);
+    let core = subject + 6 + read32(subject + 2);
+    let invalid = dir.join("invalid.bin");
+    // All corrupt fixtures go exclusively to the verifier. Recompute both
+    // digests to exercise the proof rules behind the integrity checks.
+    let reject = |mut changed: Vec<u8>| {
+        let changed_at = bytes
+            .iter()
+            .zip(&changed)
+            .position(|(a, b)| a != b)
+            .unwrap();
+        let mut h = Sha256::new();
+        h.update(b"mairon-semantic-program-v9");
+        h.update(&changed[subject..footer]);
+        changed[proof + 32..proof + 64].copy_from_slice(&h.finalize());
+        let hash = Sha256::digest(&changed[..footer + 32]);
+        changed[footer + 32..].copy_from_slice(&hash);
+        fs::write(&invalid, changed).unwrap();
+        let out = Command::new(forge)
+            .arg("verify")
+            .arg(&invalid)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected rejection of changed byte {changed_at}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let locate = |start: usize, end: usize, needle: &[u8]| {
+        start
+            + bytes[start..end]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap()
+    };
+    let leaf = if cfg!(windows) { 1024 } else { 8192 };
+    let end = leaf + read32(if cfg!(windows) { 0x1b8 } else { 208 });
+    for prefix in [
+        &[0x0f, 0xb6, 0x44, 0x24][..], // field reload displacement
+        &[0x85, 0xc0, 0x0f, 0x84],     // branch destination
+        &[0x48, 0x39, 0xc8, 0x0f],     // guard comparison
+    ] {
+        let mut changed = bytes.clone();
+        changed[locate(leaf, end, prefix) + prefix.len()] ^= 1;
+        reject(changed);
+    }
+    for (old, new) in [
+        (r#""hi":6"#, r#""hi":0"#),
+        (r#""bound":0"#, r#""bound":1"#),
+        (r#""Constant":1"#, r#""Constant":0"#),
+        (r#""LessEqual",1"#, r#""LessEqual",0"#),
+        ("Inductive", "InductivX"),
+    ] {
+        let at = locate(core, footer, old.as_bytes());
+        let mut changed = bytes.clone();
+        changed[at..at + old.len()].copy_from_slice(new.as_bytes());
+        reject(changed);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

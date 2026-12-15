@@ -191,6 +191,9 @@ impl<'a> TypedProject<'a> {
         imports: &'a [HashMap<String, usize>],
         source_digest: [u8; 32],
     ) -> Result<Self, Diagnostic> {
+        if let Some(d) = programs.iter().flat_map(|p| &p.composites).next() {
+            return Err(d.name.error("unresolved composite declaration"));
+        }
         let modules = programs
             .iter()
             .zip(imports)
@@ -448,6 +451,7 @@ impl<'a> Resolver<'a, '_> {
         let mut statements = Vec::new();
         for statement in &body.statements {
             statements.push(match statement {
+                Statement::FieldSet(t,..)=>return Err(t.error("unresolved field assignment")),
                 Statement::Bind {
                     name,
                     annotation,
@@ -722,6 +726,7 @@ impl<'a> Resolver<'a, '_> {
     ) -> Option<native::NumFamily> {
         match expr {
             Expression::Atom(t) if t.kind == "number" || t.boolean() => None,
+            Expression::Field(..) | Expression::Construct(..) => None,
             Expression::Negate(..) => Some(native::NumFamily::Integer),
             Expression::Atom(t) => scope.get(t.text).and_then(|(d, _)| d.ty.num_family()),
             Expression::Acquire(..) => Some(native::NumFamily::Natural),
@@ -753,6 +758,9 @@ impl<'a> Resolver<'a, '_> {
         expected: Option<native::NumFamily>,
     ) -> Result<Term<'a>, Diagnostic> {
         let (ty, kind) = match expr {
+            Expression::Field(..) | Expression::Construct(..) => {
+                return Err(expr.site().error("unresolved composite expression"))
+            }
             Expression::Atom(t) if t.boolean() => (Type::Bool, TermKind::Bool(t.text == "true")),
             Expression::Atom(t) if t.kind == "number" => {
                 let family = expected.unwrap_or(native::NumFamily::Natural);

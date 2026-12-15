@@ -59,6 +59,9 @@ fn source_sites(
             while let Some(block) = blocks.pop() {
                 for stmt in &block.statements {
                     match stmt {
+                        Statement::FieldSet(t, ..) => {
+                            return Err(t.error("unresolved field assignment"))
+                        }
                         Statement::Bind { value, .. } | Statement::Set { value, .. } => {
                             expressions.push(value)
                         }
@@ -100,6 +103,9 @@ fn source_sites(
             }
             while let Some(expr) = expressions.pop() {
                 match expr {
+                    Expression::Field(..) | Expression::Construct(..) => {
+                        return Err(expr.site().error("unresolved composite expression"))
+                    }
                     Expression::Atom(_) | Expression::Borrow(..) => (),
                     Expression::Acquire(_, source) | Expression::Negate(_, source) => {
                         expressions.push(source)

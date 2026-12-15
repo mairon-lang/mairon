@@ -63,6 +63,7 @@ impl<'a> AdmittedProject<'a> {
 struct Source {
     path: PathBuf,
     text: String,
+    expansion: Option<check::composite::Expansion>,
     start: usize,
 }
 
@@ -168,19 +169,36 @@ impl Source {
     fn read(path: PathBuf, start: usize) -> Result<Self, String> {
         let text = read_snapshot(&path, crate::budget::SOURCE_BYTES.saturating_sub(start))
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        Ok(Self { path, text, start })
+        let expansion = check::composite::expand(&text)
+            .map_err(|e| format!("{}: {}", path.display(), e.2.text))?;
+        if expansion.is_some() && start != 0 {
+            return Err("imported composites unsupported".into());
+        }
+        Ok(Self {
+            path,
+            text,
+            start,
+            expansion,
+        })
     }
 
     fn parse_counted(&self, remaining: &mut usize) -> Result<parser::Program<'_>, Report> {
-        let mut tokens = lexer::lex(&self.text)
-            .map_err(|error| render(&self.path.to_string_lossy(), &self.text, error))?;
+        let input = self
+            .expansion
+            .as_ref()
+            .map_or(self.text.as_str(), |e| &e.core);
+        let mut tokens = lexer::lex(input)
+            .map_err(|error| render(&self.path.to_string_lossy(), input, error))?;
         *remaining = remaining
             .checked_sub(tokens.len())
             .ok_or("project syntax token budget exhausted")?;
         for token in &mut tokens {
             token.offset += self.start;
         }
-        parser::parse(tokens, self.start + self.text.len()).map_err(|error| self.render(error))
+        let mut p =
+            parser::parse(tokens, self.start + input.len()).map_err(|error| self.render(error))?;
+        p.structure = self.expansion.as_ref().map(|e| e.structure.clone());
+        Ok(p)
     }
 
     fn parse(&self) -> Result<parser::Program<'_>, Report> {
@@ -190,7 +208,9 @@ impl Source {
     fn render(&self, Diagnostic(offset, width, message): Diagnostic) -> Report {
         render(
             &self.path.to_string_lossy(),
-            &self.text,
+            self.expansion
+                .as_ref()
+                .map_or(self.text.as_str(), |e| &e.core),
             Diagnostic(offset - self.start, width, message),
         )
     }
@@ -448,8 +468,12 @@ fn build_machine(
 ) -> Result<serde_json::Value, String> {
     use crate::council::inscription::{PublicFormat, Rule};
     use crate::council::public::EntryResult;
-    let admitted = crate::council::public::admit(native)?;
-    if native.has_continuations() || native.uses_unit() {
+    let structure = source.programs()[0].structure.as_deref();
+    let admitted = match structure {
+        Some(s) => crate::council::public::admit_with_structure(native, Some(s))?,
+        None => crate::council::public::admit(native)?,
+    };
+    if structure.is_some() || native.has_continuations() || native.uses_unit() {
         if native.source_digest() != &source.source_digest() {
             return Err("native source identity disagrees with the admitted project".into());
         }
@@ -459,7 +483,10 @@ fn build_machine(
     let ir = shaper::Functions::lower(&admitted)?;
     // Only expression specializations need an independently computed literal.
     // Rule 6 always validates the decoded module against the semantic program.
-    if let (EntryResult::Number(_, result_rep), Some(expr)) = (result, native.entry_expression()) {
+    if let (EntryResult::Number(_, result_rep), Some(expr)) = (
+        result,
+        native.entry_expression().filter(|_| structure.is_none()),
+    ) {
         let computed = || {
             ir.closed_result()?
                 .ok_or_else(|| String::from("numeric expression has no result"))
@@ -527,6 +554,9 @@ fn build_machine(
                 shaper::EncodeError::Unsupported(reason) => ("unsupported-encoding", reason.into()),
                 shaper::EncodeError::Invalid(reason) => return Err(reason),
             };
+            if structure.is_some() {
+                return Err(format!("unsupported composite encoding: {reason}"));
+            }
             if native.has_assignments() {
                 return Err(format!(
                     "cannot encode verified assignments for native validation: {reason}"
@@ -559,7 +589,11 @@ fn build_machine(
         rule,
         &image,
         output,
-        PublicFormat::of(native.functions(), result),
+        if structure.is_some() {
+            PublicFormat::Composite
+        } else {
+            PublicFormat::of(native.functions(), result)
+        },
     )?;
     if let Some(reason) = fallback {
         record["constant_evaluation"] = reason;

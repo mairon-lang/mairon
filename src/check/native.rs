@@ -595,10 +595,16 @@ impl Exit {
                 bound,
                 ..
             } => Some((*local, *comparison, *bound)),
-            Self::When {
-                condition: Expr::Compare(op, left, right),
-                ..
-            } => match (&**left, &**right) {
+            Self::When { condition, .. } => condition.narrow(),
+            _ => None,
+        }
+    }
+}
+
+impl Expr {
+    pub(crate) fn narrow(&self) -> Option<(usize, Comparison, i128)> {
+        match self {
+            Self::Compare(op, left, right) => match (&**left, &**right) {
                 (Expr::Local(local), Expr::Constant(bound)) => Some((*local, *op, *bound)),
                 (Expr::Constant(bound), Expr::Local(local)) => Some((*local, op.swapped(), *bound)),
                 _ => None,

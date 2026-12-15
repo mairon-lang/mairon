@@ -119,6 +119,7 @@ mod evidence;
 pub(crate) use evidence::verify_call_record;
 mod flow;
 pub(crate) use flow::Origins;
+pub(crate) mod composite;
 pub(crate) mod discovery;
 pub mod native;
 pub(crate) mod typed;
@@ -1021,6 +1022,8 @@ impl<'a> State<'a> {
 impl<'a> Expression<'a> {
     pub(crate) fn site(&self) -> Token<'a> {
         match self {
+            Self::Construct(base, _) => base.site(),
+            Self::Field(_, t) => *t,
             Self::Atom(t)
             | Self::Negate(t, _)
             | Self::Borrow(t, _)
@@ -1647,6 +1650,27 @@ help: use a callee whose effects fit the caller's contract",
                         u64::MAX
                     ),
                 };
+                // For bounded natural products, prove the factor intervals
+                // directly. Monotonicity then gives a checked upper endpoint
+                // without relying on nonlinear solver search.
+                if let (
+                    Multiply,
+                    native::NumFamily::Natural,
+                    Type::Num(_, Some(x)),
+                    Type::Num(_, Some(y)),
+                ) = (operation, fa, left.ty, right.ty)
+                {
+                    if let (Some(x), Some(y)) = (
+                        crate::council::interval::domain(x),
+                        crate::council::interval::domain(y),
+                    ) {
+                        let (hi, k) = (x.range.1, y.range.1);
+                        if hi.checked_mul(k).is_some_and(|p| p <= i128::from(u64::MAX)) {
+                            required =
+                                format!("(and (<= 0 {a}) (<= {a} {hi}) (<= 0 {b}) (<= {b} {k}))");
+                        }
+                    }
+                }
                 if matches!(operation, Divide | Remainder) {
                     required = format!("(and (distinct {b} 0) {required})");
                     if fa == native::NumFamily::Integer {

@@ -27,6 +27,27 @@ function main() -> natural {
 
 Use `set` with available mutable public whole numbers or Booleans. Each branch has its own state and lexical scope. Forge checks the state from each continuing arm before subsequent statements. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
 
+Use a `bundle` for fields that belong together and an `either` for exclusive alternatives. Name every field once in a constructor. Use a single pure module and public copyable fields. Give numerical fields finite refinements when passing the composite to a function. A comparison with a qualified alternative checks its identity. Access a payload only after establishing its alternative.
+
+```mairon
+type Count = natural where itself <= 100
+bundle Stock { free: Count used: Count } where itself.free + itself.used == 100
+either Report { Empty Current { stock: Stock } }
+
+function used(r: Report) -> natural {
+    if r == Report.Empty { return 0 }
+    return r.stock.used
+}
+
+function main() -> natural {
+    start s at Stock { free: 100 used: 0 }
+    set s to Stock { used: s.used + 10 free: s.free - 10 }
+    return used(Report.Current { stock: s })
+}
+```
+
+Use `set p.x to value` when the individual change preserves every enclosing contract. Use a whole replacement when several fields must change together. An immutable copy keeps the earlier value. See the [grammar](references/grammar.md) for composite calling and proof limits.
+
 Use a public Boolean as the `while` guard. For a counted loop, use a strict comparison with a literal or fixed bound and consistent net progress on each repeating path. You can compose assignments, keep snapshots and update other values by different amounts on different paths. Forge infers how the counters change together. You do not write an invariant.
 
 ```mairon

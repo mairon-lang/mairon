@@ -101,13 +101,16 @@ pub(crate) fn propose(
         }
     }
     let mut thresholds = BTreeSet::new();
+    if let Some((_, _, bound)) = guard.narrow() {
+        thresholds.insert(bound);
+    }
     let mut budget = 16384;
     for _ in 0..32 {
         let after = induction::transfer(
             &sums,
             carried,
             body,
-            candidate.clone(),
+            induction::entering(guard, candidate.clone()),
             &mut thresholds,
             &mut budget,
         )?;

@@ -350,12 +350,7 @@ impl<'a> Checker<'a> {
             }
             self.require(function, site, checked)?;
             if let Some(r) = r {
-                let source = if let Expr::Local(source) = expr {
-                    Some(*source)
-                } else {
-                    None
-                };
-                locals.define(*id, source, r);
+                locals.computed(*id, expr, r);
             }
         }
         match &b.exit {

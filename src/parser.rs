@@ -62,6 +62,7 @@ pub struct Block<'a> {
 
 #[derive(Debug)]
 pub enum Statement<'a> {
+    FieldSet(Token<'a>, Vec<Token<'a>>, Expression<'a>),
     Bind {
         name: Token<'a>,
         annotation: Option<SignatureType<'a>>,
@@ -154,6 +155,8 @@ impl<'a> Exit<'a> {
 
 #[derive(Debug)]
 pub enum Expression<'a> {
+    Field(Box<Self>, Token<'a>),
+    Construct(Box<Self>, Vec<(Token<'a>, Self)>),
     Atom(Token<'a>),
     Negate(Token<'a>, Box<Expression<'a>>),
     Borrow(Token<'a>, BorrowKind),
@@ -162,8 +165,19 @@ pub enum Expression<'a> {
     Binary(Token<'a>, Box<Expression<'a>>, Box<Expression<'a>>),
 }
 
+#[derive(Debug)]
+pub struct Composite<'a> {
+    pub name: Token<'a>,
+    pub fields: Vec<(Token<'a>, Token<'a>)>,
+    pub variants: Vec<(Token<'a>, Fields<'a>)>,
+    pub contract: Option<Expression<'a>>,
+}
+
+type Fields<'a> = Vec<(Token<'a>, Token<'a>)>;
 #[derive(Debug, Default)]
 pub struct Program<'a> {
+    pub composites: Vec<Composite<'a>>,
+    pub structure: Option<String>,
     pub imports: Vec<Token<'a>>,
     pub resources: Vec<Token<'a>>,
     pub types: Vec<Refinement<'a>>,
@@ -173,6 +187,9 @@ pub struct Program<'a> {
 struct Parser<'a> {
     tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
     end: usize,
+    structural: bool,
+    constructors: std::collections::HashSet<usize>,
+    predicate: bool,
     enclosing_loop: Option<Token<'a>>,
 }
 
@@ -210,6 +227,50 @@ impl<'a> Parser<'a> {
 
     fn name(&mut self) -> Result<Token<'a>, Diagnostic> {
         self.expect("identifier", |t| t.kind == "identifier")
+    }
+
+    fn fields(&mut self) -> Result<Vec<(Token<'a>, Token<'a>)>, Diagnostic> {
+        self.symbol("{")?;
+        let mut fields = Vec::new();
+        while !self.take_if("}") {
+            let name = self.name()?;
+            self.symbol(":")?;
+            fields.push((name, self.name()?));
+        }
+        Ok(fields)
+    }
+
+    fn composite(&mut self, sum: bool) -> Result<Composite<'a>, Diagnostic> {
+        let name = self.name()?;
+        let mut decl = Composite {
+            name,
+            fields: vec![],
+            variants: vec![],
+            contract: None,
+        };
+        if sum {
+            self.symbol("{")?;
+            while !self.take_if("}") {
+                let tag = self.name()?;
+                let fields = if self.tokens.peek().is_some_and(|t| t.text == "{") {
+                    self.fields()?
+                } else {
+                    vec![]
+                };
+                decl.variants.push((tag, fields));
+            }
+            if decl.variants.is_empty() {
+                return Err(name.error("empty either"));
+            }
+        } else {
+            decl.fields = self.fields()?;
+            if self.take_if("where") {
+                self.predicate = true;
+                decl.contract = Some(self.expression(0, 0)?);
+                self.predicate = false;
+            }
+        }
+        Ok(decl)
     }
 
     fn refinement(&mut self) -> Result<Refinement<'a>, Diagnostic> {
@@ -327,7 +388,15 @@ impl<'a> Parser<'a> {
                 });
             } else if self.take_if("set") {
                 let name = self.name()?;
+                let mut fields = vec![];
+                while self.structural && self.take_if(".") {
+                    fields.push(self.name()?);
+                }
                 self.contextual("to")?;
+                if !fields.is_empty() {
+                    statements.push(Statement::FieldSet(name, fields, self.expression(0, 0)?));
+                    continue;
+                }
                 statements.push(Statement::Set {
                     name,
                     value: self.expression(0, 0)?,
@@ -481,7 +550,17 @@ impl<'a> Parser<'a> {
             let condition = self.expression(0, 0)?;
             let yes = Box::new(self.block(depth + 1)?);
             let no = if self.take_if("else") {
-                Box::new(self.block(depth + 1)?)
+                if self.structural && self.take_if("if") {
+                    if depth >= 63 {
+                        return Err(site.error("conditional nesting exceeds limit"));
+                    }
+                    Box::new(Block {
+                        statements: vec![],
+                        exit: self.branch(depth + 1, site)?,
+                    })
+                } else {
+                    Box::new(self.block(depth + 1)?)
+                }
             } else {
                 Box::new(Block {
                     statements: Vec::new(),
@@ -549,7 +628,7 @@ impl<'a> Parser<'a> {
             inner
         } else {
             let mut t = self.atom()?;
-            let module = if t.kind == "identifier" && self.take_if(".") {
+            let module = if !self.structural && t.kind == "identifier" && self.take_if(".") {
                 let module = t;
                 t = self.name()?;
                 self.symbol("(")?;
@@ -590,8 +669,39 @@ impl<'a> Parser<'a> {
             }
         };
 
+        while self.structural {
+            if self.take_if(".") {
+                left = Expression::Field(Box::new(left), self.name()?);
+            } else if self
+                .tokens
+                .peek()
+                .is_some_and(|t| self.constructors.contains(&t.offset))
+            {
+                self.symbol("{")?;
+                let mut fields = vec![];
+                while !self.take_if("}") {
+                    let name = self.name()?;
+                    self.symbol(":")?;
+                    let (value, h) = self.sized_expression(0, depth + 1)?;
+                    height = height.max(h);
+                    fields.push((name, value));
+                }
+                left = Expression::Construct(Box::new(left), fields);
+            } else {
+                break;
+            }
+            height += 1;
+            if height > 64 {
+                return Err(Diagnostic(
+                    self.end,
+                    1,
+                    "composite expression too deep".into(),
+                ));
+            }
+        }
         while let Some(&op) = self.tokens.peek() {
             let precedence = match op.text {
+                "&&" if self.structural => 0,
                 _ if op.comparison() => 1,
                 "+" | "-" => 2,
                 "*" | "/" | "%" => 3,
@@ -622,8 +732,11 @@ impl<'a> Parser<'a> {
     }
 
     fn atom(&mut self) -> Result<Token<'a>, Diagnostic> {
+        let predicate = self.predicate;
         let token = self.expect("integer or identifier", |t| {
-            matches!(t.kind, "number" | "identifier") || t.boolean()
+            matches!(t.kind, "number" | "identifier")
+                || t.boolean()
+                || (predicate && t.kind == "keyword" && t.text == "itself")
         })?;
         if token.kind == "number" {
             token.integer()?;
@@ -652,6 +765,15 @@ impl<'a> Parser<'a> {
 
 pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnostic> {
     let mut p = Parser {
+        constructors: tokens
+            .windows(3)
+            .filter(|w| w[0].text == "{" && w[1].kind == "identifier" && w[2].text == ":")
+            .map(|w| w[0].offset)
+            .collect(),
+        structural: tokens
+            .iter()
+            .any(|t| t.kind == "keyword" && matches!(t.text, "bundle" | "either")),
+        predicate: false,
         tokens: tokens.into_iter().peekable(),
         end,
         enclosing_loop: None,
@@ -659,6 +781,9 @@ pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnost
     let mut program = Program::default();
     while let Some(t) = p.tokens.next() {
         match (t.kind, t.text) {
+            ("keyword", "bundle" | "either") => {
+                program.composites.push(p.composite(t.text == "either")?)
+            }
             ("keyword", "linear") => {
                 p.symbol("resource")?;
                 program.resources.push(p.name()?);

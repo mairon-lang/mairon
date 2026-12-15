@@ -87,6 +87,25 @@ impl<T> ValueFacts<T> {
         })
     }
 
+    // The operation has already passed intermediate safety checks. Record
+    // its equation in a fresh slot without changing any source snapshot.
+    pub(crate) fn computed(&mut self, version: usize, expr: &crate::check::native::Expr, value: T) {
+        if let crate::check::native::Expr::Local(source) = expr {
+            return self.define(version, Some(*source), value);
+        }
+        let derived = if self.equations.is_empty() {
+            None
+        } else {
+            super::induction::derived(expr, |id| {
+                self.equations.get(self.versions.get(&id)?).copied()
+            })
+        };
+        self.define(version, None, value);
+        if let Some(eq) = derived {
+            self.equations.insert(self.versions[&version], eq);
+        }
+    }
+
     pub(crate) fn retain_refinements(&mut self, edge: &Self)
     where
         T: Copy,
@@ -338,6 +357,11 @@ pub(crate) struct Domain {
 }
 
 impl Domain {
+    /// An inert backing-cell encoding for an inactive sum arm. At most
+    /// one more candidate than the number of exclusions is inspected.
+    pub(crate) fn representative(&self) -> Option<i128> {
+        (self.range.0..=self.range.1).find(|n| !self.excluded.contains(n))
+    }
     pub(super) fn permits(&self, value: i128) -> bool {
         self.range.bounds().contains_value(value) && !self.excluded.contains(&value)
     }

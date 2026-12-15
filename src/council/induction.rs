@@ -109,6 +109,28 @@ pub(super) fn conserved(
     expr: &Expr,
     equation: impl Fn(usize) -> Option<super::interval::Equation>,
 ) -> Option<Range> {
+    let (range, slopes) = coordinates(expr, equation)?;
+    slopes.is_empty().then_some(range)
+}
+
+type Slopes = BTreeMap<(usize, Option<usize>), i128>;
+
+pub(super) fn derived(
+    expr: &Expr,
+    equation: impl Fn(usize) -> Option<super::interval::Equation>,
+) -> Option<super::interval::Equation> {
+    let (range, slopes) = coordinates(expr, equation)?;
+    if slopes.len() != 1 {
+        return None;
+    }
+    let (&site, &delta) = slopes.first_key_value()?;
+    Some((site, range, delta))
+}
+
+fn coordinates(
+    expr: &Expr,
+    equation: impl Fn(usize) -> Option<super::interval::Equation>,
+) -> Option<(Range, Slopes)> {
     let form = compose(expr, &Env::new(), &|_| None, &mut 16384, 0)?;
     let mut slopes = BTreeMap::<_, i128>::new();
     let mut range = Range::literal(form.constant);
@@ -121,7 +143,8 @@ pub(super) fn conserved(
         range.0 = range.0.checked_add(a.min(b))?;
         range.1 = range.1.checked_add(a.max(b))?;
     }
-    slopes.values().all(|&s| s == 0).then_some(range)
+    slopes.retain(|_, s| *s != 0);
+    Some((range, slopes))
 }
 
 #[derive(Clone)]
@@ -641,6 +664,19 @@ fn expr(e: &Expr, env: &EnvRanges) -> Option<Range> {
     }
 }
 
+/// The body runs only on the true edge. Do not narrow the header or
+/// exits (including break), or use an empty image to skip body checks.
+pub(crate) fn entering(guard: &Expr, mut header: EnvRanges) -> EnvRanges {
+    if let Some((id, cmp, k)) = guard.narrow() {
+        if let Some(r) = header.get_mut(&id) {
+            if let Some(taken) = r.branch(cmp, k, true) {
+                *r = taken
+            }
+        }
+    }
+    header
+}
+
 /// Abstract image of all normal and early edges. Return paths have no
 /// successor state. Breaks use the same enclosure as the loop header.
 pub(crate) fn transfer(
@@ -853,11 +889,15 @@ pub(crate) fn verify(
                     },
                 ));
             }
+            let iteration = entering(guard, header.clone());
+            for (u, domain) in &mut domains {
+                domain.iteration = iteration[&u.input].bounds();
+            }
             let after = transfer(
                 sums,
                 carried,
                 body,
-                header.clone(),
+                iteration,
                 &mut BTreeSet::new(),
                 &mut budget,
             )?;

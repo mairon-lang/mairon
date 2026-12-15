@@ -2,7 +2,7 @@
 
 ## 1. Scope and trust boundary
 
-Forge checks bounded mathematical whole-number arithmetic (`natural` and `integer`) and refinements, linear resource use and borrowing, effect declarations, public scalar mutation, and source-level secret handling. The current native pipeline admits two kinds of entry on Windows x64 and Linux x86-64.
+Forge checks bounded mathematical whole-number arithmetic (`natural` and `integer`) and refinements, linear resource use and borrowing, effect declarations, public mutation, a subset of nominal composites and source-level secret handling. The current native pipeline admits two kinds of entry on Windows x64 and Linux x86-64.
 
 - **Closed public programs.** Forge establishes finite mathematical bounds and the public result at build time. Shaper infers compact 8/16/32/64-bit signed or unsigned native representations, widens intermediate calculations up to 64 bits, and emits ABI-compliant native functions with real `CALL`/`RET` and Euclidean division/remainder. When a closed program exceeds native encoding limits, Council can verify a literal entry returning the independently established result.
 - **Hosted credentials.** An authorized host reads one protected `0..=65535` bounded `natural` directly into locked storage and erases it. The compiler eliminates supported comparisons whose results are discarded. Live secret comparisons remain disabled.
@@ -116,11 +116,69 @@ Safety and return contracts are mandatory. Termination and exact results are sep
 
 A missing optional summary or exhausted closed evaluation budget leaves the behavior unclaimed. Rule 6 still requires universal semantic checks and decoded native correspondence. Malformed evidence, contradictory results and failed mandatory obligations prevent publication. Rules that emit or validate a literal require an established value. Verification never executes the application or imposes a runtime iteration limit.
 
-Current limits include 128 affine paths or coefficients, 16,384-unit analysis budgets and 32 interval search rounds. The product rule conservatively abstracts the body without assuming the loop guard. Its interval transformer handles straight-line expressions, joins and transfers. Nested loop summaries currently use the indexed rule. Unsupported expressions in required facts, unproved arithmetic safety and exhausted mandatory verification budgets fail closed.
+Current limits include 128 affine paths or coefficients, 16,384-unit analysis budgets and 32 interval search rounds. For a guard comparing a carried local with a literal, the product rule can restrict the body input to the interval on the true edge. The header and exit keep their full bounds. An empty restriction does not exempt the body from verification. Its interval transformer handles straight-line expressions, joins and transfers. Nested loop summaries currently use the indexed rule. Unsupported expressions in required facts, unproved arithmetic safety and exhausted mandatory verification budgets fail closed.
 
 The [abstract control-flow model](proofs/ControlFlow.v) specifies loop transitions and relates local obligations to finite-prefix safety and indefinite execution. It covers joint preservation of a domain and a relation, complementary bounds, affine maps with simultaneous resets, stable guards with total continuing edges, composition with intermediate checks, postfixed intervals, affine endpoint inequalities, shared-index bounds and conservation, monotone crossing witnesses, skipped additions and reuse of bounded frame slots. The entry lemmas transfer return contracts without a termination witness and transfer exact outcomes when separately established. They assume correspondence of semantic and native outcomes. The cyclic correspondence theorem assumes matching semantic and machine steps. It does not model the Rust verifier or decoded x86-64 loops.
 
 ---
+
+### 3.7 Finite nominal composites
+
+The current CL-04 subset accepts public copyable values in one pure module. A declaration gives its own type identity. A bundle has all its fields and an Either has one active alternative. Names of alternatives belong to their declaring type. Two declarations with identical fields or alternatives remain distinct.
+
+```mairon
+type Size = natural where itself <= 100
+bundle Dimensions { width: Size height: Size }
+either Shape {
+    Square { side: Size }
+    Rectangle { dimensions: Dimensions }
+}
+
+function area(s: Shape) -> natural {
+    if s == Shape.Square {
+        return s.side * s.side
+    } else if s == Shape.Rectangle {
+        return s.dimensions.width * s.dimensions.height
+    }
+}
+
+function main() -> natural {
+    bind d to Dimensions { height: 5 width: 10 }
+    return area(Shape.Rectangle { dimensions: d })
+}
+```
+
+Construct a bundle or payload with each field named exactly once. Initializers evaluate in written order. Fields admit public whole numbers, named numerical refinements, Boolean, unit and finite composites. There is no implicit default, structural conversion or positional form. Use a qualified name alone for a payloadless alternative. Named initializers currently require a nonempty field list. Direct and indirect recursion, ambiguous local/type names, imports, capabilities, loans, linear resources, protected data and trusted returns are rejected in composite modules. Unbounded numerical parameters, including projected parameters, retain the finite-domain requirement. An unrefined numerical local can still acquire finite bounds from its initializer and subsequent updates.
+
+The syntax `value == Type.Alternative` tests identity without constructing a payload. A positive fact or exclusion of all other alternatives justifies projection. The false branch of a returning arm can establish a later access. The resolver combines the possibilities from continuing branches. A singleton test on a known place can reduce to a constant or its sole reachable return. Ordinary partial handling is allowed. In composite modules `else if` uses nested conditionals and `&&` in a conditional short-circuits from left to right. Equality between values of one nominal type compares corresponding fields recursively. Unit contributes no information. A sum compares tags and only compares payload fields under matching active tags. The same rules support the existing inequality operator.
+
+```mairon
+bundle Allocation {
+    available: natural
+    allocated: natural
+} where itself.available + itself.allocated == 100
+
+function main() -> natural {
+    start a at Allocation { available: 100 allocated: 0 }
+    while a.available > 0 {
+        set a to Allocation {
+            available: a.available - 1
+            allocated: a.allocated + 1
+        }
+    }
+    return a.allocated
+}
+```
+
+An annotation can name a composite. An immutable snapshot retains the sampled projections. A `start` binding may be replaced as a whole or by a path such as `set p.location.x to 4`. Replacement captures every new component before updating any destination. Each update checks field types and every affected enclosing contract. A new discriminator replaces the old structural facts. Scalar temporaries and stores have no observable intermediate aggregate state. These rules imply no hardware atomicity.
+
+Bundle predicates use arithmetic on `itself` projections, numerical literals, comparisons and conjunction. The current checker admits homogeneous numerical relations with `==`, `<`, `>`, `<=` and `>=`. It checks constant equalities as scalar refinements and other comparisons using a checked oriented difference. The difference itself must be representable. It can transport a declared parameter relation through immutable field copies and commutative rearrangement. Multiplication of bounded naturals can use checked endpoint multiplication and solver proofs of the individual factor bounds. Affine expressions computed from one loop index retain its equation through fresh temporaries. Each intermediate must pass its own safety check before cancellation can justify a contract. The existing loop rules check the resulting carried coordinates and nested loops. The structural analysis conservatively forgets mutable variant facts at a loop header. A guard may reestablish them.
+
+The subset lacks general relational summaries, synthesis of disjunctive tag-dependent invariants and general proof of predicate inhabitance at declaration. Even valid relations can exceed the current interval, affine or solver rules. Guards requiring repeated temporary statements, some branch joins and composite-result calls with early transfers or loops can fail verification. Expansion is bounded by the existing source and token capacities, a structural work budget of 65,536 units, 32 levels of representation nesting and an inline call stack of 16. The number of alternatives has no separate fixed arity. Diagnostics and check-record offsets for expanded operations can refer to generated scalar syntax.
+
+The internal structural tree carries sets of outstanding operation identities. Moving the tree preserves them. Ordinary copying and overwriting require empty sets throughout the tree. Corresponding nodes at a join must agree. Internal fixtures exercise transfers, wrapping, inspection and rejected loss. No public producer or discharge operation exists. Ordinary names confer no authority and ordinary Either values have no mandatory handling requirement. Existing `Disk.open` rules stay separate. Live protected execution remains gated as before.
+
+The [Coq composite model](proofs/Composites.v) represents nominal schemas over an abstract field domain. It proves projection under a selected schema, tag implication and exclusion, equality, preservation under valid replacement, finite-prefix induction, obligation inclusion and a representation round trip. It assumes the schema, contract, element codec law and local transition premises. It does not connect the Rust elaborator or decoder to these theorems.
 
 ## 4. Memory & Resource Ownership
 
@@ -310,6 +368,12 @@ Run `forge verify <executable> --source main.mai` to check a supplied source pro
 Council checks refined arguments and returns on the reconstructed program using the same semantic replay as standalone verification. The JSON interval report still lists coverage under the narrower straight-line certificate rule. Its uncovered list does not change the result of semantic replay. Public source replay rejects resource declarations and declared effects. Council independently checks that the public function table contains only pure operations. The JSON receipt identifies the artifact, source modules and import bindings. Rules 3 and 6 also report interval coverage. A matching snapshot establishes the stated correspondence, while historical build provenance requires separate evidence.
 
 ### Native build records
+
+Composite projects require Rule 6, envelope 16, language model 9, machine model 5, digest domain `mairon-semantic-program-v9` and correspondence identifier `universal-symbolic-v7`. The semantic subject begins with ASCII `C4`, a little-endian 32-bit byte count and canonical UTF-8 surface tokens with identifiers quoted and comments omitted. The remaining bytes encode the canonical scalar program including loop evidence. The semantic digest covers both parts. The separate project digest binds the original bytes. Source-assisted replay checks both the project identity and the nominal subject. Standalone replay needs no source files, application execution, solver or invariant discovery. The embedded tokens do expose public program names and structure.
+
+The [structural resolver](src/check/composite.rs) expands products to ordered scalar leaves and sums to a bounded ordinal followed by disjoint backing cells. Inactive cells are initialized for safe storage and ABI transport. They have no semantic payload. Nested values use the same traversal. Scalar representations, alignment, frame sizes, stack arguments and unit erasure use the existing shared ABI machinery. Scalar-returning functions receive flattened arguments. Calls returning composites expand in the caller, with branch results written to checked local cells. Their separately checked definitions use a unit result in the scalar program. There is no external aggregate-return ABI. Composite `main` results and literal-image fallback are rejected.
+
+Council [checks nominal declarations and paths](src/council/structure.rs) separately using sparse maps keyed by declaration offsets. This pass reconstructs construction completeness, nominal argument and return identities, alternative facts, joins, replacement and projection eligibility without using the elaborator's slot order or discriminator numbering. Council also re-elaborates the untrusted structural subject, reconstructs the scalar declarations, operations and edges, compares the complete scalar program and checks mathematical evidence and actual decoded instructions under the existing universal machine rules. The mapping from structural operations to scalar syntax uses the same canonical elaboration implementation during construction and replay. A shared translation error, such as selecting the wrong same-typed leaf during a copy, may escape both passes. Independent validation of that mapping remains a CL-04 review boundary.
 
 Shaper uses checked evaluation for specialized literal and immediate-addition images. Cyclic programs require inductive replay and decoded machine correspondence. For a literal-addition chain, Council matches a postfix derivation against the resolved expression and checks the emitted instructions. For a general closed public machine function, Council replays the resolved program and the decoded machine instructions independently. Rule 2 remains readable for previously emitted folded arithmetic proofs. Immediate addition reports the x86-64-public-add boundary. Folded forms report x86-64-literal-program. A public conditional continuation is emitted once. Continuing edges copy the required scalars into joined slots and transfer to the common code address. Rule 6 checks that address independently and replays the decoded continuation against each admitted incoming symbolic state. Council checks stack accesses and return behavior along each path. Verification budgets limit proof work and stack use without imposing a runtime iteration limit. An inconclusive native correspondence check prevents publication.
 

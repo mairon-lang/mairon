@@ -244,6 +244,7 @@ impl<'a> Names<'a, '_> {
                 parser::Statement::Close(..) => {
                     return Err("unsupported public source statement".into())
                 }
+                parser::Statement::FieldSet(..) => return Err("unresolved projection".into()),
             }
         }
         Ok(Block {
@@ -322,6 +323,10 @@ pub(crate) fn check(
     imports: &[HashMap<String, usize>],
     proof: &[u8],
 ) -> Result<serde_json::Value> {
+    let (structure, proof) = super::public::split_structure(proof)?;
+    if programs[0].structure.as_deref() != structure {
+        return Err("nominal subject mismatch".into());
+    }
     let coverage = super::interval::evidence(programs).map_err(|e| e.2.text)?;
     let entry = programs[0]
         .functions

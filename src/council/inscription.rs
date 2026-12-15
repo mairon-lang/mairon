@@ -78,6 +78,7 @@ pub fn read(reader: impl Read) -> Result<Vec<u8>, String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublicFormat {
+    Composite,
     Entry,
     Bindings,
     Continuations,
@@ -93,6 +94,7 @@ impl PublicFormat {
             Self::Continuations => [10, 4, 2],
             Self::Unit => [11, 5, 2],
             Self::General => [15, 8, 5],
+            Self::Composite => [16, 9, 5],
         }
     }
 
@@ -382,6 +384,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         PublicFormat::Continuations,
         PublicFormat::Unit,
         PublicFormat::General,
+        PublicFormat::Composite,
     ]
     .into_iter()
     .find(|format| footer[8..11] == format.bytes())
@@ -390,7 +393,10 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         || (format == PublicFormat::Bindings && !matches!(footer[11], 3 | 6))
         || (matches!(
             format,
-            PublicFormat::Continuations | PublicFormat::Unit | PublicFormat::General
+            PublicFormat::Continuations
+                | PublicFormat::Unit
+                | PublicFormat::General
+                | PublicFormat::Composite
         ) && footer[11] != 6)
         || footer[13] != 2
     {
@@ -402,18 +408,26 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         _ => return Err("unsupported Inscription target".into()),
     };
     let result = if footer[15] == 0xfd {
-        if format != PublicFormat::General || footer[14] != 0 || footer[16..24] != [0; 8] {
+        if !matches!(format, PublicFormat::General | PublicFormat::Composite)
+            || footer[14] != 0
+            || footer[16..24] != [0; 8]
+        {
             return Err("invalid contract-only entry record".into());
         }
         EntryResult::Unclaimed
     } else if footer[15] == 0xfe {
-        if format != PublicFormat::General || footer[14] != 0 || footer[16..24] != [0; 8] {
+        if !matches!(format, PublicFormat::General | PublicFormat::Composite)
+            || footer[14] != 0
+            || footer[16..24] != [0; 8]
+        {
             return Err("invalid non-returning entry record".into());
         }
         EntryResult::Diverges
     } else if footer[15] == 0xff {
-        if !matches!(format, PublicFormat::Unit | PublicFormat::General)
-            || footer[14] != 0
+        if !matches!(
+            format,
+            PublicFormat::Unit | PublicFormat::General | PublicFormat::Composite
+        ) || footer[14] != 0
             || footer[16..24] != [0; 8]
         {
             return Err("invalid unit result record".into());
@@ -448,7 +462,12 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         6 => {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            if PublicFormat::of(verified.functions(), verified.result()) != format {
+            let expected = if parsed.semantic_subject.starts_with(b"C4") {
+                PublicFormat::Composite
+            } else {
+                PublicFormat::of(verified.functions(), verified.result())
+            };
+            if expected != format {
                 return Err("public binding evidence disagrees with Inscription version".into());
             }
             if verified.result() != result || verified.semantic_digest() != parsed.semantic_digest {
@@ -462,6 +481,9 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         }
         5 if i128::from(replay_expression(proof)?) == result.number()?.0 => Rule::NativeAdd,
         3 => {
+            if proof.get(32..34) == Some(b"C4") {
+                return Err("composites require machine correspondence".into());
+            }
             let verified =
                 super::public::replay_program(proof.get(32..).ok_or("missing source binding")?)?;
             if PublicFormat::of(verified.functions(), verified.result()) != format {
@@ -546,6 +568,11 @@ pub fn verify(
         return Ok(record);
     }
     let claim = replay(&bytes)?;
+    if source.is_some_and(|(programs, _, _)| programs.iter().any(|p| p.structure.is_some()))
+        && claim.format != PublicFormat::Composite
+    {
+        return Err("structural source requires composite evidence".into());
+    }
     let mut record = serde_json::json!({
         "outcome": format!("{}-verified", claim.rule.name()),
         "target": if claim.windows { "windows-x64" } else { "linux-x86-64" },
@@ -576,7 +603,9 @@ pub fn verify(
         .into();
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
-        record["function_correspondence"] = if claim.format == PublicFormat::General {
+        record["function_correspondence"] = if claim.format == PublicFormat::Composite {
+            "universal-symbolic-v7"
+        } else if claim.format == PublicFormat::General {
             "universal-symbolic-v6"
         } else if matches!(
             claim.format,

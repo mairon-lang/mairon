@@ -195,12 +195,29 @@ impl<'a> AdmittedProgram<'a> {
 }
 
 pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
+    admit_with_structure(program, None)
+}
+pub(crate) fn admit_with_structure<'a>(
+    program: &'a Program,
+    structure: Option<&str>,
+) -> Result<AdmittedProgram<'a>> {
     let bytes = encode(
         program.entry(),
         program.modules(),
         program.functions(),
         program.refinements(),
     )?;
+    let bytes = if let Some(s) = structure {
+        [
+            b"C4".as_slice(),
+            &(s.len() as u32).to_le_bytes(),
+            s.as_bytes(),
+            &bytes,
+        ]
+        .concat()
+    } else {
+        bytes
+    };
     if bytes.len() > MAX_PROOF {
         return Err("public program evidence exceeds size budget".into());
     }
@@ -306,9 +323,45 @@ pub fn replay(bytes: &[u8]) -> Result<i128> {
     Ok(replay_program(bytes)?.result.number()?.0)
 }
 
+pub(super) fn split_structure(bytes: &[u8]) -> Result<(Option<&str>, &[u8])> {
+    if bytes.len() > MAX_PROOF {
+        return Err("structural evidence exceeds budget".into());
+    }
+    if !bytes.starts_with(b"C4") {
+        return Ok((None, bytes));
+    }
+    let len = u32::from_le_bytes(
+        bytes
+            .get(2..6)
+            .ok_or("missing structure length")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let s = std::str::from_utf8(bytes.get(6..6 + len).ok_or("missing structural evidence")?)
+        .map_err(|_| "invalid structural evidence")?;
+    Ok((Some(s), &bytes[6 + len..]))
+}
 pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     use sha2::{Digest, Sha256};
-    let (entry, modules, functions, contracts) = decode(bytes)?;
+    let (structure, core) = split_structure(bytes)?;
+    if let Some(s) = structure {
+        let expansion = crate::check::composite::expand(s)
+            .map_err(|e| e.2.text)?
+            .ok_or("missing composite declarations")?;
+        if expansion.structure != s {
+            return Err("noncanonical structural evidence".into());
+        }
+        let tokens = crate::lexer::lex(&expansion.core).map_err(|e| e.2.text)?;
+        if tokens.len() > crate::budget::TOKENS {
+            return Err("structural token budget exhausted".into());
+        }
+        let p = crate::parser::parse(tokens, expansion.core.len()).map_err(|e| e.2.text)?;
+        if !core.starts_with(b"[") {
+            return Err("invalid structural core".into());
+        }
+        super::source::check(&[p], &[HashMap::new()], core)?;
+    }
+    let (entry, modules, functions, contracts) = decode(core)?;
     check_modules(&modules)?;
     let table: Table = functions.iter().map(|f| (f.id, f)).collect();
     if table.len() != functions.len() {
@@ -465,7 +518,9 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         _ => return Err("closed entry result disagrees with its declared type".into()),
     };
     let mut hash = Sha256::new();
-    hash.update(if functions.iter().any(|f| f.body.cyclic()) {
+    hash.update(if structure.is_some() {
+        b"mairon-semantic-program-v9"
+    } else if functions.iter().any(|f| f.body.cyclic()) {
         b"mairon-semantic-program-v8"
     } else if crate::check::native::uses_unit(&functions) {
         b"mairon-semantic-program-v4"
