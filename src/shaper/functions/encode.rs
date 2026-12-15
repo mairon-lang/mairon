@@ -520,6 +520,19 @@ impl FunctionEmitter<'_> {
                 let no_patch = self.code.len();
                 self.code.extend([0; 4]);
                 self.emit_block(f, yes, depth + 1)?;
+                // A loop body may contain pending joins whose successors
+                // break to this header's false arm. Emit those before the
+                // exit so only genuine latch edges jump backwards. The
+                // builder allocates body continuations after their header.
+                if f.blocks
+                    .iter()
+                    .any(|b| matches!(b.end,End::Backedge(h,..) if h==block_idx))
+                {
+                    while self.pending.last().is_some_and(|&id| id > block_idx) {
+                        let join = self.pending.pop_last().unwrap();
+                        self.emit_block(f, join, depth + 1)?;
+                    }
+                }
                 let no_target = self.code.len();
                 let dist = no_target
                     .checked_sub(no_patch + 4)

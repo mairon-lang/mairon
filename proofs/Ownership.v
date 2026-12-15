@@ -58,3 +58,17 @@ Definition may_open (disk : bool) (permit : authority) : bool :=
 Theorem opening_requires_effect_and_authority : forall disk permit,
   may_open disk permit = true -> disk = true /\ permit = file_read.
 Proof. destruct disk, permit; simpl; intros accepted; try discriminate; auto. Qed.
+
+(* At internal outcome boundaries each identity is counted across all
+   active paths. Renaming storage may only permute this inventory. *)
+From Coq Require Import List Sorting.Permutation.
+Theorem outcome_transfer : forall (before after : list nat),
+  NoDup before -> Permutation before after ->
+  NoDup after /\ (forall id, In id before <-> In id after).
+Proof.
+  intros a b unique transfer. split.
+  - eapply Permutation_NoDup; eauto.
+  - intro id. split; intro H.
+    + eapply Permutation_in; eauto.
+    + apply Permutation_sym in transfer. eapply Permutation_in; eauto.
+Qed.

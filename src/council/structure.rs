@@ -55,12 +55,69 @@ type State<'a> = BTreeMap<&'a str, (bool, Fact)>;
 
 #[derive(Default, Clone)]
 struct Fact {
+    pending: BTreeSet<usize>,
+    moved: bool,
     nominal: Option<usize>,
     alternatives: BTreeSet<usize>,
     children: BTreeMap<usize, Fact>,
 }
 impl Fact {
+    fn obligations(&self) -> Checked<BTreeSet<usize>> {
+        let mut ids = self.pending.clone();
+        for field in self.children.values() {
+            for id in field.obligations()? {
+                if !ids.insert(id) {
+                    return Err("duplicate outcome owner");
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    // At a value boundary, account for every identity in the result.
+    // A move consumes the complete old owner. A projection leaving
+    // obligations in siblings would need a partial-move rule.
+    fn transfer(&self, state: &mut State) -> Checked<()> {
+        let mut required = self.obligations()?;
+        if required.is_empty() {
+            return Ok(());
+        }
+        for (_, v) in state.values_mut() {
+            let owned = v.obligations()?;
+            if !required.is_disjoint(&owned) {
+                if !owned.is_subset(&required) {
+                    return Err("partial outcome move");
+                }
+                for id in owned {
+                    required.remove(&id);
+                }
+                *v = Fact {
+                    nominal: v.nominal,
+                    moved: true,
+                    ..Fact::default()
+                };
+            }
+        }
+        if !required.is_empty() {
+            return Err("unissued outcome");
+        }
+        Ok(())
+    }
+    fn unrestricted(&self) -> Checked<()> {
+        if self.obligations()?.is_empty() {
+            Ok(())
+        } else {
+            Err("outstanding outcome would be lost")
+        }
+    }
     fn merge(&mut self, other: &Self) -> Checked<()> {
+        if self.moved != other.moved
+            || self.pending != other.pending
+            || self.obligations()? != other.obligations()?
+        {
+            return Err("unequal outcome ownership on continuing edges");
+        }
+        let before = self.obligations()?;
         if self.nominal != other.nominal {
             return Err("different nominal identities at join");
         }
@@ -69,6 +126,9 @@ impl Fact {
             .retain(|id, _| other.children.contains_key(id));
         for (id, child) in &mut self.children {
             child.merge(&other.children[id])?
+        }
+        if self.obligations()? != before {
+            return Err("outcome changed field at join");
         }
         Ok(())
     }
@@ -103,6 +163,7 @@ impl<'a> Replay<'a> {
             nominal: Some(d.name.offset),
             alternatives: d.variants.iter().map(|(n, _)| n.offset).collect(),
             children: BTreeMap::new(),
+            ..Fact::default()
         }
     }
     fn fields(&self, v: &Fact) -> Checked<&'a [(Token<'a>, Token<'a>)]> {
@@ -186,11 +247,11 @@ impl<'a> Replay<'a> {
         match e {
             E::Atom(n) if n.kind == "number" || n.boolean() => (),
             E::Atom(n) => {
-                return Ok(state
-                    .get(n.text)
-                    .ok_or("unknown structural local")?
-                    .1
-                    .clone())
+                let fact = &state.get(n.text).ok_or("unknown structural local")?.1;
+                if fact.moved {
+                    return Err("use after outcome transfer");
+                }
+                return Ok(fact.clone());
             }
             E::Field(..) if self.tag(e).is_some() => return self.construct(e, &[], state),
             E::Field(base, k) => return Ok(self.child(&mut self.expr(base, state)?, *k)?.clone()),
@@ -236,6 +297,11 @@ impl<'a> Replay<'a> {
                     scope.insert(n.text, (false, v));
                 }
                 let result = self.unknown(f.result.name.text);
+                let mut arguments = Fact::default();
+                for (i, (_, v)) in scope.values().enumerate() {
+                    arguments.children.insert(i, v.clone());
+                }
+                let expected = arguments.obligations()?;
                 if result.nominal.is_some() {
                     if self.depth.get() >= 16 {
                         return Err("composite call depth exceeded");
@@ -244,8 +310,13 @@ impl<'a> Replay<'a> {
                     let mut summary = None;
                     self.block(&f.body, &mut scope, result.nominal, &mut summary)?;
                     self.depth.set(self.depth.get() - 1);
-                    return summary.ok_or("missing composite result");
+                    let summary = summary.unwrap_or(result);
+                    if summary.obligations()? != expected {
+                        return Err("call changed outcome obligations");
+                    }
+                    return Ok(summary);
                 }
+                arguments.unrestricted()?;
             }
             _ => return Err("unsupported structural operation"),
         }
@@ -308,6 +379,11 @@ impl<'a> Replay<'a> {
                 }
             }
             if self.block(arm, &mut edge, ret, returns)? {
+                for (n, (_, v)) in &edge {
+                    if !state.contains_key(n) {
+                        v.unrestricted()?
+                    }
+                }
                 edge.retain(|n, _| state.contains_key(n));
                 if let Some(ref mut old) = next {
                     for (n, (_, v)) in old {
@@ -342,6 +418,7 @@ impl<'a> Replay<'a> {
                     annotation,
                 } => {
                     let v = self.expr(value, state)?;
+                    v.transfer(state)?;
                     if annotation.is_some_and(|ty| self.unknown(ty.name.text).nominal != v.nominal)
                     {
                         return Err("binding changes nominal identity");
@@ -352,6 +429,7 @@ impl<'a> Replay<'a> {
                 }
                 Statement::Set { name, value } | Statement::FieldSet(name, _, value) => {
                     let src = self.expr(value, state)?;
+                    src.transfer(state)?;
                     let (true, dest) = state.get_mut(name.text).ok_or("unknown destination")?
                     else {
                         return Err("immutable destination");
@@ -365,6 +443,7 @@ impl<'a> Replay<'a> {
                     if cursor.nominal != src.nominal {
                         return Err("assignment changes nominal identity");
                     }
+                    cursor.unrestricted()?;
                     *cursor = src
                 }
                 Statement::Branch { branch, .. } => {
@@ -377,6 +456,7 @@ impl<'a> Replay<'a> {
                 } => {
                     for (w, v) in state.values_mut() {
                         if *w {
+                            v.unrestricted()?;
                             if let Some(d) = self
                                 .p
                                 .composites
@@ -391,6 +471,14 @@ impl<'a> Replay<'a> {
                     let mut edge = state.clone();
                     self.assume(condition, true, &mut edge)?;
                     self.block(body, &mut edge, ret, returns)?;
+                    for (n, (_, v)) in &edge {
+                        if let Some((_, before)) = state.get(n) {
+                            let mut joined = before.clone();
+                            joined.merge(v)?;
+                        } else {
+                            v.unrestricted()?
+                        }
+                    }
                 }
                 _ => return Err("nonpublic composite operation"),
             }
@@ -399,6 +487,10 @@ impl<'a> Replay<'a> {
             Exit::Fallthrough(_) => return Ok(true),
             Exit::Return(e) => {
                 let x = self.expr(e, state)?;
+                x.transfer(state)?;
+                for (_, v) in state.values() {
+                    v.unrestricted()?
+                }
                 if x.nominal != ret {
                     return Err("nominal return mismatch");
                 }
@@ -412,11 +504,45 @@ impl<'a> Replay<'a> {
                 return self.branch(&b.exit, state, ret, returns)
             }
             Exit::Break { .. } | Exit::Continue { .. } | Exit::Unreachable(_) => (),
-            Exit::ReturnUnit(_) if ret.is_none() => (),
+            Exit::ReturnUnit(_) if ret.is_none() => {
+                for (_, v) in state.values() {
+                    v.unrestricted()?
+                }
+            }
             _ => return Err("unsupported structural exit"),
         }
         Ok(false)
     }
+}
+
+pub(crate) fn result_tags(p: &Program, name: &str) -> Option<BTreeSet<usize>> {
+    let f = p.functions.iter().find(|f| f.name.text == name)?;
+    let d = p
+        .composites
+        .iter()
+        .find(|d| d.name.text == f.result.name.text && !d.variants.is_empty())?;
+    let replay = Replay {
+        p,
+        fuel: std::cell::Cell::new(crate::budget::TOKENS),
+        depth: std::cell::Cell::new(0),
+    };
+    let mut state = f
+        .parameters
+        .iter()
+        .map(|(n, t)| (n.text, (false, replay.unknown(t.name.text))))
+        .collect();
+    let mut summary = None;
+    replay
+        .block(&f.body, &mut state, Some(d.name.offset), &mut summary)
+        .ok()?;
+    let tags = summary?.alternatives;
+    Some(
+        d.variants
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (n, _))| tags.contains(&n.offset).then_some(i))
+            .collect(),
+    )
 }
 
 pub(crate) fn verify(p: &Program) -> Checked<()> {
@@ -444,6 +570,43 @@ pub(crate) fn verify(p: &Program) -> Checked<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outcome_edges_are_checked_on_mairon_operations() {
+        let run = |body: &str| -> Checked<BTreeSet<usize>> {
+            let text=format!("either T{{A B}} bundle W{{item:T}} function relay(x:T)->T{{return x}} function f(t:T,b:bool)->T{{{body}}}");
+            let p = crate::parser::parse(crate::lexer::lex(&text).unwrap(), text.len()).unwrap();
+            let replay = Replay {
+                p: &p,
+                fuel: std::cell::Cell::new(500),
+                depth: std::cell::Cell::new(0),
+            };
+            let mut t = replay.unknown("T");
+            let ret = t.nominal;
+            t.pending.insert(73);
+            let mut state = State::from([("t", (false, t)), ("b", (false, Fact::default()))]);
+            let mut summary = None;
+            replay.block(&p.functions[1].body, &mut state, ret, &mut summary)?;
+            summary.ok_or("no return")?.obligations()
+        };
+        for body in [
+            "bind w to W{item:relay(t)} return w.item",
+            "if t==T.A{return t} return relay(t)",
+            "start w at W{item:T.A} if b{set w.item to t}else{set w to W{item:t}} return w.item",
+            "while b{break} return t",
+        ] {
+            assert_eq!(run(body), Ok([73].into()), "{body}")
+        }
+        for body in [
+            "return T.A",
+            "bind x to t return t",
+            "start w at W{item:t} set w.item to T.A return w.item",
+            "if b{bind x to t} return t",
+            "if b{return T.A} return t",
+            "while b{bind x to t break} return t",
+        ] {
+            assert!(run(body).is_err(), "{body}")
+        }
+    }
     #[test]
     fn replay_does_not_depend_on_elaborator_rejection() {
         for source in [

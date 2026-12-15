@@ -35,9 +35,13 @@ type_name   = name | "Unseen" "<" type_name ">" | "UnseenSource" "<" name ">" ;
 scalar_type = "natural" | "integer" | "bool" | name ;
 ```
 
-Composite declarations currently select a single-module, effect-free subset. In that subset a binding annotation may also name a local composite. Use public numbers, Booleans, unit or finite nested composites. Declare one or more alternatives. Write `Light.Red` for a payloadless value. In `x == T.A`, the right side designates the alternative, including when it requires fields. Compare two values of the same declaration for full equality. A returning arm can exclude a variant from a later continuation. In this subset `else if` and short-circuit `&&` are available in conditionals.
+Binding annotations can name local composites. Use public numbers, Booleans, unit or finite nested composites. Declare one or more alternatives. Write `Light.Red` for a payloadless value. In `x == T.A`, the right side designates the alternative, including when it requires fields. Compare two values of the same declaration for full equality. A returning arm can exclude a variant from a later continuation. In composite functions `else if` and short-circuit `&&` are available in conditionals.
 
-Use named, nonempty initializers for bundles and payloads. Fields may appear in any order. Keep the two sides of a bundle predicate in the same numerical family and use `==`, `<`, `<=`, `>` or `>=`. Inputs need finite scalar domains. Use a common return expression or a terminal conditional for functions returning composites. Calls requiring early transfers, loop guards requiring temporaries and unsupported relational proofs can fail verification. Composite entries, imports, effects, resources and protected fields are unsupported in this subset.
+Use named, nonempty initializers for bundles and payloads. Fields may appear in any order. Keep the two sides of a bundle predicate in the same numerical family and use `==`, `<`, `<=`, `>` or `>=`. Use finite input domains. The checker can use an input bundle's linear equality together with a comparison on its immutable fields. Change related fields together with a whole-value assignment.
+
+Return bundles and Either values directly, including from early exits and after loops. Keep returned numerical fields in one family with tight finite bounds. The native implementation currently needs all result coordinates to fit one word, including inactive alternatives. Large products, loop guards needing temporaries and complex relational proofs can fail verification. Keep `main` numerical or unit.
+
+Unrelated declarations can coexist with imports, resources or effects. For checking mixed modules, keep composite operations in separate local pure functions. Do not pass an aggregate across that boundary. For native builds using composite operations use a closed public module. Protected or ownership-bearing fields remain unsupported.
 
 `Disk.open` requires a shared `FileRead` parameter bound to the target file. A path literal cannot authorize access. The success arm binds an owned built-in `FileHandle`. `Disk.close` consumes an owned `FileHandle`. Both require the `Disk` capability.
 

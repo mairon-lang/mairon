@@ -188,6 +188,7 @@ struct Parser<'a> {
     tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
     end: usize,
     structural: bool,
+    qualified_calls: std::collections::HashSet<usize>,
     constructors: std::collections::HashSet<usize>,
     predicate: bool,
     enclosing_loop: Option<Token<'a>>,
@@ -628,7 +629,8 @@ impl<'a> Parser<'a> {
             inner
         } else {
             let mut t = self.atom()?;
-            let module = if !self.structural && t.kind == "identifier" && self.take_if(".") {
+            let qualified = !self.structural || self.qualified_calls.contains(&t.offset);
+            let module = if qualified && t.kind == "identifier" && self.take_if(".") {
                 let module = t;
                 t = self.name()?;
                 self.symbol("(")?;
@@ -765,6 +767,11 @@ impl<'a> Parser<'a> {
 
 pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnostic> {
     let mut p = Parser {
+        qualified_calls: tokens
+            .windows(4)
+            .filter(|w| w[1].text == "." && w[3].text == "(")
+            .map(|w| w[0].offset)
+            .collect(),
         constructors: tokens
             .windows(3)
             .filter(|w| w[0].text == "{" && w[1].kind == "identifier" && w[2].text == ":")

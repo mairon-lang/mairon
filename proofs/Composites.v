@@ -125,3 +125,44 @@ Proof.
 Qed.
 End Finite.
 
+(* A mixed-radix pair. Iterating this lemma with the quotient as
+   the next word recovers all digits. Bounds and signed offsets must
+   be proved separately before a mathematical word fits a register. *)
+From Coq Require Import Lia.
+Definition pack_digit (radix digit rest : nat) := digit + rest * radix.
+Theorem checked_projection : forall radix digit rest,
+  digit < radix ->
+  pack_digit radix digit rest mod radix = digit /\
+  pack_digit radix digit rest / radix = rest.
+Proof.
+  intros r d q H. unfold pack_digit.
+  rewrite Nat.mod_add by lia. rewrite Nat.mod_small by lia.
+  rewrite Nat.div_add by lia. rewrite Nat.div_small by lia. auto.
+Qed.
+
+(* Paths here are already resolved declaration identities. The premise
+   on the witness must hold for EACH path, including discriminators. *)
+Section Correspondence.
+Variables Path Cell Scalar : Type.
+Variable layout : Path -> Cell.
+Definition corresponds (source : Path -> Scalar) (target : Cell -> Scalar) :=
+  forall p, target (layout p) = source p.
+Lemma checked_copy : forall source target (snapshot : Cell -> Scalar),
+  corresponds source target ->
+  (forall p, snapshot (layout p) = target (layout p)) ->
+  corresponds source snapshot.
+Proof. unfold corresponds. intros s t u H E p. rewrite E. apply H. Qed.
+Lemma incorrect_mapping_rejected : forall source target p q,
+  source p <> source q -> target (layout p) = source q ->
+  ~ corresponds source target.
+Proof. unfold corresponds. intros s t p q H E F. apply H. rewrite <- (F p). exact E. Qed.
+
+Variables source_step : (Path -> Scalar) -> (Path -> Scalar).
+Variables target_step : (Cell -> Scalar) -> (Cell -> Scalar).
+Hypothesis checked_edge : forall s t, corresponds s t ->
+  corresponds (source_step s) (target_step t).
+Theorem every_finite_prefix : forall n s t, corresponds s t ->
+  corresponds (Nat.iter n source_step s) (Nat.iter n target_step t).
+Proof. induction n; simpl; auto. Qed.
+End Correspondence.
+

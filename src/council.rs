@@ -1,7 +1,10 @@
 //! Recognize only the canonical Rust translation of this verified program.
 //! Consume exact bytes so comments, attributes and trailing items cannot hide
 //! additional Rust syntax. This checker does not invoke the source emitter.
+pub(crate) mod correspondence;
 pub(crate) mod induction;
+pub(crate) mod interface;
+pub(crate) mod relations;
 pub(crate) mod structure;
 use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, IntRep, Program, Scalar};
 

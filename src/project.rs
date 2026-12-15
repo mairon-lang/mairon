@@ -170,8 +170,8 @@ impl Source {
         let text = read_snapshot(&path, crate::budget::SOURCE_BYTES.saturating_sub(start))
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let expansion = check::composite::expand(&text)
-            .map_err(|e| format!("{}: {}", path.display(), e.2.text))?;
-        if expansion.is_some() && start != 0 {
+            .map_err(|e| render(&path.to_string_lossy(), &text, e).to_string())?;
+        if expansion.as_ref().is_some_and(|e| !e.structure.is_empty()) && start != 0 {
             return Err("imported composites unsupported".into());
         }
         Ok(Self {
@@ -197,7 +197,11 @@ impl Source {
         }
         let mut p =
             parser::parse(tokens, self.start + input.len()).map_err(|error| self.render(error))?;
-        p.structure = self.expansion.as_ref().map(|e| e.structure.clone());
+        p.structure = self
+            .expansion
+            .as_ref()
+            .filter(|e| !e.structure.is_empty())
+            .map(|e| e.structure.clone());
         Ok(p)
     }
 
@@ -205,7 +209,23 @@ impl Source {
         let mut remaining = crate::budget::TOKENS;
         self.parse_counted(&mut remaining)
     }
-    fn render(&self, Diagnostic(offset, width, message): Diagnostic) -> Report {
+    fn render(&self, Diagnostic(offset, width, mut message): Diagnostic) -> Report {
+        if let Some(e) = &self.expansion {
+            if let Some((_, site)) = e.sites.range(..=offset - self.start).next_back() {
+                if offset - self.start < e.structure.split_once('\n').map_or(0, |(_, s)| s.len()) {
+                    message.text = if message.text.contains("counterexample") {
+                        format!("composite proof unavailable for this function. The scalar counterexample may omit field relationships. {}",message.text)
+                    } else {
+                        format!("{} (in composite function)", message.text)
+                    };
+                    return render(
+                        &self.path.to_string_lossy(),
+                        &self.text,
+                        Diagnostic(*site, 1, message),
+                    );
+                }
+            }
+        }
         render(
             &self.path.to_string_lossy(),
             self.expansion
@@ -267,7 +287,14 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
         }
         for path in discovered {
             let previous = sources.last().expect("entry source exists");
-            let start = previous.start + previous.text.len() + 1;
+            let start = previous.start
+                + previous
+                    .expansion
+                    .as_ref()
+                    .map_or(previous.text.len(), |e| {
+                        e.core.len().max(previous.text.len())
+                    })
+                + 1;
             sources.push(Source::read(path, start)?);
         }
         imports.push(aliases);
@@ -351,6 +378,12 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
     .map_err(report)?;
     let verified = check::check(&admitted).map_err(report)?;
     if let Some(output) = output {
+        if sources
+            .iter()
+            .any(|s| s.expansion.as_ref().is_some_and(|e| e.mixed))
+        {
+            return Err("native composite evidence requires a closed public module".into());
+        }
         use sha2::{Digest, Sha256};
         let modules: Vec<_> = sources
             .iter()

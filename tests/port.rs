@@ -4502,6 +4502,49 @@ fn mr036_unseen_source_complete_domain_and_preservation() {
 }
 
 #[test]
+fn cl04_ordinary_operations_and_composite_boundaries() {
+    let post="type N=natural where itself<=10 bundle P{x:N y:N}where itself.x+itself.y==10 function relay(p:P)->P{return p}";
+    forge("check",&format!("{post} function wrong(a:P,b:P)->P{{bind p to relay(a) bind q to relay(b) return P{{x:p.x y:q.y}}}}"),Some("proof"));
+    forge(
+        "check",
+        &format!("{post} function wrong(a:P)->P{{return P{{x:a.x y:a.x}}}}"),
+        Some("proof"),
+    );
+    let active = "bundle P{x:natural} function read()->natural{bind p to P{x:9} return p.x}";
+    forge("check",&format!("{active} linear resource R function pass(r:R)->R{{return r}} function other()->natural ! {{Disk}} {{return 8}}"),None);
+    forge(
+        "check",
+        "either Flag{A B} linear resource R function pass(r:R)->R{return r}",
+        None,
+    );
+    forge("check","linear resource R bundle P{x:natural} function take(p:P)->natural{return p.x} function bad()->natural{return take(7)}",Some("composite interface"));
+    let dir = std::env::temp_dir().join(format!("mairon-mixed-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("helper.mai"),
+        "bundle Unused{x:natural} export function get()->natural{return 4}",
+    )
+    .unwrap();
+    let main = dir.join("main.mai");
+    fs::write(
+        &main,
+        format!("import helper {active} function main()->natural{{return helper.get()+read()}}"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg("check")
+        .arg(main)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cl04_rejects_invalid_structure_and_stale_variants() {
     for (source,reason) in [
         ("bundle A{x:natural} bundle B{x:natural} function f()->A{return B{x:0}}","nominal"),
@@ -4511,7 +4554,7 @@ fn cl04_rejects_invalid_structure_and_stale_variants() {
         ("bundle A{x:A}","recursive"),
         ("bundle A{x:B} either B{Y{z:A}}","recursive"),
         ("bundle A{x:FileHandle}","copyable"),
-        ("linear resource Socket bundle A{x:Socket}","pure module"),
+        ("linear resource Socket bundle A{x:Socket}","copyable"),
         ("bundle A{x:Unseen<bool>}","identifier"),
         ("bundle A{x:bool} function f()->bool{bind a to A{x:Unseen(true)} return a.x}","unknown"),
         ("either T{A B} either U{A B} function f(t:T)->bool{return t==U.A}","unrelated"),
@@ -4584,6 +4627,247 @@ function swap(p:P)->P {return P{x:p.y y:p.x}} function main()->natural{bind p to
     function choose(b:bool)->Choice{if b{return Choice.A}else{return Choice.B{n:19}}}
     function main()->natural{bind x to choose(false) if x==Choice.A{return 1} return x.n}"#.to_owned(),19)
     ];
+    cases.extend([
+        (
+            r#"type Amount = natural where itself <= 100
+
+bundle Allocation {
+    available: Amount
+    allocated: Amount
+} where itself.available + itself.allocated == 100
+
+function distribute(amount: Amount) -> Allocation {
+    start allocation at Allocation {
+        available: 100
+        allocated: 0
+    }
+
+    while allocation.allocated < amount {
+        set allocation to Allocation {
+            available: allocation.available - 1
+            allocated: allocation.allocated + 1
+        }
+    }
+
+    return allocation
+}
+
+function main() -> natural {
+    bind allocation to distribute(30)
+    return allocation.allocated
+}"#
+            .to_owned(),
+            30,
+        ),
+        (
+            r#"type Capacity = natural where itself <= 100
+
+bundle Allocation {
+    available: Capacity
+    allocated: Capacity
+} where itself.available + itself.allocated == 100
+
+either AllocationOutcome {
+    Allocated {
+        allocation: Allocation
+    }
+
+    InsufficientCapacity {
+        available: Capacity
+    }
+}
+
+function allocate(
+    current: Allocation,
+    requested: Capacity
+) -> AllocationOutcome {
+    if requested <= current.available {
+        return AllocationOutcome.Allocated {
+            allocation: Allocation {
+                available: current.available - requested
+                allocated: current.allocated + requested
+            }
+        }
+    }
+
+    return AllocationOutcome.InsufficientCapacity {
+        available: current.available
+    }
+}
+
+function main() -> natural {
+    bind initial to Allocation {
+        available: 100
+        allocated: 0
+    }
+
+    bind outcome to allocate(initial, 30)
+
+    if outcome == AllocationOutcome.Allocated {
+        return outcome.allocation.allocated
+    }
+
+    return 0
+}"#
+            .to_owned(),
+            30,
+        ),
+        (
+            r#"type Capacity = natural where itself <= 100
+
+bundle Allocation {
+    available: Capacity
+    allocated: Capacity
+} where itself.available + itself.allocated == 100
+
+either AllocationOutcome {
+    Allocated {
+        allocation: Allocation
+    }
+
+    InsufficientCapacity {
+        available: Capacity
+    }
+}
+
+function allocate(
+    current: Allocation,
+    requested: Capacity
+) -> AllocationOutcome {
+    if requested <= current.available {
+        return AllocationOutcome.Allocated {
+            allocation: Allocation {
+                available: current.available - requested
+                allocated: current.allocated + requested
+            }
+        }
+    }
+
+    return AllocationOutcome.InsufficientCapacity {
+        available: current.available
+    }
+}
+
+function main() -> natural {
+    bind initial to Allocation {
+        available: 25
+        allocated: 75
+    }
+
+    bind outcome to allocate(initial, 30)
+
+    if outcome == AllocationOutcome.Allocated {
+        return outcome.allocation.allocated
+    }
+
+    return outcome.available
+}"#
+            .to_owned(),
+            25,
+        ),
+        (
+            r#"type Capacity = natural where itself <= 100
+
+bundle Allocation {
+    allocated: Capacity
+    available: Capacity
+} where 100 == itself.allocated + itself.available
+
+either AllocationOutcome {
+    Allocated {
+        allocation: Allocation
+    }
+
+    InsufficientCapacity {
+        available: Capacity
+    }
+}
+
+function allocate(
+    current: Allocation,
+    requested: Capacity
+) -> AllocationOutcome {
+    if current.available >= requested {
+        return AllocationOutcome.Allocated {
+            allocation: Allocation {
+                available: current.available - requested
+                allocated: requested + current.allocated
+            }
+        }
+    }
+
+    return AllocationOutcome.InsufficientCapacity {
+        available: current.available
+    }
+}
+
+function main() -> natural {
+    bind initial to Allocation {
+        available: 34
+        allocated: 66
+    }
+
+    bind outcome to allocate(initial, 30)
+
+    if outcome == AllocationOutcome.Allocated {
+        return outcome.allocation.allocated
+    }
+
+    return 0
+}"#
+            .to_owned(),
+            96,
+        ),
+        (
+            r#"type N=natural where itself<=20
+bundle Pair{x:N y:N}
+either Choice{Absent Present{p:Pair}}
+bundle Wrap{c:Choice ok:bool}
+function make(b:bool)->Wrap{
+ if b{return Wrap{ok:false c:Choice.Absent}}
+ start i at 0
+ while i<3{
+  start j at 0
+  while j<2{set j to j+1 if j==1{continue} if j==2{break}}
+  set i to i+1
+ }
+ return Wrap{c:Choice.Present{p:Pair{x:i y:7}} ok:true}
+}
+function main()->natural{
+ bind first to make(true)
+ bind second to make(false)
+ if first.c==Choice.Absent && second.c==Choice.Present{return second.c.p.x+second.c.p.y}
+ return 0
+}"#
+            .to_owned(),
+            10,
+        ),
+        (
+            r#"type N=natural where itself<=10 bundle P{x:N y:N}
+function flip(p:P,b:bool)->P{
+ start r at p
+ if b{set r to P{y:p.x x:p.y}}else{if p.x==2{return p}}
+ return r
+}
+function main()->natural{
+ bind a to flip(P{x:3 y:5},true)
+ bind b to flip(a,true)
+ return b.x*10+a.x
+}"#
+            .to_owned(),
+            35,
+        ),
+    ]);
+    cases.push(("bundle P{x:bool} function partial(b:bool)->P{if b{while true{}}else{return P{x:true}}} function main()->natural{bind p to partial(false) if p.x{return 1} return 0}".to_owned(),1));
+    cases.push((
+        r#"type N=natural where itself<=10
+bundle P{x:N y:N}where itself.x+itself.y==10
+function relay(p:P)->P{return p}
+function swap(p:P)->P{bind q to relay(p) return P{x:q.y y:q.x}}
+function main()->natural{bind old to P{x:2 y:8} bind new to swap(old) return new.x+old.x}"#
+            .to_owned(),
+        10,
+    ));
     for k in [2, 3, 7, 17] {
         let tags = (0..k).map(|i| format!("V{i} ")).collect::<String>();
         let fields = if k % 2 == 0 {
@@ -4641,7 +4925,7 @@ function swap(p:P)->P {return P{x:p.y y:p.x}} function main()->natural{bind p to
                 String::from_utf8_lossy(&out.stderr)
             );
             let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(record["function_correspondence"], "universal-symbolic-v7");
+            assert_eq!(record["function_correspondence"], "universal-symbolic-v8");
         }
         let run = Command::new(&image).output().unwrap();
         assert!(run.status.success());
@@ -4652,14 +4936,14 @@ function swap(p:P)->P {return P{x:p.y y:p.x}} function main()->natural{bind p to
         if index == 1 {
             let original = fs::read(&image).unwrap();
             let header = original.len() - 64;
-            assert_eq!(&original[header + 8..header + 12], &[16, 9, 5, 6]);
+            assert_eq!(&original[header + 8..header + 12], &[17, 10, 5, 6]);
             let len =
                 u64::from_le_bytes(original[header + 24..header + 32].try_into().unwrap()) as usize;
             let proof = len.next_multiple_of(4096);
             let layout =
                 u32::from_le_bytes(original[proof + 64..proof + 68].try_into().unwrap()) as usize;
             let start = proof + 68 + layout;
-            assert_eq!(&original[start..start + 2], b"C4");
+            assert_eq!(&original[start..start + 2], b"C5");
             let tag = start
                 + original[start..]
                     .windows(6)
@@ -4742,7 +5026,7 @@ fn cl04_rehashed_native_cells_and_induction_are_checked() {
             .position(|(a, b)| a != b)
             .unwrap();
         let mut h = Sha256::new();
-        h.update(b"mairon-semantic-program-v9");
+        h.update(b"mairon-semantic-program-v10");
         h.update(&changed[subject..footer]);
         changed[proof + 32..proof + 64].copy_from_slice(&h.finalize());
         let hash = Sha256::digest(&changed[..footer + 32]);
@@ -4769,6 +5053,18 @@ fn cl04_rehashed_native_cells_and_induction_are_checked() {
     };
     let leaf = if cfg!(windows) { 1024 } else { 8192 };
     let end = leaf + read32(if cfg!(windows) { 0x1b8 } else { 208 });
+    // Keep every scalar operation, proof and instruction intact. Change
+    // only the well-formed nominal input and rehash both evidence layers.
+    for (old, new) in [
+        ("'step' : 1", "'step' : 2"),
+        ("'step' < 6", "'step' < 5"),
+        ("'step' + 1", "'step' + 2"),
+    ] {
+        let at = locate(subject + 6, core, old.as_bytes());
+        let mut changed = bytes.clone();
+        changed[at..at + new.len()].copy_from_slice(new.as_bytes());
+        reject(changed);
+    }
     for prefix in [
         &[0x0f, 0xb6, 0x44, 0x24][..], // field reload displacement
         &[0x85, 0xc0, 0x0f, 0x84],     // branch destination

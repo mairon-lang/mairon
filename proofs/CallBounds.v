@@ -82,3 +82,22 @@ Theorem local_call_stays_in_module : forall caller target exported,
   visible_call caller target false exported = true <-> caller = target.
 Proof. intros. apply Nat.eqb_eq. Qed.
 End Visibility.
+
+(* The layout law is required only for valid returning values. Absence
+   of a result introduces no termination or initialized-word premise. *)
+Section ReturnInterface.
+Variables Argument Value Word : Type.
+Variable requires : Argument -> Prop.
+Variable ensures : Argument -> Value -> Prop.
+Variable pack : Value -> Word.
+Variable unpack : Word -> Value.
+Hypothesis codec : forall a v, requires a -> ensures a v -> unpack (pack v) = v.
+Variable result : Argument -> option Value.
+Hypothesis exits : forall a v, requires a -> result a = Some v -> ensures a v.
+Theorem checked_interface : forall a, requires a ->
+  option_map unpack (option_map pack (result a)) = result a.
+Proof.
+  intros a H. destruct (result a) as [v|] eqn:E; simpl; auto.
+  f_equal. eapply codec; eauto.
+Qed.
+End ReturnInterface.
