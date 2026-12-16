@@ -120,7 +120,6 @@ struct Resolve<'a> {
     bases: Map<&'a str, &'a str>,
     inactive: Map<&'a str, i128>,
     out: String,
-    projection: usize,
     fresh: usize,
     fuel: usize,
 
@@ -593,24 +592,21 @@ impl<'a> Resolve<'a> {
             return Ok(Value::leaf(ret.text, call));
         }
         let mut v = self.shape(ret, 0)?;
-        // Only deterministic public functions qualify. Arguments above
-        // are captured before the first call. Each physical call returns
-        // one independently typed value into a fresh caller local.
+        let completion = self.id();
+        self.out += &format!("bind {completion} to {call}\n");
         let mut index = 0;
         v.visit(&mut |leaf| {
+            if leaf.ty == "unit" {
+                leaf.term = completion.clone();
+                return;
+            }
             leaf.term = self.id();
             self.out += &format!(
-                "bind {} to {}result{}_{index}({})\n",
-                leaf.term,
-                self.prefix,
-                f.name.offset,
-                terms.join(",")
+                "bind {} to {}slot{}_{index}()\n",
+                leaf.term, self.prefix, f.name.offset
             );
             index += 1;
         });
-        if index == 0 {
-            return Err(ret.error("empty product return"));
-        }
         // Give each projection a fresh mathematical identity. Subsequent
         // mutable captures clear it, just as for parameter snapshots.
         v.visit(&mut |x| {
@@ -926,16 +922,19 @@ impl<'a> Resolve<'a> {
                 let mut v = self.expr(e, env)?;
                 self.expect(&mut v, ret.text, e.site())?;
                 if self.types.contains_key(ret.text) {
-                    let mut i = 0;
-                    let mut selected = None;
                     v.visit(&mut |x| {
-                        if i == self.projection {
-                            selected = Some(x.term.clone())
+                        if x.ty == "unit" {
+                            return;
                         }
-                        i += 1;
+                        let ty = if x.possible.is_empty() {
+                            quoted(x.ty)
+                        } else {
+                            format!("{}tag{}", self.prefix, self.types[x.ty].name.offset)
+                        };
+                        let name = self.id();
+                        self.out += &format!("bind {name}:{ty} to {}\n", x.term)
                     });
-                    let value = selected.ok_or_else(|| ret.error("missing return coordinate"))?;
-                    self.out += &format!("return {value}\n")
+                    self.out += "return\n"
                 } else {
                     self.out += &format!("return {}\n", v.scalar(ret)?)
                 }
@@ -1044,28 +1043,43 @@ impl<'a> Resolve<'a> {
             if product && f.name.text == "main" {
                 return Err(ret.error("unsupported composite entry result"));
             }
-            let mut results = vec![];
-            if product {
+            if f.public
+                && (product
+                    || f.parameters
+                        .iter()
+                        .any(|(_, t)| self.types.contains_key(t.name.text)))
+            {
+                return Err(f
+                    .name
+                    .error("unsupported export of a nominal composite interface"));
+            }
+            // Opaque scalar signatures for the proof language. A bottom body
+            // provides no sample value or equation. C7 maps each use to the
+            // preceding invocation's result, never to an executable function.
+            let symbol = quoted(f.name.text);
+            let result = if product {
+                let mut index = 0;
                 shape.visit(&mut |leaf| {
+                    if leaf.ty == "unit" {
+                        return;
+                    }
                     let ty = if leaf.possible.is_empty() {
                         quoted(leaf.ty)
                     } else {
                         format!("{}tag{}", self.prefix, self.types[leaf.ty].name.offset)
                     };
-                    results.push((
-                        format!("{}result{}_{}", self.prefix, f.name.offset, results.len()),
-                        ty,
-                    ))
+                    self.out += &format!(
+                        "function {}slot{}_{index}()->{ty}{{while true{{}}}}\n",
+                        self.prefix, f.name.offset
+                    );
+                    index += 1;
                 });
-                if results.is_empty() {
-                    return Err(ret.error("empty product return"));
-                }
+                "unit".into()
             } else {
-                results.push((quoted(f.name.text), quoted(ret.text)))
-            }
-            for (index, (symbol, result)) in results.into_iter().enumerate() {
+                quoted(ret.text)
+            };
+            {
                 self.charge(ret)?;
-                self.projection = index;
                 self.facts = Context::default();
                 self.assumptions.clear();
                 let mut args = vec![];
@@ -1101,13 +1115,7 @@ impl<'a> Resolve<'a> {
                         return Err(n.error("duplicate or ambiguous parameter"));
                     }
                 }
-                if f.public
-                    && !product
-                    && !f
-                        .parameters
-                        .iter()
-                        .any(|(_, t)| self.types.contains_key(t.name.text))
-                {
+                if f.public {
                     self.out += "export "
                 }
                 self.out += &format!("function {symbol}({}) -> {result} {{\n", args.join(","));
@@ -1142,6 +1150,7 @@ fn predicate(e: &E) -> Result<()> {
 }
 
 pub(crate) struct Expansion {
+    pub products: Vec<(String, Vec<String>)>,
     pub core: String,
     pub structure: String,
     pub sites: Map<usize, usize>,
@@ -1256,7 +1265,6 @@ pub(crate) fn expand(
         bases,
         inactive: Map::new(),
         out: String::new(),
-        projection: 0,
         fresh: 0,
         fuel: crate::budget::TOKENS,
 
@@ -1299,10 +1307,11 @@ pub(crate) fn expand(
             ));
         }
     }
-    crate::council::correspondence::check(&structure, &core, imported)
+    let products = crate::council::correspondence::check(&structure, &core, imported)
         .map_err(|why| Diagnostic(0, 1, format!("Council structural replay: {why}").into()))?;
     if !active {
         return Ok(Some(Expansion {
+            products: vec![],
             core: erased,
             structure: String::new(),
             sites: Map::new(),
@@ -1310,15 +1319,13 @@ pub(crate) fn expand(
     }
     let mut sites = Map::new();
     for f in &p.functions {
-        if let Some(at) = core
-            .find(&format!("function '{}'(", f.name.text))
-            .or_else(|| core.find(&format!("function {prefix}result{}_0(", f.name.offset)))
-        {
+        if let Some(at) = core.find(&format!("function '{}'(", f.name.text)) {
             sites.insert(at, origins[&f.name.offset]);
         }
     }
     let structure = format!("{structure}\n{core}");
     Ok(Some(Expansion {
+        products,
         core: core + &ordinary,
         structure,
         sites,

@@ -106,6 +106,7 @@ pub(crate) struct VerifiedPublicProgram {
     loop_exits: HashMap<(usize, usize), super::interval::LoopDomain>,
     contract: EntryContract,
     result: EntryResult,
+    pub(crate) products: super::interface::Products,
     semantic_digest: [u8; 32],
 }
 
@@ -158,6 +159,7 @@ pub(crate) struct AdmittedProgram<'a> {
     loop_exits: HashMap<(usize, usize), super::interval::LoopDomain>,
     contract: EntryContract,
     result: EntryResult,
+    pub(crate) products: super::interface::Products,
     semantic_digest: [u8; 32],
 }
 
@@ -209,7 +211,7 @@ pub(crate) fn admit_with_structure<'a>(
     )?;
     let bytes = if let Some(s) = structure {
         [
-            b"C6".as_slice(),
+            b"C7".as_slice(),
             &(s.len() as u32).to_le_bytes(),
             s.as_bytes(),
             &bytes,
@@ -225,6 +227,7 @@ pub(crate) fn admit_with_structure<'a>(
     Ok(AdmittedProgram {
         program,
         subject: bytes,
+        products: verified.products,
         param_bounds: verified.param_bounds,
         return_bounds: verified.return_bounds,
         binding_types: verified.binding_types,
@@ -327,7 +330,7 @@ pub(super) fn split_structure(bytes: &[u8]) -> Result<(Option<&str>, &[u8])> {
     if bytes.len() > MAX_PROOF {
         return Err("structural evidence exceeds budget".into());
     }
-    if !bytes.starts_with(b"C6") {
+    if !bytes.starts_with(b"C7") {
         return Ok((None, bytes));
     }
     let len = u32::from_le_bytes(
@@ -344,12 +347,14 @@ pub(super) fn split_structure(bytes: &[u8]) -> Result<(Option<&str>, &[u8])> {
 pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     use sha2::{Digest, Sha256};
     let (structure, core) = split_structure(bytes)?;
-    if let Some(s) = structure {
+    let products = if let Some(s) = structure {
         if !core.starts_with(b"[") {
             return Err("invalid structural core".into());
         }
-        super::interface::check(s, core)?;
-    }
+        super::interface::check(s, core)?
+    } else {
+        Default::default()
+    };
     let (entry, modules, functions, contracts) = decode(core)?;
     check_modules(&modules)?;
     let table: Table = functions.iter().map(|f| (f.id, f)).collect();
@@ -407,7 +412,9 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
             if !visible {
                 return Err("public call lacks module visibility".into());
             }
-            targets.push(id);
+            if !products.reads.contains_key(&id) {
+                targets.push(id);
+            }
         }
         edges.insert(f.id, targets);
     }
@@ -416,7 +423,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     let mut repeated = HashSet::new();
     while let Some(id) = repeated_calls.pop() {
         if repeated.insert(id) {
-            if table[&id].body.cyclic() {
+            if !products.reads.contains_key(&id) && table[&id].body.cyclic() {
                 return Err("iteration-local calls require acyclic callees".into());
             }
             repeated_calls.extend(edges[&id].iter().copied());
@@ -474,8 +481,14 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
             );
         }
     }
-    let verified_domains =
-        ranges::verify(&functions, &table, &obligations, &bounds, &binding_types)?;
+    let verified_domains = ranges::verify(
+        &functions,
+        &table,
+        &obligations,
+        &bounds,
+        &binding_types,
+        &products,
+    )?;
     let contract = EntryContract::verified(
         main.result,
         verified_domains.return_bounds.get(&entry).copied(),
@@ -485,7 +498,11 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         &main.body,
         entry,
         &mut HashMap::new(),
-        &table,
+        &mut Execution {
+            functions: &table,
+            products: &products,
+            fields: Default::default(),
+        },
         &obligations,
         &mut steps,
         0,
@@ -508,7 +525,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     };
     let mut hash = Sha256::new();
     hash.update(if structure.is_some() {
-        b"mairon-semantic-program-v11".as_slice()
+        b"mairon-semantic-program-v12".as_slice()
     } else if functions.iter().any(|f| f.body.cyclic()) {
         b"mairon-semantic-program-v8"
     } else if crate::check::native::uses_unit(&functions) {
@@ -521,6 +538,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     hash.update(bytes);
     let semantic_digest: [u8; 32] = hash.finalize().into();
     Ok(VerifiedPublicProgram {
+        products,
         entry,
         functions,
         bounds,
@@ -1045,10 +1063,18 @@ impl From<&str> for Stop {
 }
 type Replay<T> = std::result::Result<T, Stop>;
 
+// Optional closed replay follows the same call/return protocol. A
+// completed product is consumed before any subsequent invocation.
+struct Execution<'a> {
+    functions: &'a Table<'a>,
+    products: &'a super::interface::Products,
+    fields: std::collections::VecDeque<(usize, Value)>,
+}
+
 fn run_expr(
     e: &Expr,
     locals: &HashMap<usize, Value>,
-    table: &Table,
+    table: &mut Execution<'_>,
     obligations: &Obligations,
     steps: &mut usize,
     depth: usize,
@@ -1078,7 +1104,20 @@ fn run_expr(
             })
         }
         Expr::Call(id, _, args) => {
-            let f = table.get(id).ok_or("missing public callee")?;
+            if table.products.reads.contains_key(id) {
+                let (slot, value) = table
+                    .fields
+                    .pop_front()
+                    .ok_or("result read outside invocation")?;
+                if slot != *id {
+                    return Err("result field order mismatch".into());
+                }
+                return Ok(value);
+            }
+            if !table.fields.is_empty() {
+                return Err("unconsumed result".into());
+            }
+            let f = table.functions.get(id).ok_or("missing public callee")?;
             let mut frame = HashMap::new();
             for ((id, _), arg) in f.parameters.iter().zip(args) {
                 let value = run_expr(arg, locals, table, obligations, steps, depth + 1)?;
@@ -1160,7 +1199,7 @@ fn run_block(
     mut b: &Block,
     function: usize,
     locals: &mut HashMap<usize, Value>,
-    table: &Table,
+    table: &mut Execution<'_>,
     obligations: &Obligations,
     steps: &mut usize,
     depth: usize,
@@ -1181,8 +1220,18 @@ fn run_block(
         }
         b = match &b.exit {
             Exit::Return(e) => {
+                if let Some(slots) = table.products.outputs.get(&function) {
+                    let start = b
+                        .bindings
+                        .len()
+                        .checked_sub(slots.len())
+                        .ok_or("incomplete product")?;
+                    for (&slot, (id, _)) in slots.iter().zip(&b.bindings[start..]) {
+                        table.fields.push_back((slot, locals[id]));
+                    }
+                }
                 return run_expr(e, locals, table, obligations, steps, depth + 1)
-                    .map(Outcome::Return)
+                    .map(Outcome::Return);
             }
             Exit::Loop {
                 condition,
@@ -1248,7 +1297,7 @@ fn run_block(
                     continue;
                 }
                 let t = super::induction::Proof::establish(condition, body, carried, &|id| {
-                    callee(table, id)
+                    callee(table.functions, id)
                 })
                 .ok_or("invalid recurrence")?;
                 let initial = locals.get(&t.driver).ok_or("missing driver")?.number()?;
@@ -1307,7 +1356,7 @@ fn run_block(
 fn run_branch<'a>(
     branch: &'a Exit,
     locals: &HashMap<usize, Value>,
-    table: &Table,
+    table: &mut Execution<'_>,
     obligations: &Obligations,
     steps: &mut usize,
     depth: usize,

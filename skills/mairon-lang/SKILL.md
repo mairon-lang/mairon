@@ -27,7 +27,7 @@ function main() -> natural {
 
 Use `set` with available mutable public whole numbers or Booleans. Each branch has its own state and lexical scope. Forge checks the state from each continuing arm before subsequent statements. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
 
-Use a `bundle` for fields that belong together and an `either` for exclusive alternatives. Name every field once in a constructor. Use public copyable fields and give numerical parameters finite refinements. A result can combine full-width natural and integer fields, Boolean, unit and nested values. Functions can return through conditionals, early exits and loops. Keep composite types local to their module and use exported scalar functions across imports. A comparison with a qualified alternative checks its identity. Access a payload only after establishing its alternative.
+Use a `bundle` for fields that belong together and an `either` for exclusive alternatives. Name every field once in a constructor. For `bundle Done {}` use `Done {}`. A call executes once even when the result needs no data bytes. Use public copyable fields and give numerical parameters finite refinements. A result can combine full-width natural and integer fields, Boolean, unit and nested values. Functions can return through conditionals, early exits and loops. Keep composite types local to their module. Export only scalar interfaces across imports. A comparison with a qualified alternative checks its identity. Access a payload only after establishing its alternative.
 
 ```mairon
 type Count = natural where itself <= 100

@@ -400,6 +400,7 @@ enum SymExpr {
     Binary(Arithmetic, usize, usize),
     Compare(Comparison, usize, usize),
     Call(usize, Vec<usize>),
+    Field(usize, usize), // result signature and invocation-local binding
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -665,6 +666,8 @@ struct LoopTarget {
     breaks: bool,
 }
 struct FunctionVerifier<'a> {
+    products: &'a super::interface::Products,
+    publish: VecDeque<(u32, Width, usize)>,
     targets: Vec<LoopTarget>,
     func: &'a Function,
     layout: &'a FunctionLayout,
@@ -759,6 +762,17 @@ impl<'a> FunctionVerifier<'a> {
         }
     }
 
+    fn field_rep(&self, id: usize) -> Result<IntRep, String> {
+        if self.func_table[&id].result == crate::check::native::Signature::Bool {
+            return Ok(IntRep::U8);
+        }
+        self.return_bounds
+            .get(&id)
+            .copied()
+            .and_then(IntRep::for_bounds)
+            .ok_or_else(|| "missing verified field representation".into())
+    }
+
     fn step_until_event(
         &mut self,
         mut pc: usize,
@@ -767,6 +781,12 @@ impl<'a> FunctionVerifier<'a> {
         stop_at_jump: bool,
     ) -> Result<StepEvent, String> {
         self.stores.clear();
+        // One transient result window. Each field must be copied to
+        // disjoint local storage before control can leave this sequence.
+        let mut receives = VecDeque::<(u32, IntRep, SymVal)>::new();
+        let mut saving = false;
+        let mut limit = 0;
+        let mut saved_end = 0;
         let shadow = abi_shadow_space(self.windows);
         let param_regs = abi_param_regs(self.windows);
         loop {
@@ -782,6 +802,31 @@ impl<'a> FunctionVerifier<'a> {
                 .ok_or("machine execution jumped off instruction boundary")?;
             self.visited[pc] = true;
             let next_pc = pc + len;
+            if let Some(&(offset, rep, value)) = receives.front() {
+                if saving {
+                    let Inst::StoreRep(AbiReg::Rax, width, dst) = inst else {
+                        return Err("missing result snapshot".into());
+                    };
+                    if width != Width::from_rep(rep) || dst < limit || dst < saved_end {
+                        return Err("overlapping or invalid result snapshot".into());
+                    }
+                    saved_end = dst
+                        .checked_add(width.bytes())
+                        .ok_or("invalid result location")?;
+                    receives.pop_front();
+                    saving = false;
+                } else {
+                    // A qword MOV is identical for both signednesses.
+                    let load = if rep == IntRep::I64 { IntRep::U64 } else { rep };
+                    if !matches!(inst,Inst::LoadRep(AbiReg::Rax,r,d) if r==load && d==offset) {
+                        return Err("wrong result storage or field representation".into());
+                    }
+                    state.regs.insert(AbiReg::Rax, value);
+                    saving = true;
+                    pc = next_pc;
+                    continue;
+                }
+            }
             match inst {
                 Inst::SubRsp(_) | Inst::ProbeFrame => {
                     return Err("unexpected stack prologue operation inside function body".into())
@@ -831,6 +876,21 @@ impl<'a> FunctionVerifier<'a> {
                         return Err("stack store with unbalanced stack".into());
                     }
                     let w = width.bytes();
+                    if disp >= self.frame_size {
+                        let (offset, expected, id) = self
+                            .publish
+                            .pop_front()
+                            .ok_or("unauthorized caller write")?;
+                        if !self.arena.obligations.is_empty()
+                            || disp != offset
+                            || width != expected
+                            || !self.matches_carried_cell(state.regs.get(&reg).copied(), id)
+                        {
+                            return Err("wrong aggregate return field or storage".into());
+                        }
+                        pc = next_pc;
+                        continue;
+                    }
                     if disp % w != 0 || disp + w > self.frame_size {
                         return Err("stack store outside local frame bounds".into());
                     }
@@ -1262,7 +1322,34 @@ impl<'a> FunctionVerifier<'a> {
                     state.regs.clear();
                     let outgoing_end =
                         shadow + (physical_count.saturating_sub(param_regs.len()) as u32) * 8;
-                    state.stack.invalidate(0, outgoing_end);
+                    limit = outgoing_end;
+                    saved_end = 0;
+                    if let Some(slots) = self.products.outputs.get(&callee.id) {
+                        for &slot in slots {
+                            let (field, bounds) = self
+                                .arena
+                                .obligations
+                                .pop_front()
+                                .ok_or("missing call result")?;
+                            if !matches!(self.arena.exprs.get(field),Some(SymExpr::Field(s,_)) if *s==slot)
+                            {
+                                return Err("result belongs to another invocation".into());
+                            }
+                            let rep = self.field_rep(slot)?;
+                            let value = if let Some(b) = bounds {
+                                path_bounds.insert(field, b);
+                                SymVal::Int(field)
+                            } else {
+                                SymVal::Bool(field)
+                            };
+                            receives.push_back((limit, rep, value));
+                            limit += 8;
+                            if limit > self.frame_size {
+                                return Err("insufficient caller result storage".into());
+                            }
+                        }
+                    }
+                    state.stack.invalidate(0, limit);
                     let ret_val = match callee.result.family() {
                         Some(_) => {
                             path_bounds.insert(id, rb.ok_or("numeric call evidence lacks bounds")?);
@@ -1351,6 +1438,21 @@ impl<'a> FunctionVerifier<'a> {
         mut input: Incoming,
     ) -> Result<Vec<Incoming>, String> {
         for (id, expr) in &block.bindings {
+            if let Expr::Call(slot, _, _) = expr {
+                if self.products.reads.contains_key(slot) {
+                    let field = self.arena.intern(SymExpr::Field(*slot, *id));
+                    let bounds = self.return_bounds.get(slot).copied();
+                    self.arena.obligations.push_back((field, bounds));
+                    let value = if let Some(b) = bounds {
+                        input.bounds.insert(field, b);
+                        SymVal::Int(field)
+                    } else {
+                        SymVal::Bool(field)
+                    };
+                    input.env.insert(*id, value);
+                    continue;
+                }
+            }
             let value = self.arena.eval_semantic(
                 expr,
                 &input.env,
@@ -1430,6 +1532,34 @@ impl<'a> FunctionVerifier<'a> {
                     self.func_table,
                     self.return_bounds,
                 )?;
+                if let Some(slots) = self.products.outputs.get(&self.func.id) {
+                    let args = self
+                        .func
+                        .parameters
+                        .iter()
+                        .filter(|(_, sig)| *sig != crate::check::native::Signature::Unit)
+                        .count();
+                    let stack = args.saturating_sub(abi_param_regs(self.windows).len());
+                    let base =
+                        self.frame_size + 8 + abi_shadow_space(self.windows) + 8 * stack as u32;
+                    let start = block
+                        .bindings
+                        .len()
+                        .checked_sub(slots.len())
+                        .ok_or("incomplete return bindings")?;
+                    for (i, (&slot, (id, _))) in
+                        slots.iter().zip(&block.bindings[start..]).enumerate()
+                    {
+                        let field = input.env[id]
+                            .id()
+                            .ok_or("missing aggregate field identity")?;
+                        self.publish.push_back((
+                            base + 8 * i as u32,
+                            Width::from_rep(self.field_rep(slot)?),
+                            field,
+                        ));
+                    }
+                }
                 let StepEvent::Return(actual) =
                     self.step_until_event(input.pc, &mut input.state, &mut input.bounds, false)?
                 else {
@@ -1659,7 +1789,7 @@ impl<'a> FunctionVerifier<'a> {
     }
 
     fn complete_segment(&self) -> Result<(), String> {
-        if self.arena.obligations.is_empty() {
+        if self.arena.obligations.is_empty() && self.publish.is_empty() {
             Ok(())
         } else {
             Err("machine segment omitted a verified semantic operation".into())
@@ -1773,7 +1903,7 @@ pub(crate) fn verify_module(
     if code.len() < 6 || code.len() > MAX_CODE_SIZE {
         return Err("invalid public native module size".into());
     }
-    if layouts.len() != program.functions().len() {
+    if layouts.len() + program.products.reads.len() != program.functions().len() {
         return Err("native function table length disagrees with semantic program".into());
     }
     let func_table: HashMap<usize, &Function> =
@@ -1796,7 +1926,7 @@ pub(crate) fn verify_module(
         {
             return Err("invalid native function stack frame size".into());
         }
-        if !seen_ids.insert(layout.id) {
+        if program.products.reads.contains_key(&layout.id) || !seen_ids.insert(layout.id) {
             return Err("duplicate native function layout".into());
         }
         let func = *func_table
@@ -1937,6 +2067,8 @@ pub(crate) fn verify_module(
         };
 
         let mut verifier = FunctionVerifier {
+            products: &program.products,
+            publish: VecDeque::new(),
             func,
             layout,
             layout_map: &layout_map,

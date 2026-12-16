@@ -90,10 +90,14 @@ fn abi_param_regs(abi: TargetAbi) -> &'static [ParamReg] {
 }
 
 impl Function {
-    fn max_call_args(&self) -> Option<usize> {
+    fn max_call_args(&self, abi: TargetAbi) -> Option<usize> {
         let mut max: Option<usize> = None;
         for b in &self.blocks {
             for (_, op) in &b.instructions {
+                if let Op::Receive(args, index) = op {
+                    let cells = (*args).max(abi.register_param_count()) + index + 1;
+                    max = Some(max.unwrap_or_default().max(cells));
+                }
                 if let Op::Call(_, args) = op {
                     let physical = args
                         .iter()
@@ -127,7 +131,7 @@ impl Functions {
                 ));
             };
             let start = code.len();
-            let layout = FrameLayout::compute(abi, &f.reg_info, f.max_call_args())
+            let layout = FrameLayout::compute(abi, &f.reg_info, f.max_call_args(abi))
                 .map_err(EncodeError::Capacity)?;
             let frame_size = layout.frame_size;
             let mut emitter = FunctionEmitter {
@@ -422,6 +426,30 @@ impl FunctionEmitter<'_> {
                     // CMP RAX, RCX; SETcc AL; MOVZX EAX, AL
                     self.code
                         .extend([0x48, 0x39, 0xc8, 0x0f, cc, 0xc0, 0x0f, 0xb6, 0xc0]);
+                }
+                Op::Receive(args, index) => {
+                    let cell = (*args).max(self.layout.abi.register_param_count()) + index;
+                    let off = self
+                        .layout
+                        .outgoing_arg_offset(cell)
+                        .ok_or_else(|| EncodeError::invalid("missing aggregate storage"))?;
+                    self.emit_load_rep(REG_RAX, self.local_rep(*dest)?, off);
+                }
+                Op::Publish(src, index, rep, _) => {
+                    let Parameters::Public(params) = &f.parameters else {
+                        return Err(EncodeError::invalid("invalid aggregate signature"));
+                    };
+                    let args = params
+                        .iter()
+                        .filter(|(_, sig, _)| *sig != Signature::Unit)
+                        .count();
+                    let cell = args.max(self.layout.abi.register_param_count()) + index;
+                    let off = self
+                        .layout
+                        .stack_param_offset(cell)
+                        .ok_or_else(|| EncodeError::invalid("invalid aggregate offset"))?;
+                    self.emit_load_rep(REG_RAX, self.local_rep(*src)?, self.local_offset(*src)?);
+                    self.emit_store_rep(REG_RAX, *rep, off);
                 }
                 Op::Call(callee_id, args) => {
                     let args: Vec<Reg> = args

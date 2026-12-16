@@ -39,6 +39,7 @@ pub(crate) fn scalar_exports(p: &Program) -> BTreeMap<String, &'static str> {
 
 /// Resolved program. Only the source checker can promote it to a VerifiedProject.
 pub(crate) struct TypedProject<'a> {
+    pub outputs: HashMap<usize, Vec<usize>>,
     pub source_digest: [u8; 32],
     pub bounds: HashMap<usize, (usize, usize)>,
     pub sites: Vec<(usize, usize, usize)>,
@@ -305,7 +306,28 @@ impl<'a> TypedProject<'a> {
                 "call bounds disagree with admitted syntax".into(),
             ));
         }
+        let mut outputs = HashMap::new();
+        for program in programs.iter().filter(|p| !p.products.is_empty()) {
+            let declarations: HashMap<_, _> = program
+                .functions
+                .iter()
+                .map(|f| (f.name.text, f.name.offset))
+                .collect();
+            let resolve = |name: &String| {
+                declarations
+                    .get(name.as_str())
+                    .copied()
+                    .ok_or_else(|| Diagnostic(0, 1, "missing product signature".into()))
+            };
+            for (name, fields) in &program.products {
+                outputs.insert(
+                    resolve(name)?,
+                    fields.iter().map(resolve).collect::<Result<_, _>>()?,
+                );
+            }
+        }
         Ok(Self {
+            outputs,
             source_digest,
             bounds,
             sites,

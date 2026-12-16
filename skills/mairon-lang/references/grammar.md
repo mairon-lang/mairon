@@ -8,7 +8,7 @@ fields      = "{" { name ":" name } "}" ;
 alternative = name [ fields ] ;
 relation    = field_sum relop field_sum ;
 field_sum   = (* arithmetic using itself.field paths and whole numbers *) ;
-constructor = name [ "." name ] "{" name ":" expr { name ":" expr } "}" ;
+constructor = name "{" "}" | name [ "." name ] "{" name ":" expr { name ":" expr } "}" ;
 resource    = "linear" "resource" name ;
 refinement  = "type" name "=" ( "natural" | "integer" ) "where" comparison { "&&" comparison } ;
 comparison  = "itself" relop signed_num ;
@@ -37,11 +37,11 @@ scalar_type = "natural" | "integer" | "bool" | name ;
 
 Binding annotations can name local composites. Use public numbers, Booleans, unit or finite nested composites. Declare one or more alternatives. Write `Light.Red` for a payloadless value. In `x == T.A`, the right side designates the alternative, including when it requires fields. Compare two values of the same declaration for full equality. A returning arm can exclude a variant from a later continuation. In composite functions `else if` and short-circuit `&&` are available in conditionals.
 
-Use named, nonempty initializers for bundles and payloads. Fields may appear in any order. Keep the two sides of a bundle predicate in the same numerical family and use `==`, `<`, `<=`, `>` or `>=`. Use finite input domains. The checker can use an input bundle's linear equality together with a comparison on its immutable fields. Change related fields together with a whole-value assignment.
+Name all fields of a bundle or payload. Use empty braces only for a declared empty bundle, such as `Done {}` for `bundle Done {}`. Use the qualified name alone for a payloadless alternative. Fields may appear in any order. Keep the two sides of a bundle predicate in the same numerical family and use `==`, `<`, `<=`, `>` or `>=`. Use finite input domains. The checker can use an input bundle's linear equality together with a comparison on its immutable fields. Change related fields together with a whole-value assignment.
 
-Return bundles and Either values directly, including from early exits and after loops. Each numerical result field uses independent bounds. Mixed natural and integer fields are supported. Forge emits a separate pure call per result coordinate, so nested calls may exhaust computation or proof budgets. Loop guards needing temporaries and complex relational proofs can also fail verification. Keep `main` numerical or unit.
+Return bundles and Either values directly, including from early exits and after loops. Each numerical result field uses independent bounds. Mixed natural and integer fields are supported. One invocation supplies the entire result. Unit and empty bundle fields need no data slots. They still require the call to complete. Large values and nested calls can exhaust frame, stack or proof budgets. Loop guards needing temporaries and complex relational proofs can also fail verification. Keep `main` numerical or unit.
 
-Use ordinary direct imports and exported scalar functions in public native projects. Both callers and imported functions can use local composites. A composite signature cannot cross an import boundary. Keep resource and effect operations separate from composite operations for checking. Active native composites require an effect-free public project. Protected or ownership-bearing fields remain unsupported.
+Use ordinary direct imports and exported scalar functions in public native projects. Both callers and imported functions can use local composites. Forge rejects `export` on functions with composite parameters or results. Keep resource and effect operations separate from composite operations for checking. Active native composites require an effect-free public project. Protected or ownership-bearing fields remain unsupported.
 
 `Disk.open` requires a shared `FileRead` parameter bound to the target file. A path literal cannot authorize access. The success arm binds an owned built-in `FileHandle`. `Disk.close` consumes an owned `FileHandle`. Both require the `Disk` capability.
 

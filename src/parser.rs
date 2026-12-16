@@ -176,6 +176,7 @@ pub struct Composite<'a> {
 type Fields<'a> = Vec<(Token<'a>, Token<'a>)>;
 #[derive(Debug, Default)]
 pub struct Program<'a> {
+    pub products: Vec<(String, Vec<String>)>,
     pub composites: Vec<Composite<'a>>,
     pub structure: Option<String>,
     pub imports: Vec<Token<'a>>,
@@ -766,6 +767,15 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnostic> {
+    // An empty initializer has no first field to distinguish it from
+    // an empty statement block. Only a declared bundle name can start it.
+    let empty: std::collections::HashSet<_> = tokens
+        .windows(4)
+        .filter(|w| {
+            w[0].kind == "keyword" && w[0].text == "bundle" && w[2].text == "{" && w[3].text == "}"
+        })
+        .map(|w| w[1].text)
+        .collect();
     let mut p = Parser {
         qualified_calls: tokens
             .windows(4)
@@ -776,6 +786,12 @@ pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnost
             .windows(3)
             .filter(|w| w[0].text == "{" && w[1].kind == "identifier" && w[2].text == ":")
             .map(|w| w[0].offset)
+            .chain(
+                tokens
+                    .windows(3)
+                    .filter(|w| empty.contains(w[0].text) && w[1].text == "{" && w[2].text == "}")
+                    .map(|w| w[1].offset),
+            )
             .collect(),
         structural: tokens
             .iter()

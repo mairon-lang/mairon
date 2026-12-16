@@ -58,7 +58,7 @@ struct Witness<'a> {
     rest: &'a str,
     prefix: String,
     used: Set<usize>,
-    projection: usize,
+    products: Vec<(String, Vec<String>)>,
     result_ids: usize,
     fuel: usize,
     facts: Context,
@@ -216,20 +216,24 @@ impl<'a> Witness<'a> {
             return Ok(Place::scalar(ty, call));
         }
         let mut v = self.schema(ty, 0)?;
+        self.eat("bind ")?;
+        let done = self.fresh()?;
+        self.eat(&format!(" to {call}\n"))?;
         let mut slot = 0;
         v.each(&mut |x| {
+            if x.ty == "unit" {
+                x.text = done.clone();
+                return Ok(());
+            }
             self.eat("bind ")?;
             x.text = self.fresh()?;
             self.eat(&format!(
-                " to {}result{}_{slot}({})\n",
-                self.prefix,
-                f.name.offset,
-                inputs.join(",")
+                " to {}slot{}_{slot}()\n",
+                self.prefix, f.name.offset
             ))?;
             slot += 1;
             Ok(())
         })?;
-        require(slot != 0)?;
         // The live call edge supplies the verified nominal postcondition.
         // Allocate distinct atoms even for two calls of the same function.
         v.each(&mut |x| {
@@ -793,13 +797,19 @@ impl<'a> Witness<'a> {
                 let mut x = self.eval(e, env)?;
                 self.expect(&mut x, ret)?;
                 if self.decl(ret).is_some() {
-                    let mut values = vec![];
                     x.each(&mut |leaf| {
-                        values.push(leaf.text.clone());
-                        Ok(())
+                        if leaf.ty == "unit" {
+                            return Ok(());
+                        }
+                        self.eat("bind ")?;
+                        self.fresh()?;
+                        let sig = match self.decl(leaf.ty) {
+                            Some(d) => format!("{}tag{}", self.prefix, d.name.offset),
+                            None => format!("'{}'", leaf.ty),
+                        };
+                        self.eat(&format!(":{sig} to {}\n", leaf.text))
                     })?;
-                    let field = values.get(self.projection).ok_or("missing return field")?;
-                    self.eat(&format!("return {field}\n"))?
+                    self.eat("return\n")?
                 } else {
                     self.eat(&format!("return {}\n", x.text))?
                 }
@@ -816,7 +826,7 @@ impl<'a> Witness<'a> {
         }
         Ok(false)
     }
-    fn verify(mut self) -> Check<()> {
+    fn verify(mut self) -> Check<Vec<(String, Vec<String>)>> {
         let p = self.p;
         require(!p.composites.is_empty() && p.resources.is_empty())?;
         for m in &p.imports {
@@ -899,45 +909,44 @@ impl<'a> Witness<'a> {
             )?;
             let ret = f.result.name.text;
             let mut shape = self.schema(ret, 0)?;
-            // A product is the tuple of projections of ONE deterministic
-            // computation on the same captured arguments. Validate every
-            // implementation against that body, including all live exits.
             let product = self.decl(ret).is_some();
-            let mut slots = vec![];
-            if product {
+            if f.public {
+                require(
+                    !product
+                        && f.parameters
+                            .iter()
+                            .all(|(_, t)| self.decl(t.name.text).is_none()),
+                )?;
+            }
+            let result = if product {
                 require(f.name.text != "main")?;
+                let mut slots = vec![];
                 shape.each(&mut |leaf| {
+                    if leaf.ty == "unit" {
+                        return Ok(());
+                    }
                     let sig = match self.decl(leaf.ty) {
                         Some(d) => format!("{}tag{}", self.prefix, d.name.offset),
                         None => format!("'{}'", leaf.ty),
                     };
-                    slots.push(sig);
+                    let key = format!("{}slot{}_{}", self.prefix, f.name.offset, slots.len());
+                    self.eat(&format!("function {key}()->{sig}{{while true{{}}}}\n"))?;
+                    slots.push(key);
                     Ok(())
                 })?;
-                require(!slots.is_empty())?;
+                self.products.push((f.name.text.into(), slots));
+                "unit".into()
             } else {
-                slots.push(format!("'{ret}'"))
-            }
-            for (index, result) in slots.into_iter().enumerate() {
+                format!("'{ret}'")
+            };
+            {
                 self.charge()?;
-                self.projection = index;
                 self.facts = Context::default();
                 self.assumptions.clear();
-                if product {
-                    self.eat(&format!(
-                        "function {}result{}_{index}(",
-                        self.prefix, f.name.offset
-                    ))?
-                } else {
-                    if f.public
-                        && f.parameters
-                            .iter()
-                            .all(|(_, t)| self.decl(t.name.text).is_none())
-                    {
-                        self.eat("export ")?
-                    }
-                    self.eat(&format!("function '{}'(", f.name.text))?
+                if f.public {
+                    self.eat("export ")?
                 }
+                self.eat(&format!("function '{}'(", f.name.text))?;
                 let mut first = true;
                 let mut env = Map::new();
                 for (n, t) in &f.parameters {
@@ -982,7 +991,8 @@ impl<'a> Witness<'a> {
         for s in std::mem::take(&mut self.predicates).values() {
             self.eat(s)?
         }
-        require(self.rest.is_empty())
+        require(self.rest.is_empty())?;
+        Ok(self.products)
     }
 }
 fn predicate(e: &E) -> bool {
@@ -997,7 +1007,7 @@ pub(crate) fn check(
     source: &str,
     core: &str,
     imported: &super::interface::Imports,
-) -> Result<(), String> {
+) -> Result<Vec<(String, Vec<String>)>, String> {
     let tokens = lexer::lex(source).map_err(|e| e.2.text)?;
     if tokens.len() > crate::budget::TOKENS
         || source.len() > crate::budget::SOURCE_BYTES
@@ -1033,7 +1043,7 @@ pub(crate) fn check(
         rest: core,
         prefix: format!("C{index}_"),
         used: Set::new(),
-        projection: 0,
+        products: Vec::new(),
         result_ids: 0,
         fuel: crate::budget::TOKENS,
         facts: Context::default(),

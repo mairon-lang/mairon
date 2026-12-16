@@ -228,6 +228,8 @@ enum Op {
     Binary(Arithmetic, Reg, Reg, NumFamily),
     Compare(Comparison, Reg, Reg),
     Call(usize, Vec<Reg>),
+    Receive(usize, usize),
+    Publish(Reg, usize, IntRep, Option<Bounds>),
 }
 struct LoopTarget {
     header: usize,
@@ -267,6 +269,7 @@ pub(crate) struct Functions {
 type Locals = crate::council::interval::ValueFacts<(Reg, Option<(NumFamily, Range)>)>;
 
 struct LowerContext<'a> {
+    products: &'a crate::council::interface::Products,
     targets: std::cell::RefCell<Vec<LoopTarget>>,
     functions: &'a HashMap<usize, &'a crate::check::native::Function>,
     return_bounds: &'a HashMap<usize, Bounds>,
@@ -420,7 +423,12 @@ impl Function {
                     }
                     None => (ValueType::for_signature(callee.result, None)?, None, None),
                 };
-                let r = self.emit(ops, Op::Call(*id, arg_regs), ty, bounds);
+                let op = if let Some(&(args, index)) = ctx.products.reads.get(id) {
+                    Op::Receive(args, index)
+                } else {
+                    Op::Call(*id, arg_regs)
+                };
+                let r = self.emit(ops, op, ty, bounds);
                 Ok((r, info))
             }
         }
@@ -692,6 +700,28 @@ impl Function {
             }
             Exit::Return(e) => {
                 let (r, _) = self.expr(e, &mut instructions, locals, ctx, ret_family)?;
+                if let Some(slots) = ctx.products.outputs.get(&self.id) {
+                    let start = b
+                        .bindings
+                        .len()
+                        .checked_sub(slots.len())
+                        .ok_or("missing result bindings")?;
+                    for (i, (slot, (id, _))) in slots.iter().zip(&b.bindings[start..]).enumerate() {
+                        let (src, info) = *locals.get(id).ok_or("missing aggregate result")?;
+                        let rep = if ctx.functions[slot].result == Signature::Bool {
+                            IntRep::U8
+                        } else {
+                            IntRep::for_bounds(ctx.return_bounds[slot])
+                                .ok_or("invalid result representation")?
+                        };
+                        self.emit(
+                            &mut instructions,
+                            Op::Publish(src, i, rep, info.map(|(_, range)| range.bounds())),
+                            ValueType::Unit,
+                            None,
+                        );
+                    }
+                }
                 End::Return(r)
             }
             branch => {
@@ -798,6 +828,7 @@ impl Functions {
             admitted.binding_types(),
             admitted.joined_bounds(),
             admitted.loop_exits(),
+            &admitted.products,
         )
     }
 
@@ -813,9 +844,11 @@ impl Functions {
             verified.binding_types(),
             verified.joined_bounds(),
             verified.loop_exits(),
+            &verified.products,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_parts(
         entry: usize,
         source_functions: &[crate::check::native::Function],
@@ -824,9 +857,11 @@ impl Functions {
         binding_types: &HashMap<usize, Signature>,
         joined_bounds: &HashMap<usize, Bounds>,
         loop_exits: &HashMap<(usize, usize), crate::council::interval::LoopDomain>,
+        products: &crate::council::interface::Products,
     ) -> Result<Self, String> {
         let function_table = source_functions.iter().map(|f| (f.id, f)).collect();
         let ctx = LowerContext {
+            products,
             targets: Default::default(),
             functions: &function_table,
             return_bounds,
@@ -840,12 +875,15 @@ impl Functions {
         let mut others: Vec<usize> = source_functions
             .iter()
             .map(|f| f.id)
-            .filter(|&id| id != entry)
+            .filter(|&id| id != entry && !products.reads.contains_key(&id))
             .collect();
         others.sort_unstable();
         order.extend(others);
 
         for source in source_functions {
+            if products.reads.contains_key(&source.id) {
+                continue;
+            }
             let mut reg_info = Vec::with_capacity(source.parameters.len());
             let mut params = Vec::with_capacity(source.parameters.len());
             let mut locals = Locals::default();
@@ -1057,6 +1095,26 @@ impl Functions {
                         return Err("invalid machine comparison operand types".into());
                     }
                 }
+                Op::Receive(..) => {
+                    if expected_dest_ty.storage_rep().is_none() {
+                        return Err("missing result storage".into());
+                    }
+                }
+                Op::Publish(src, _, rep, path) => {
+                    let ty = reg_ty(*src, defined)?;
+                    // A guard may establish a narrower field than the
+                    // original parameter or local register representation.
+                    let valid = match (ty, path) {
+                        (ValueType::Bool, None) => *rep == IntRep::U8,
+                        (ValueType::Int(source), Some(b)) => {
+                            source.contains(*b) && rep.contains(*b)
+                        }
+                        _ => false,
+                    };
+                    if expected_dest_ty != ValueType::Unit || !valid {
+                        return Err("invalid aggregate store".into());
+                    }
+                }
                 Op::Call(callee_id, args) => {
                     let callee = self
                         .functions
@@ -1230,6 +1288,9 @@ impl Functions {
             for (dest, op) in &block.instructions {
                 let value = match op {
                     Op::Copy(source) => read(&frame, *source)?,
+                    Op::Receive(..) | Op::Publish(..) => {
+                        return Err("aggregate execution requires result storage".into())
+                    }
                     Op::Unit => None,
                     Op::Constant(v) => Some(v.value()),
                     Op::Negate(a) => {

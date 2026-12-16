@@ -16,6 +16,7 @@ pub(super) struct VerifiedDomains {
 }
 
 struct Checker<'a> {
+    products: &'a crate::council::interface::Products,
     table: &'a Table<'a>,
     obligations: &'a Obligations<'a>,
     return_bounds: HashMap<usize, Bounds>,
@@ -55,11 +56,13 @@ pub(super) fn verify(
     obligations: &Obligations,
     call_depths: &HashMap<usize, (usize, usize)>,
     binding_types: &HashMap<usize, Signature>,
+    products: &crate::council::interface::Products,
 ) -> Result<VerifiedDomains> {
     let mut order: Vec<&Function> = functions.iter().collect();
     order.sort_unstable_by_key(|f| call_depths[&f.id].0);
 
     let mut checker = Checker {
+        products,
         table,
         obligations,
         return_bounds: HashMap::new(),
@@ -70,6 +73,9 @@ pub(super) fn verify(
     let mut param_bounds = HashMap::new();
 
     for f in order {
+        if products.reads.contains_key(&f.id) {
+            continue;
+        }
         let mut locals = Locals::default();
         for &(id, ty) in &f.parameters {
             if let Scalar::Num(family) = ty.scalar() {
@@ -103,6 +109,18 @@ pub(super) fn verify(
             &mut locals,
             &mut inferred_return,
         )?;
+        // Every reachable Return above must supply all numeric fields.
+        // No update means there was no reachable return at all.
+        if let Some(fields) = products.outputs.get(&f.id) {
+            for slot in fields {
+                if let Some(family) = table[slot].result.family() {
+                    checker
+                        .return_bounds
+                        .entry(*slot)
+                        .or_insert_with(|| Range::uninhabited_output(family).bounds());
+                }
+            }
+        }
         if let Some(family) = f.result.family() {
             if inferred_return.is_none() && f.body.cyclic() {
                 continue;
@@ -454,6 +472,31 @@ impl<'a> Checker<'a> {
                 return self.block(next, function, ret_family, locals, inferred_return);
             }
             Exit::Return(e) => {
+                if let Some(slots) = self.products.outputs.get(&function) {
+                    let start = b
+                        .bindings
+                        .len()
+                        .checked_sub(slots.len())
+                        .ok_or("incomplete aggregate return")?;
+                    for (&slot, (id, _)) in slots.iter().zip(&b.bindings[start..]) {
+                        let sig = self.table[&slot].result;
+                        if self.binding_types[id].scalar() != sig.scalar() {
+                            return Err("result field signature mismatch".into());
+                        }
+                        if sig.family().is_some() {
+                            let word = *locals.get(id).ok_or("missing result field bound")?;
+                            self.require(slot, ContractSite::Return, Some(word))?;
+                            let range = self
+                                .return_bounds
+                                .get(&slot)
+                                .map_or(word.range, |b| Range::from_bounds(*b).join(word.range));
+                            if !range.fits_native() {
+                                return Err("aggregate field exceeds native bounds".into());
+                            }
+                            self.return_bounds.insert(slot, range.bounds());
+                        }
+                    }
+                }
                 let res = self.expr(e, locals, ret_family)?;
                 self.require(function, ContractSite::Return, res)?;
                 if let Some(word) = res {

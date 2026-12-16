@@ -14,7 +14,14 @@ pub(crate) struct ModuleEvidence {
     pub scalar: String,
 }
 
-pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<(), String> {
+/// Keys are project-wide declaration identities. Empty vectors still
+/// require the invocation and a checked completion edge.
+#[derive(Default)]
+pub(crate) struct Products {
+    pub outputs: HashMap<usize, Vec<usize>>,
+    pub reads: HashMap<usize, (usize, usize)>,
+}
+pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> {
     let modules: Vec<ModuleEvidence> =
         serde_json::from_str(evidence).map_err(|_| "invalid composite module evidence")?;
     if modules.is_empty()
@@ -83,7 +90,8 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<(), String> {
     {
         return Err("unbound module name".into());
     }
-    for (m, edges) in modules.iter().zip(&graph) {
+    let mut products = Products::default();
+    for ((m, edges), program) in modules.iter().zip(&graph).zip(&programs) {
         let Some(original) = &m.nominal else { continue };
         let mut visible = Imports::new();
         for (alias, &target) in edges {
@@ -103,10 +111,32 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<(), String> {
                 visible.insert((alias.clone(), f.name.text.to_owned()), family);
             }
         }
-        super::correspondence::check(original, &m.scalar, &visible)?;
+        let declarations: HashMap<_, _> =
+            program.functions.iter().map(|f| (f.name.text, f)).collect();
+        for (owner, names) in super::correspondence::check(original, &m.scalar, &visible)? {
+            let f = declarations
+                .get(owner.as_str())
+                .ok_or("missing composite declaration")?;
+            let args = f
+                .parameters
+                .iter()
+                .filter(|(_, t)| t.name.text != "unit")
+                .count();
+            let mut slots = vec![];
+            for name in names {
+                let id = declarations
+                    .get(name.as_str())
+                    .ok_or("missing result identity")?
+                    .name
+                    .offset;
+                products.reads.insert(id, (args, slots.len()));
+                slots.push(id);
+            }
+            products.outputs.insert(f.name.offset, slots);
+        }
     }
     // Source replay resolves qualified calls only through this module's
     // direct import map and the target's exported declaration identities.
     super::source::check(&programs, &graph, subject)?;
-    Ok(())
+    Ok(products)
 }

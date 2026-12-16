@@ -224,6 +224,14 @@ impl Progress {
 }
 
 impl Range {
+    /// Storage for an unreachable continuation of a product with no
+    /// returning edge. Never supplies a value or narrows a returning arm.
+    pub(super) fn uninhabited_output(family: NumFamily) -> Self {
+        match family {
+            NumFamily::Natural => Self(0, u64::MAX.into()),
+            NumFamily::Integer => Self(i64::MIN.into(), i64::MAX.into()),
+        }
+    }
     pub(crate) fn bounds(self) -> Bounds {
         Bounds {
             lo: self.0,

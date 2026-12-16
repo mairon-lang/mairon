@@ -94,7 +94,7 @@ impl PublicFormat {
             Self::Continuations => [10, 4, 2],
             Self::Unit => [11, 5, 2],
             Self::General => [15, 8, 5],
-            Self::Composite => [18, 11, 5],
+            Self::Composite => [19, 12, 6],
         }
     }
 
@@ -462,7 +462,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         6 => {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            let expected = if parsed.semantic_subject.starts_with(b"C6") {
+            let expected = if parsed.semantic_subject.starts_with(b"C7") {
                 PublicFormat::Composite
             } else {
                 PublicFormat::of(verified.functions(), verified.result())
@@ -475,13 +475,16 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
             }
             machine = Some((
                 verified.contract(),
-                verified.functions().iter().any(|f| f.body.cyclic()),
+                verified
+                    .functions()
+                    .iter()
+                    .any(|f| !verified.products.reads.contains_key(&f.id) && f.body.cyclic()),
             ));
             Rule::Machine
         }
         5 if i128::from(replay_expression(proof)?) == result.number()?.0 => Rule::NativeAdd,
         3 => {
-            if proof.get(32..34) == Some(b"C6") {
+            if proof.get(32..34) == Some(b"C7") {
                 return Err("composites require machine correspondence".into());
             }
             let verified =
@@ -604,7 +607,7 @@ pub fn verify(
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
         record["function_correspondence"] = if claim.format == PublicFormat::Composite {
-            "universal-symbolic-v9"
+            "universal-symbolic-v10"
         } else if claim.format == PublicFormat::General {
             "universal-symbolic-v6"
         } else if matches!(

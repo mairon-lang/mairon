@@ -195,6 +195,9 @@ impl Source {
         let mut p =
             parser::parse(tokens, self.start + input.len()).map_err(|error| self.render(error))?;
         p.structure = self.project_evidence.clone();
+        if let Some(e) = &self.expansion {
+            p.products = e.products.clone()
+        }
         Ok(p)
     }
 

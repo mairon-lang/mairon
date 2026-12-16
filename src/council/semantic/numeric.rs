@@ -250,6 +250,7 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
         }
     }
     let mut replay = Replay {
+        fields: HashMap::new(),
         ir,
         domains,
         established_returns: HashSet::new(),
@@ -260,8 +261,17 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
     };
     let mut order: Vec<_> = ir.functions.iter().collect();
     order.sort_unstable_by_key(|f| std::cmp::Reverse(ir.bounds[&f.contract.name.offset].0));
+    let slots: HashSet<_> = ir.outputs.values().flatten().copied().collect();
+    let signatures: HashMap<_, _> = ir
+        .functions
+        .iter()
+        .map(|f| (f.contract.name.offset, f.contract.result))
+        .collect();
     for f in order {
         let c = &f.contract;
+        if slots.contains(&c.name.offset) {
+            continue;
+        }
         let mut locals = Locals::default();
         for (p, _) in &c.parameters {
             let id = p.name.offset;
@@ -279,6 +289,22 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
             && replay.coverage.trusted_returns.len() == trusted_before
         {
             replay.established_returns.insert(c.name.offset);
+            if let Some(outputs) = ir.outputs.get(&c.name.offset) {
+                for &slot in outputs {
+                    replay.established_returns.insert(slot);
+                    let range = match replay.fields.get(&slot) {
+                        Some(r) => *r,
+                        None => match signatures[&slot] {
+                            Type::Num(family, None) => Some(Range::uninhabited_output(family)),
+                            _ => None,
+                        },
+                    };
+                    if let Some(r) = range {
+                        replay.inferred_returns.insert(slot, r);
+                        replay.coverage.inferred_returns.insert(slot, r.bounds());
+                    }
+                }
+            }
             if let Some(r) = ret_range {
                 replay.inferred_returns.insert(c.name.offset, r);
                 replay
@@ -292,6 +318,7 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
 }
 
 struct Replay<'a, 'r> {
+    fields: HashMap<usize, Option<Range>>,
     ir: &'r TypedProject<'a>,
     domains: HashMap<usize, Domain>,
     established_returns: HashSet<usize>,
@@ -661,6 +688,23 @@ impl Replay<'_, '_> {
             End::Unreachable(_) | End::Transfer { .. } => return false,
             End::Fallthrough { .. } => return true,
             End::Return { value, trusted } => {
+                // Every terminal binding is checked above. A missing range
+                // on any arm prevents inference for that coordinate.
+                if let Some(outputs) = self.ir.outputs.get(&c.name.offset) {
+                    for (&slot, statement) in outputs.iter().rev().zip(body.statements.iter().rev())
+                    {
+                        let r = match statement {
+                            Instruction::Bind(binding, _) => {
+                                locals.get(&binding.name.offset).map(|w| w.range)
+                            }
+                            _ => None,
+                        };
+                        self.fields
+                            .entry(slot)
+                            .and_modify(|prior| *prior = prior.zip(r).map(|(a, b)| a.join(b)))
+                            .or_insert(r);
+                    }
+                }
                 let word = self.term(value, c, locals);
                 if let Some(w) = word {
                     *ret_range = Some(ret_range.map_or(w.range, |r| r.join(w.range)));
