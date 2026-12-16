@@ -209,7 +209,7 @@ pub(crate) fn admit_with_structure<'a>(
     )?;
     let bytes = if let Some(s) = structure {
         [
-            b"C5".as_slice(),
+            b"C6".as_slice(),
             &(s.len() as u32).to_le_bytes(),
             s.as_bytes(),
             &bytes,
@@ -327,7 +327,7 @@ pub(super) fn split_structure(bytes: &[u8]) -> Result<(Option<&str>, &[u8])> {
     if bytes.len() > MAX_PROOF {
         return Err("structural evidence exceeds budget".into());
     }
-    if !bytes.starts_with(b"C5") {
+    if !bytes.starts_with(b"C6") {
         return Ok((None, bytes));
     }
     let len = u32::from_le_bytes(
@@ -345,17 +345,10 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     use sha2::{Digest, Sha256};
     let (structure, core) = split_structure(bytes)?;
     if let Some(s) = structure {
-        let (original, witness) = s.split_once('\n').ok_or("missing scalar witness")?;
-        super::correspondence::check(original, witness)?;
-        let tokens = crate::lexer::lex(witness).map_err(|e| e.2.text)?;
-        if tokens.len() > crate::budget::TOKENS {
-            return Err("structural token budget exhausted".into());
-        }
-        let p = crate::parser::parse(tokens, witness.len()).map_err(|e| e.2.text)?;
         if !core.starts_with(b"[") {
             return Err("invalid structural core".into());
         }
-        super::source::check(&[p], &[HashMap::new()], core)?;
+        super::interface::check(s, core)?;
     }
     let (entry, modules, functions, contracts) = decode(core)?;
     check_modules(&modules)?;
@@ -515,7 +508,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     };
     let mut hash = Sha256::new();
     hash.update(if structure.is_some() {
-        b"mairon-semantic-program-v10".as_slice()
+        b"mairon-semantic-program-v11".as_slice()
     } else if functions.iter().any(|f| f.body.cyclic()) {
         b"mairon-semantic-program-v8"
     } else if crate::check::native::uses_unit(&functions) {

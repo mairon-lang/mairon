@@ -4501,6 +4501,351 @@ fn mr036_unseen_source_complete_domain_and_preservation() {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod aggregate_returns {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn build(dir: &std::path::Path, files: &[(&str, &str)], expected: i128) -> Vec<u8> {
+        let source = dir.join("main.mai");
+        for (name, body) in files {
+            fs::write(dir.join(name), body).unwrap()
+        }
+        let exe = dir.join(format!("tested{}", std::env::consts::EXE_SUFFIX));
+        let forge = env!("CARGO_BIN_EXE_forge");
+        let run = |cmd: &mut Command| {
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{files:?}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run(Command::new(forge)
+            .arg("build")
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe));
+        run(Command::new(forge)
+            .arg("verify")
+            .arg(&exe)
+            .arg("--source")
+            .arg(&source));
+        for (name, _) in files {
+            fs::remove_file(dir.join(name)).unwrap()
+        }
+        run(Command::new(forge).arg("verify").arg(&exe));
+        assert_eq!(run(&mut Command::new(&exe)).trim(), expected.to_string());
+        let bytes = fs::read(&exe).unwrap();
+        fs::remove_file(exe).unwrap();
+        bytes
+    }
+    fn reject(dir: &std::path::Path, bytes: &[u8]) {
+        let bad = dir.join("rejected.bin");
+        fs::write(&bad, bytes).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .arg("verify")
+            .arg(bad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Keep the scalar program, native image and all other evidence intact.
+    // Recompute the semantic and envelope digests after editing the project.
+    fn change(original: &[u8], old: &str, new: &str) -> Vec<u8> {
+        assert_eq!(old.len(), new.len());
+        let mut bytes = original.to_vec();
+        let end = bytes.len() - 64;
+        let read = |i| u32::from_le_bytes(original[i..i + 4].try_into().unwrap()) as usize;
+        let proof = read(end + 24).next_multiple_of(4096);
+        let subject = proof + 68 + read(proof + 64);
+        assert_eq!(&bytes[subject..subject + 2], b"C6");
+        let start = subject + 6;
+        let at = start
+            + bytes[start..start + read(subject + 2)]
+                .windows(old.len())
+                .position(|s| s == old.as_bytes())
+                .unwrap_or_else(|| panic!("{old}"));
+        bytes[at..at + new.len()].copy_from_slice(new.as_bytes());
+        let mut hash = Sha256::new();
+        hash.update(b"mairon-semantic-program-v11");
+        hash.update(&bytes[subject..end]);
+        bytes[proof + 32..proof + 64].copy_from_slice(&hash.finalize());
+        let digest = Sha256::digest(&bytes[..end + 32]);
+        bytes[end + 32..].copy_from_slice(&digest);
+        bytes
+    }
+    fn fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("forge-wide-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn independent_widths_and_lifetimes() {
+        let dir = fixture("width");
+        let max = i128::from(u64::MAX);
+        for (case, expected) in [
+            (
+                r#"type Value = natural where itself <= 18446744073709551615
+
+bundle Pair {
+    first: Value
+    second: Value
+}
+
+function exchange(pair: Pair) -> Pair {
+    return Pair {
+        first: pair.second
+        second: pair.first
+    }
+}
+
+function main() -> natural {
+    bind result to exchange(Pair {
+        first: 18446744073709551615
+        second: 42
+    })
+
+    return result.second
+}"#,
+                max,
+            ),
+            (
+                r#"type Identifier = natural where itself <= 1000
+
+type Balance = integer where itself >= -1000 && itself <= 1000
+
+bundle Account {
+    id: Identifier
+    balance: Balance
+}
+
+function preserve(account: Account) -> Account {
+    return account
+}
+
+function main() -> integer {
+    bind result to preserve(Account {
+        id: 17
+        balance: -250
+    })
+
+    return result.balance
+}"#,
+                -250,
+            ),
+            (
+                r#"type Wide=natural where itself<=18446744073709551615
+type Debt=integer where itself>=-9223372036854775808 && itself<=9223372036854775807
+bundle Ledger{id:Wide balance:Debt other:Wide active:bool done:unit}
+either Report{Empty Ready{data:Ledger}}
+function finish()->unit{return}
+function choose(row:Ledger,b:bool)->Report{
+ if b{return Report.Empty}
+ return Report.Ready{data:row}
+}
+function main()->integer{
+ bind row to Ledger{other:18446744073709551615 balance:-9223372036854775808 done:finish() id:8 active:true}
+ bind first to choose(row,false)
+ bind second to choose(row,true)
+ if first==Report.Ready && second==Report.Empty{
+ if first.data.active{return first.data.balance}
+ }
+ return 0
+}"#,
+                i128::from(i64::MIN),
+            ),
+            (
+                r#"bundle Data{a:natural b:natural c:integer}
+function make()->Data{return Data{c:-4000000000000 b:77 a:18446744073709551615}}
+function main()->natural{bind d to make() return d.a}"#,
+                max,
+            ),
+            (
+                r#"type Wide=natural where itself<=18446744073709551615
+bundle Pair{right:Wide left:Wide}
+function spin(p:Pair,b:bool)->Pair{
+ if b{return p}
+ start i at 0
+ while i<3{set i to i+1}
+ return Pair{left:p.right right:p.left}
+}
+function main()->natural{
+ bind first to spin(Pair{left:18446744073709551615 right:2},false)
+ bind second to spin(Pair{right:7 left:11},true)
+ if second.left==11{return first.right} return 0
+}"#,
+                max,
+            ),
+        ] {
+            build(&dir, &[("main.mai", case)], expected);
+        }
+        let bytes = build(
+            &dir,
+            &[(
+                "main.mai",
+                r#"type Value = natural where itself <= 18446744073709551615
+
+bundle Pair {
+    first: Value
+    second: Value
+}
+
+function exchange(pair: Pair) -> Pair {
+    return Pair {
+        first: pair.second
+        second: pair.first
+    }
+}
+
+function twice(p:Pair)->Pair{return exchange(exchange(p))}
+function main() -> natural {
+    bind result to twice(Pair {
+        first: 18446744073709551615
+        second: 42
+    })
+
+    return result.first
+}"#,
+            )],
+            max,
+        );
+        // Control verifies that image rebuilding itself preserves admission.
+        assert_eq!(bytes, rewrite_rule6_artifact(&bytes, |_, _| {}));
+        for fault in 0..8 {
+            let bad = rewrite_rule6_artifact(&bytes, |code, layout| {
+                // Entry, two exchange projections, two nested projections.
+                assert_eq!(layout.len(), 5);
+                let caller = &mut code[3];
+                let stores: Vec<_> = caller
+                    .windows(4)
+                    .enumerate()
+                    .filter_map(|(i, w)| (w == [0x48, 0x89, 0x44, 0x24]).then_some(i))
+                    .collect();
+                assert_eq!(stores.len(), 4);
+                let [a, b, c, _] = stores[..] else {
+                    unreachable!()
+                };
+                assert_eq!(caller[a - 5], 0xe8);
+                match fault {
+                    0 => layout[1].return_rep = Some("U8".to_string()),
+                    1 => layout[3].frame_size -= 16,
+                    // Clobber a still-live result, leaving the next slot uninitialized.
+                    2 => caller[b + 4] = caller[a + 4],
+                    // Read the other field of the final result.
+                    3 => {
+                        let pos = caller
+                            .windows(4)
+                            .rposition(|w| w == [0x48, 0x8b, 0x44, 0x24])
+                            .unwrap();
+                        caller[pos + 4] = caller[c + 4] + 8;
+                    }
+                    // Attempt a callee write outside the current frame.
+                    4 => caller[a + 4] = layout[3].frame_size as u8,
+                    // Reuse a live input location before the second call.
+                    5 => caller[a + 4] = caller[a - 6],
+                    // Redirect the first nested call to its sibling with the
+                    // same physical signature but a different field identity.
+                    6 => {
+                        let delta = layout[2].offset as i32 - layout[3].offset as i32 - a as i32;
+                        caller[a - 4..a].copy_from_slice(&delta.to_le_bytes());
+                    }
+                    7 => caller[a + 4] += 1,
+                    _ => unreachable!(),
+                }
+            });
+            assert_ne!(bad, bytes);
+            reject(&dir, &bad)
+        }
+        for (old, new) in [
+            ("return C0_3", "return C0_4"),
+            ("-> 'Value'", "-> 'Other'"),
+            ("18446744073709551615", "18446744073709551614"),
+            (" . 'first'", " . 'other'"),
+        ] {
+            reject(&dir, &change(&bytes, old, new))
+        }
+        fs::remove_dir_all(dir).unwrap()
+    }
+
+    #[test]
+    fn project_identity_visibility_and_execution() {
+        let dir = fixture("imports");
+        let entry = r#"import helper
+
+bundle Point {
+    x: natural
+    y: natural
+}
+
+function read() -> natural {
+    bind point to Point {
+        x: 9
+        y: 3
+    }
+
+    return point.x
+}
+
+function main() -> natural {
+    return helper.get() + read()
+}"#;
+        let helper = r#"export function get() -> natural {
+    return 4
+}"#;
+        let bytes = build(&dir, &[("helper.mai", helper), ("main.mai", entry)], 4 + 9);
+        for (old, new) in [
+            (r#""names":["helper"]"#, r#""names":["absent"]"#),
+            ("export function", "       function"),
+            ("import 'helper'", "import 'absent'"),
+            ("function get", "function put"),
+            ("'helper' . 'get'", "'helper' . 'put'"),
+        ] {
+            reject(&dir, &change(&bytes, old, new))
+        }
+        let inside="import leaf type N=natural where itself<=99 bundle M{x:N} function wrap(n:N)->M{return M{x:n}} export function read(n:N)->natural{bind m to wrap(n) return leaf.get()+m.x}";
+        let outer="import helper bundle M{x:natural} function main()->natural{bind m to M{x:helper.read(27)} return m.x}";
+        for caller in [
+            outer,
+            "import helper function main()->natural{return helper.read(27)}",
+        ] {
+            build(
+                &dir,
+                &[
+                    ("leaf.mai", helper),
+                    ("helper.mai", inside),
+                    ("main.mai", caller),
+                ],
+                27 + 4,
+            );
+        }
+        build(&dir,&[("helper.mai","export function finish()->unit{return} export function ok()->bool{return true}"),
+        ("main.mai","import helper bundle Data{done:unit ready:bool} function make()->Data{return Data{done:helper.finish() ready:helper.ok()}} function main()->natural{bind data to make() if data.ready{return 7} return 0}")],7);
+        for (lib,main) in [
+        ("function get()->natural{return 4}",entry),
+        ("bundle M{x:natural} export function take(p:M)->natural{return p.x}","import helper function main()->natural{return helper.take(1)}"),
+        ("bundle M{x:natural} export function make()->M{return M{x:1}}","import helper function main()->natural{return helper.make()}"),
+        (helper,"bundle M{x:natural} function main()->natural{bind m to M{x:helper.get()} return m.x}"),
+        ("type N=natural where itself<=5 export function read(n:N)->natural{return n}",outer),
+        ("export function get()->natural ! {Disk}{return 4}",entry),
+    ]{
+        fs::write(dir.join("helper.mai"),lib).unwrap();
+        fs::write(dir.join("main.mai"),main).unwrap();
+        let out=Command::new(env!("CARGO_BIN_EXE_forge")).arg("build").arg(dir.join("main.mai")).arg("-o").arg(dir.join("invalid.exe")).output().unwrap();
+        assert_eq!(out.status.code(),Some(1),"{lib} {main}");
+        assert!(!dir.join("invalid.exe").exists());
+    }
+        fs::remove_dir_all(dir).unwrap()
+    }
+}
+
 #[test]
 fn cl04_ordinary_operations_and_composite_boundaries() {
     let post="type N=natural where itself<=10 bundle P{x:N y:N}where itself.x+itself.y==10 function relay(p:P)->P{return p}";
@@ -4925,7 +5270,7 @@ function main()->natural{bind old to P{x:2 y:8} bind new to swap(old) return new
                 String::from_utf8_lossy(&out.stderr)
             );
             let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(record["function_correspondence"], "universal-symbolic-v8");
+            assert_eq!(record["function_correspondence"], "universal-symbolic-v9");
         }
         let run = Command::new(&image).output().unwrap();
         assert!(run.status.success());
@@ -4936,14 +5281,14 @@ function main()->natural{bind old to P{x:2 y:8} bind new to swap(old) return new
         if index == 1 {
             let original = fs::read(&image).unwrap();
             let header = original.len() - 64;
-            assert_eq!(&original[header + 8..header + 12], &[17, 10, 5, 6]);
+            assert_eq!(&original[header + 8..header + 12], &[18, 11, 5, 6]);
             let len =
                 u64::from_le_bytes(original[header + 24..header + 32].try_into().unwrap()) as usize;
             let proof = len.next_multiple_of(4096);
             let layout =
                 u32::from_le_bytes(original[proof + 64..proof + 68].try_into().unwrap()) as usize;
             let start = proof + 68 + layout;
-            assert_eq!(&original[start..start + 2], b"C5");
+            assert_eq!(&original[start..start + 2], b"C6");
             let tag = start
                 + original[start..]
                     .windows(6)
@@ -5026,7 +5371,7 @@ fn cl04_rehashed_native_cells_and_induction_are_checked() {
             .position(|(a, b)| a != b)
             .unwrap();
         let mut h = Sha256::new();
-        h.update(b"mairon-semantic-program-v10");
+        h.update(b"mairon-semantic-program-v11");
         h.update(&changed[subject..footer]);
         changed[proof + 32..proof + 64].copy_from_slice(&h.finalize());
         let hash = Sha256::digest(&changed[..footer + 32]);

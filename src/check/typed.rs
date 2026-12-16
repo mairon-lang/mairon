@@ -2,6 +2,41 @@ use super::*;
 use native::{Arithmetic, CallKind, Comparison};
 use std::{cell::Cell, collections::BTreeMap};
 
+/// Discover only public scalar results before local product expansion.
+/// The normal resolved project still checks each full signature and call.
+pub(crate) fn scalar_exports(p: &Program) -> BTreeMap<String, &'static str> {
+    p.functions
+        .iter()
+        .filter_map(|f| {
+            if !f.public
+                || !f.effects.is_empty()
+                || f.result.inner.is_some()
+                || f.parameters.iter().any(|(_, t)| {
+                    t.inner.is_some()
+                        || t.borrow.is_some()
+                        || p.composites.iter().any(|d| d.name.text == t.name.text)
+                })
+            {
+                return None;
+            }
+            let name = f.result.name.text;
+            let family = p
+                .types
+                .iter()
+                .find(|r| r.name.text == name)
+                .map_or(name, |r| r.base.text);
+            let result = match family {
+                "integer" => "integer",
+                "natural" => "natural",
+                "unit" => "unit",
+                "bool" => "bool",
+                _ => return None,
+            };
+            Some((f.name.text.to_owned(), result))
+        })
+        .collect()
+}
+
 /// Resolved program. Only the source checker can promote it to a VerifiedProject.
 pub(crate) struct TypedProject<'a> {
     pub source_digest: [u8; 32],

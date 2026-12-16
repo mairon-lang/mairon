@@ -114,11 +114,13 @@ impl<'a> Value<'a> {
 }
 
 struct Resolve<'a> {
+    imported: &'a crate::council::interface::Imports,
     program: &'a Program<'a>,
     types: Map<&'a str, &'a Composite<'a>>,
     bases: Map<&'a str, &'a str>,
     inactive: Map<&'a str, i128>,
     out: String,
+    projection: usize,
     fresh: usize,
     fuel: usize,
 
@@ -513,6 +515,36 @@ impl<'a> Resolve<'a> {
                 Ok(v)
             }
             E::Call(None, name, args) => self.call(*name, args, env),
+            E::Call(Some(module), name, args) => {
+                let result = *self
+                    .imported
+                    .get(&(module.text.into(), name.text.into()))
+                    .ok_or_else(|| {
+                        name.error(
+                            "expected a direct import and an exported public scalar interface",
+                        )
+                    })?;
+                let mut operands = vec![];
+                for arg in args {
+                    let mut value = self.expr(arg, env)?;
+                    value.scalar(arg.site())?;
+                    if value.term.contains('(') {
+                        self.bind(&mut value, false, false)
+                    }
+                    operands.push(value.term)
+                }
+                // The ordinary project resolver supplies the imported
+                // signature. No structural value crosses this boundary.
+                Ok(Value::leaf(
+                    result,
+                    format!(
+                        "{}.{}({})",
+                        quoted(module.text),
+                        quoted(name.text),
+                        operands.join(",")
+                    ),
+                ))
+            }
             _ => Err(t.error("unsupported operation in public composite program")),
         }
     }
@@ -561,20 +593,24 @@ impl<'a> Resolve<'a> {
             return Ok(Value::leaf(ret.text, call));
         }
         let mut v = self.shape(ret, 0)?;
-        let layout = self.layout(&mut v, ret)?;
-        let result = self.id();
-        self.out += &format!("bind {result} to {call}\n");
-        let mut digits = layout.digits.iter();
+        // Only deterministic public functions qualify. Arguments above
+        // are captured before the first call. Each physical call returns
+        // one independently typed value into a fresh caller local.
+        let mut index = 0;
         v.visit(&mut |leaf| {
-            let d = digits.next().unwrap();
-            let digit = format!("(({result} / {}) % {})", d.stride, d.radix);
-            leaf.term = match leaf.ty {
-                "unit" => format!("{}unit()", self.prefix),
-                "bool" => format!("({digit} == 1)"),
-                _ if d.low != 0 => format!("({digit} + ({}))", d.low),
-                _ => digit,
-            };
+            leaf.term = self.id();
+            self.out += &format!(
+                "bind {} to {}result{}_{index}({})\n",
+                leaf.term,
+                self.prefix,
+                f.name.offset,
+                terms.join(",")
+            );
+            index += 1;
         });
+        if index == 0 {
+            return Err(ret.error("empty product return"));
+        }
         // Give each projection a fresh mathematical identity. Subsequent
         // mutable captures clear it, just as for parameter snapshots.
         v.visit(&mut |x| {
@@ -599,49 +635,6 @@ impl<'a> Resolve<'a> {
         }
         Ok(v)
     }
-    fn layout(&self, v: &mut Value<'a>, t: Token) -> Result<crate::council::interface::Layout> {
-        let mut coordinates = vec![];
-        v.visit(&mut |x| coordinates.push(x.ty));
-        crate::council::interface::Layout::new(self.program, &coordinates)
-            .ok_or_else(|| t.error("composite return exceeds supported finite word layout"))
-    }
-    fn pack(&mut self, mut v: Value<'a>, ret: Token) -> Result<()> {
-        let layout = self.layout(&mut v, ret)?;
-        let mut sum = vec![];
-        let mut digits = layout.digits.iter().enumerate();
-        v.visit(&mut |x| {
-            let (i, d) = digits.next().unwrap();
-            if x.ty == "unit" {
-                return;
-            }
-            let value = if x.ty == "bool" {
-                let b = self.id();
-                self.out += &format!(
-                    "start {b}:{} at 0 if {} {{ set {b} to 1 }}\n",
-                    layout.family, x.term
-                );
-                b
-            } else {
-                let b = self.id();
-                self.out += &format!(
-                    "bind {b}:{}slot{}_{} to {}\n",
-                    self.prefix, self.types[ret.text].name.offset, i, x.term
-                );
-                b
-            };
-            sum.push(format!("(({value} - ({})) * {})", d.low, d.stride));
-        });
-        self.out += &format!(
-            "return {}\n",
-            if sum.is_empty() {
-                "0".into()
-            } else {
-                sum.join(" + ")
-            }
-        );
-        Ok(())
-    }
-
     fn assign(
         &mut self,
         n: Token<'a>,
@@ -933,7 +926,16 @@ impl<'a> Resolve<'a> {
                 let mut v = self.expr(e, env)?;
                 self.expect(&mut v, ret.text, e.site())?;
                 if self.types.contains_key(ret.text) {
-                    self.pack(v, ret)?
+                    let mut i = 0;
+                    let mut selected = None;
+                    v.visit(&mut |x| {
+                        if i == self.projection {
+                            selected = Some(x.term.clone())
+                        }
+                        i += 1;
+                    });
+                    let value = selected.ok_or_else(|| ret.error("missing return coordinate"))?;
+                    self.out += &format!("return {value}\n")
                 } else {
                     self.out += &format!("return {}\n", v.scalar(ret)?)
                 }
@@ -955,6 +957,9 @@ impl<'a> Resolve<'a> {
 
     fn resolve(mut self) -> Result<String> {
         let p = self.program;
+        for module in &p.imports {
+            self.out += &format!("import {}\n", quoted(module.text))
+        }
         if p.composites
             .iter()
             .flat_map(|d| {
@@ -1024,11 +1029,9 @@ impl<'a> Resolve<'a> {
                 )
             }
         }
-        let mut layouts = Set::new();
+
         let mut names = Set::new();
         for f in &p.functions {
-            self.facts = Context::default();
-            self.assumptions.clear();
             if !names.insert(f.name.text)
                 || matches!(f.name.text, "Unseen" | "UnseenSource")
                 || !f.effects.is_empty()
@@ -1041,73 +1044,76 @@ impl<'a> Resolve<'a> {
             if product && f.name.text == "main" {
                 return Err(ret.error("unsupported composite entry result"));
             }
-            if product && layouts.insert(ret.text) {
-                let layout = self.layout(&mut shape, ret)?;
-                let id = self.types[ret.text].name.offset;
-                self.out += &format!(
-                    "type {}word{id} = {} where itself >= 0 && itself <= {}\n",
-                    self.prefix, layout.family, layout.maximum
-                );
-                for (i, d) in layout.digits.iter().enumerate() {
-                    self.out += &format!(
-                        "type {}slot{id}_{i} = {} where itself >= {} && itself <= {}\n",
-                        self.prefix,
-                        layout.family,
-                        d.low,
-                        d.low + d.radix - 1
-                    );
-                }
-            }
-            let mut args = vec![];
-            let mut env = Scope::new();
-            for &(n, ty) in &f.parameters {
-                if ty.borrow.is_some() || ty.inner.is_some() {
-                    return Err(n.error("expected copyable public parameter"));
-                }
-                let mut v = self.shape(ty.name, 0)?;
-                v.visit(&mut |x| {
-                    x.term = self.id();
-                    x.parameter = Some(self.fresh);
-                    x.form = Some(Form::arg(self.fresh));
-                    if self.family(x.ty) == "natural" {
-                        if let Some(dom) = p
-                            .types
-                            .iter()
-                            .find(|r| r.name.text == x.ty)
-                            .and_then(crate::council::interval::domain)
-                        {
-                            self.facts.natural(self.fresh, dom.range.1)
-                        }
-                    }
-                    let ty = if x.possible.is_empty() {
-                        quoted(x.ty)
+            let mut results = vec![];
+            if product {
+                shape.visit(&mut |leaf| {
+                    let ty = if leaf.possible.is_empty() {
+                        quoted(leaf.ty)
                     } else {
-                        format!("{}tag{}", self.prefix, self.types[x.ty].name.offset)
+                        format!("{}tag{}", self.prefix, self.types[leaf.ty].name.offset)
                     };
-                    args.push(format!("{}:{ty}", x.term))
+                    results.push((
+                        format!("{}result{}_{}", self.prefix, f.name.offset, results.len()),
+                        ty,
+                    ))
                 });
-                self.assume_contracts(&v);
-                if self.types.contains_key(n.text) || env.insert(n.text, (false, v)).is_some() {
-                    return Err(n.error("duplicate or ambiguous parameter"));
+                if results.is_empty() {
+                    return Err(ret.error("empty product return"));
                 }
+            } else {
+                results.push((quoted(f.name.text), quoted(ret.text)))
             }
-            if f.public {
-                self.out += "export "
-            }
-            self.out += &format!(
-                "function {}({}) -> {} {{\n",
-                quoted(f.name.text),
-                args.join(","),
-                if product {
-                    format!("{}word{}", self.prefix, self.types[ret.text].name.offset)
-                } else {
-                    quoted(ret.text)
+            for (index, (symbol, result)) in results.into_iter().enumerate() {
+                self.charge(ret)?;
+                self.projection = index;
+                self.facts = Context::default();
+                self.assumptions.clear();
+                let mut args = vec![];
+                let mut env = Scope::new();
+                for &(n, ty) in &f.parameters {
+                    if ty.borrow.is_some() || ty.inner.is_some() {
+                        return Err(n.error("expected copyable public parameter"));
+                    }
+                    let mut v = self.shape(ty.name, 0)?;
+                    v.visit(&mut |x| {
+                        x.term = self.id();
+                        x.parameter = Some(self.fresh);
+                        x.form = Some(Form::arg(self.fresh));
+                        if self.family(x.ty) == "natural" {
+                            if let Some(dom) = p
+                                .types
+                                .iter()
+                                .find(|r| r.name.text == x.ty)
+                                .and_then(crate::council::interval::domain)
+                            {
+                                self.facts.natural(self.fresh, dom.range.1)
+                            }
+                        }
+                        let ty = if x.possible.is_empty() {
+                            quoted(x.ty)
+                        } else {
+                            format!("{}tag{}", self.prefix, self.types[x.ty].name.offset)
+                        };
+                        args.push(format!("{}:{ty}", x.term))
+                    });
+                    self.assume_contracts(&v);
+                    if self.types.contains_key(n.text) || env.insert(n.text, (false, v)).is_some() {
+                        return Err(n.error("duplicate or ambiguous parameter"));
+                    }
                 }
-            );
-
-            self.block(&f.body, &mut env, ret)?;
-
-            self.out += "}\n";
+                if f.public
+                    && !product
+                    && !f
+                        .parameters
+                        .iter()
+                        .any(|(_, t)| self.types.contains_key(t.name.text))
+                {
+                    self.out += "export "
+                }
+                self.out += &format!("function {symbol}({}) -> {result} {{\n", args.join(","));
+                self.block(&f.body, &mut env, ret)?;
+                self.out += "}\n";
+            }
         }
         for declaration in self.predicates.values() {
             self.out += declaration
@@ -1138,10 +1144,12 @@ fn predicate(e: &E) -> Result<()> {
 pub(crate) struct Expansion {
     pub core: String,
     pub structure: String,
-    pub mixed: bool,
     pub sites: Map<usize, usize>,
 }
-pub(crate) fn expand(source: &str) -> Result<Option<Expansion>> {
+pub(crate) fn expand(
+    source: &str,
+    imported: &crate::council::interface::Imports,
+) -> Result<Option<Expansion>> {
     let tokens = lexer::lex(source)?;
     if !tokens
         .iter()
@@ -1159,8 +1167,7 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expansion>> {
     if let Some(t) = original.resources.iter().find(|t| nominal.contains(t.text)) {
         return Err(t.error("duplicate resource and composite name"));
     }
-    let mixed = !original.imports.is_empty()
-        || !original.resources.is_empty()
+    let mixed = !original.resources.is_empty()
         || original.functions.iter().any(|f| {
             !f.effects.is_empty()
                 || f.result.inner.is_some()
@@ -1243,11 +1250,13 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expansion>> {
         + "_";
     let bases = p.types.iter().map(|r| (r.name.text, r.base.text)).collect();
     let core = Resolve {
+        imported,
         program: &p,
         types: Map::new(),
         bases,
         inactive: Map::new(),
         out: String::new(),
+        projection: 0,
         fresh: 0,
         fuel: crate::budget::TOKENS,
 
@@ -1290,19 +1299,21 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expansion>> {
             ));
         }
     }
-    crate::council::correspondence::check(&structure, &core)
+    crate::council::correspondence::check(&structure, &core, imported)
         .map_err(|why| Diagnostic(0, 1, format!("Council structural replay: {why}").into()))?;
     if !active {
         return Ok(Some(Expansion {
             core: erased,
             structure: String::new(),
-            mixed: false,
             sites: Map::new(),
         }));
     }
     let mut sites = Map::new();
     for f in &p.functions {
-        if let Some(at) = core.find(&format!("function '{}'(", f.name.text)) {
+        if let Some(at) = core
+            .find(&format!("function '{}'(", f.name.text))
+            .or_else(|| core.find(&format!("function {prefix}result{}_0(", f.name.offset)))
+        {
             sites.insert(at, origins[&f.name.offset]);
         }
     }
@@ -1310,7 +1321,6 @@ pub(crate) fn expand(source: &str) -> Result<Option<Expansion>> {
     Ok(Some(Expansion {
         core: core + &ordinary,
         structure,
-        mixed,
         sites,
     }))
 }
@@ -1346,12 +1356,12 @@ mod tests {
         let looped=format!("{p}function main()->natural{{start v at P{{x:0 y:1}} while v.x<4{{set v.x to v.x+1}} return v.x}}");
         pairs.push((looped.clone(), looped.replace("<4", "<5")));
         for (a, b) in pairs {
-            let left = expand(&a).unwrap().unwrap();
-            let right = expand(&b).unwrap().unwrap();
+            let left = expand(&a, &Map::new()).unwrap().unwrap();
+            let right = expand(&b, &Map::new()).unwrap().unwrap();
             let original = left.structure.split_once('\n').unwrap().0;
             assert_ne!(left.core, right.core);
             assert!(
-                crate::council::correspondence::check(original, &right.core).is_err(),
+                crate::council::correspondence::check(original, &right.core, &Map::new()).is_err(),
                 "{b}"
             );
         }

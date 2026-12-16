@@ -61,6 +61,7 @@ impl<'a> AdmittedProject<'a> {
     }
 }
 struct Source {
+    project_evidence: Option<String>,
     path: PathBuf,
     text: String,
     expansion: Option<check::composite::Expansion>,
@@ -169,16 +170,12 @@ impl Source {
     fn read(path: PathBuf, start: usize) -> Result<Self, String> {
         let text = read_snapshot(&path, crate::budget::SOURCE_BYTES.saturating_sub(start))
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        let expansion = check::composite::expand(&text)
-            .map_err(|e| render(&path.to_string_lossy(), &text, e).to_string())?;
-        if expansion.as_ref().is_some_and(|e| !e.structure.is_empty()) && start != 0 {
-            return Err("imported composites unsupported".into());
-        }
         Ok(Self {
+            project_evidence: None,
             path,
             text,
             start,
-            expansion,
+            expansion: None,
         })
     }
 
@@ -197,11 +194,7 @@ impl Source {
         }
         let mut p =
             parser::parse(tokens, self.start + input.len()).map_err(|error| self.render(error))?;
-        p.structure = self
-            .expansion
-            .as_ref()
-            .filter(|e| !e.structure.is_empty())
-            .map(|e| e.structure.clone());
+        p.structure = self.project_evidence.clone();
         Ok(p)
     }
 
@@ -249,12 +242,15 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
     let mut indices = HashMap::from([(path.clone(), 0)]);
     let mut sources = vec![Source::read(path, 0)?];
     let mut imports = Vec::new();
+    let mut exports = Vec::new();
     let mut tokens = crate::budget::TOKENS;
     while imports.len() < sources.len() {
         let source = &sources[imports.len()];
         let mut aliases = HashMap::new();
         let mut discovered = Vec::new();
-        for import in source.parse_counted(&mut tokens)?.imports {
+        let original = source.parse_counted(&mut tokens)?;
+        exports.push(check::typed::scalar_exports(&original));
+        for import in original.imports {
             let name = import.text;
             if aliases.contains_key(name) {
                 return Err(source.render(import.error("duplicate import")));
@@ -287,17 +283,69 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
         }
         for path in discovered {
             let previous = sources.last().expect("entry source exists");
-            let start = previous.start
-                + previous
-                    .expansion
-                    .as_ref()
-                    .map_or(previous.text.len(), |e| {
-                        e.core.len().max(previous.text.len())
-                    })
-                + 1;
+            let start = previous.start + previous.text.len() + 1;
             sources.push(Source::read(path, start)?);
         }
         imports.push(aliases);
+    }
+    // Close the graph before projecting any function. A caller sees only
+    // the original exported interfaces, independent of discovery order.
+    let mut base = 0;
+    for (s, aliases) in sources.iter_mut().zip(&imports) {
+        let imported = aliases
+            .iter()
+            .flat_map(|(alias, &i)| {
+                exports[i]
+                    .iter()
+                    .map(move |(n, &ty)| ((alias.clone(), n.clone()), ty))
+            })
+            .collect();
+        s.expansion = check::composite::expand(&s.text, &imported)
+            .map_err(|e| render(&s.path.to_string_lossy(), &s.text, e))?;
+        s.start = base;
+        let len = s
+            .expansion
+            .as_ref()
+            .map_or(s.text.len(), |e| s.text.len().max(e.core.len()));
+        base += len + 1;
+        if base > crate::budget::SOURCE_BYTES + 1 {
+            return Err("expanded project exceeds source budget".into());
+        }
+    }
+    if sources.iter().any(|s| {
+        s.expansion
+            .as_ref()
+            .is_some_and(|e| !e.structure.is_empty())
+    }) {
+        let mut evidence = vec![];
+        let mut names = vec![std::collections::BTreeSet::new(); sources.len()];
+        for (alias, &i) in imports.iter().flatten() {
+            names[i].insert(alias.clone());
+        }
+        for (source, name) in sources.iter().zip(names) {
+            let input = source
+                .expansion
+                .as_ref()
+                .map_or(source.text.as_str(), |e| &e.core);
+            let nominal = source
+                .expansion
+                .as_ref()
+                .and_then(|e| e.structure.split_once('\n'))
+                .map(|(s, _)| s.to_string());
+            let scalar = if nominal.is_some() {
+                input.to_owned()
+            } else {
+                lexer::public_spelling(input).map_err(|e| e.2.text)?
+            };
+            evidence.push(crate::council::interface::ModuleEvidence {
+                names: name.into_iter().collect(),
+                start: source.start,
+                nominal,
+                scalar,
+            });
+        }
+        sources[0].project_evidence =
+            Some(serde_json::to_string(&evidence).map_err(|e| e.to_string())?);
     }
     Ok((sources, imports))
 }
@@ -378,11 +426,20 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
     .map_err(report)?;
     let verified = check::check(&admitted).map_err(report)?;
     if let Some(output) = output {
-        if sources
-            .iter()
-            .any(|s| s.expansion.as_ref().is_some_and(|e| e.mixed))
+        if programs[0].structure.is_some()
+            && (verified.credential_entry().is_some()
+                || programs.iter().any(|p| {
+                    !p.resources.is_empty()
+                        || p.functions.iter().any(|f| {
+                            !f.effects.is_empty()
+                                || f.result.inner.is_some()
+                                || f.parameters
+                                    .iter()
+                                    .any(|(_, t)| t.inner.is_some() || t.borrow.is_some())
+                        })
+                }))
         {
-            return Err("native composite evidence requires a closed public module".into());
+            return Err("composite execution requires public effect-free functions without ownership-bearing operations".into());
         }
         use sha2::{Digest, Sha256};
         let modules: Vec<_> = sources

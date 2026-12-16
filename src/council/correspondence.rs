@@ -4,7 +4,6 @@
 //! no search, translation entry point, or executable output from this pass.
 //! Exact syntax for administrative steps keeps the checker fail-closed.
 use super::{
-    interface::Layout,
     relations::{Context, Form},
     structure::{self, Proposition},
 };
@@ -54,10 +53,12 @@ impl<'a> Place<'a> {
     }
 }
 struct Witness<'a> {
+    imported: &'a super::interface::Imports,
     p: &'a Program<'a>,
     rest: &'a str,
     prefix: String,
     used: Set<usize>,
+    projection: usize,
     result_ids: usize,
     fuel: usize,
     facts: Context,
@@ -189,85 +190,6 @@ impl<'a> Witness<'a> {
             Ok(())
         })
     }
-    fn layout(&self, v: &mut Place<'a>) -> Check<Layout> {
-        let mut types = vec![];
-        v.each(&mut |x| {
-            types.push(x.ty);
-            Ok(())
-        })?;
-        let layout = Layout::new(self.p, &types).ok_or("invalid aggregate interface")?;
-        // Check the codec law's premises independently of layout selection.
-        // Each lower prefix fits strictly below the next place value. Each
-        // return also has a scalar proof for every numeric digit's range.
-        require(layout.digits.len() == types.len())?;
-        let mut largest = 0i128;
-        for (ty, d) in types.into_iter().zip(&layout.digits) {
-            require(d.radix > 0 && largest.checked_add(1) == Some(d.stride))?;
-            if let Some(sum) = self.decl(ty) {
-                require(d.low == 0 && d.radix == sum.variants.len() as i128)?;
-            } else {
-                match self.base(ty) {
-                    "bool" => require(d.low == 0 && d.radix == 2)?,
-                    "unit" => require(d.low == 0 && d.radix == 1)?,
-                    family => require(family == layout.family)?,
-                }
-            }
-            let high = d.radix - 1;
-            d.low.checked_add(high).ok_or("digit bound overflow")?;
-            largest = high
-                .checked_mul(d.stride)
-                .and_then(|n| n.checked_add(largest))
-                .ok_or("carrier overflow")?;
-        }
-        require(
-            largest == layout.maximum
-                && match layout.family {
-                    "integer" => i64::try_from(largest).is_ok(),
-                    "natural" => u64::try_from(largest).is_ok(),
-                    _ => false,
-                },
-        )?;
-        Ok(layout)
-    }
-    fn pack(&mut self, v: &mut Place<'a>) -> Check<()> {
-        let decl = self
-            .decl(v.ty)
-            .ok_or("missing result declaration")?
-            .name
-            .offset;
-        let layout = self.layout(v)?;
-        let mut digits = layout.digits.iter().enumerate();
-        let mut terms = vec![];
-        v.each(&mut |x| {
-            let (i, d) = digits.next().ok_or("missing digit")?;
-            if x.ty == "unit" {
-                return Ok(());
-            }
-            let b = if x.ty == "bool" {
-                self.eat("start ")?;
-                let b = self.fresh()?;
-                self.eat(&format!(
-                    ":{} at 0 if {} {{ set {b} to 1 }}\n",
-                    layout.family, x.text
-                ))?;
-                b
-            } else {
-                self.eat("bind ")?;
-                let b = self.fresh()?;
-                self.eat(&format!(":{}slot{decl}_{i} to {}\n", self.prefix, x.text))?;
-                b
-            };
-            terms.push(format!("(({b} - ({})) * {})", d.low, d.stride));
-            Ok(())
-        })?;
-        self.eat("return ")?;
-        if terms.is_empty() {
-            self.eat("0")?
-        } else {
-            self.eat(&terms.join(" + "))?
-        }
-        self.eat("\n")
-    }
     fn invoke(&mut self, n: Token, args: &[E<'a>], env: &Env<'a>) -> Check<Place<'a>> {
         let f = self
             .p
@@ -293,23 +215,21 @@ impl<'a> Witness<'a> {
         if self.decl(ty).is_none() {
             return Ok(Place::scalar(ty, call));
         }
-        self.eat("bind ")?;
-        let word = self.fresh()?;
-        self.eat(&format!(" to {call}\n"))?;
         let mut v = self.schema(ty, 0)?;
-        let layout = self.layout(&mut v)?;
-        let mut iter = layout.digits.iter();
+        let mut slot = 0;
         v.each(&mut |x| {
-            let d = iter.next().ok_or("missing projection")?;
-            let digit = format!("(({word} / {}) % {})", d.stride, d.radix);
-            match x.ty {
-                "unit" => (),
-                "bool" => x.text = format!("({digit} == 1)"),
-                _ if d.low == 0 => x.text = digit,
-                _ => x.text = format!("({digit} + ({}))", d.low),
-            }
+            self.eat("bind ")?;
+            x.text = self.fresh()?;
+            self.eat(&format!(
+                " to {}result{}_{slot}({})\n",
+                self.prefix,
+                f.name.offset,
+                inputs.join(",")
+            ))?;
+            slot += 1;
             Ok(())
         })?;
+        require(slot != 0)?;
         // The live call edge supplies the verified nominal postcondition.
         // Allocate distinct atoms even for two calls of the same function.
         v.each(&mut |x| {
@@ -405,6 +325,26 @@ impl<'a> Witness<'a> {
                 Ok(Place::scalar("integer", format!("-{}", x.text)))
             }
             E::Call(None, n, args) => self.invoke(*n, args, env),
+            E::Call(Some(module), name, args) => {
+                require(self.p.imports.iter().any(|t| t.text == module.text))?;
+                let ty = *self
+                    .imported
+                    .get(&(module.text.into(), name.text.into()))
+                    .ok_or("missing exported scalar interface")?;
+                let mut inputs = vec![];
+                for arg in args {
+                    let mut x = self.eval(arg, env)?;
+                    require(self.decl(x.ty).is_none())?;
+                    if x.text.contains('(') {
+                        self.capture(&mut x, false, false)?
+                    }
+                    inputs.push(x.text)
+                }
+                Ok(Place::scalar(
+                    ty,
+                    format!("'{}'.'{}'({})", module.text, name.text, inputs.join(",")),
+                ))
+            }
             E::Binary(op, l, r) => {
                 let mut a = self.eval(l, env)?;
                 if let Some((ty, i)) = self.tag(r) {
@@ -853,7 +793,13 @@ impl<'a> Witness<'a> {
                 let mut x = self.eval(e, env)?;
                 self.expect(&mut x, ret)?;
                 if self.decl(ret).is_some() {
-                    self.pack(&mut x)?
+                    let mut values = vec![];
+                    x.each(&mut |leaf| {
+                        values.push(leaf.text.clone());
+                        Ok(())
+                    })?;
+                    let field = values.get(self.projection).ok_or("missing return field")?;
+                    self.eat(&format!("return {field}\n"))?
                 } else {
                     self.eat(&format!("return {}\n", x.text))?
                 }
@@ -872,7 +818,10 @@ impl<'a> Witness<'a> {
     }
     fn verify(mut self) -> Check<()> {
         let p = self.p;
-        require(!p.composites.is_empty() && p.imports.is_empty() && p.resources.is_empty())?;
+        require(!p.composites.is_empty() && p.resources.is_empty())?;
+        for m in &p.imports {
+            self.eat(&format!("import '{}'\n", m.text))?
+        }
         if p.composites.iter().any(|d| {
             d.fields
                 .iter()
@@ -938,11 +887,9 @@ impl<'a> Witness<'a> {
             }
         }
         structure::verify(p)?;
-        let mut layouts = Set::new();
+
         names.clear();
         for f in &p.functions {
-            self.facts = Context::default();
-            self.assumptions.clear();
             require(
                 names.insert(f.name.text)
                     && f.effects.is_empty()
@@ -952,71 +899,85 @@ impl<'a> Witness<'a> {
             )?;
             let ret = f.result.name.text;
             let mut shape = self.schema(ret, 0)?;
-            let result = if let Some(d) = self.decl(ret) {
+            // A product is the tuple of projections of ONE deterministic
+            // computation on the same captured arguments. Validate every
+            // implementation against that body, including all live exits.
+            let product = self.decl(ret).is_some();
+            let mut slots = vec![];
+            if product {
                 require(f.name.text != "main")?;
-                let id = d.name.offset;
-                let word = format!("{}word{id}", self.prefix);
-                if layouts.insert(id) {
-                    let layout = self.layout(&mut shape)?;
-                    self.eat(&format!(
-                        "type {word} = {} where itself >= 0 && itself <= {}\n",
-                        layout.family, layout.maximum
-                    ))?;
-                    for (i, d) in layout.digits.iter().enumerate() {
-                        self.eat(&format!(
-                            "type {}slot{id}_{i} = {} where itself >= {} && itself <= {}\n",
-                            self.prefix,
-                            layout.family,
-                            d.low,
-                            d.low + d.radix - 1
-                        ))?
-                    }
-                }
-                word
-            } else {
-                format!("'{ret}'")
-            };
-            if f.public {
-                self.eat("export ")?
-            }
-            self.eat(&format!("function '{}'(", f.name.text))?;
-            let mut first = true;
-            let mut env = Map::new();
-            for (n, t) in &f.parameters {
-                require(t.inner.is_none() && t.borrow.is_none() && self.decl(n.text).is_none())?;
-                let mut v = self.schema(t.name.text, 0)?;
-                v.each(&mut |x| {
-                    if !first {
-                        self.eat(",")?
-                    }
-                    first = false;
-                    x.text = self.fresh()?;
-                    let id = self.used.len();
-                    x.origin = Some(id);
-                    x.form = Some(Form::arg(id));
-                    if let Some(d) = self.decl(x.ty) {
-                        self.eat(&format!(":{}tag{}", self.prefix, d.name.offset))?
-                    } else {
-                        self.eat(&format!(":'{}'", x.ty))?;
-                        if self.base(x.ty) == "natural" {
-                            if let Some(d) = p
-                                .types
-                                .iter()
-                                .find(|r| r.name.text == x.ty)
-                                .and_then(super::interval::domain)
-                            {
-                                self.facts.natural(id, d.range.1)
-                            }
-                        }
-                    }
+                shape.each(&mut |leaf| {
+                    let sig = match self.decl(leaf.ty) {
+                        Some(d) => format!("{}tag{}", self.prefix, d.name.offset),
+                        None => format!("'{}'", leaf.ty),
+                    };
+                    slots.push(sig);
                     Ok(())
                 })?;
-                self.instantiate(&v)?;
-                require(env.insert(n.text, v).is_none())?;
+                require(!slots.is_empty())?;
+            } else {
+                slots.push(format!("'{ret}'"))
             }
-            self.eat(&format!(") -> {result} {{\n"))?;
-            self.block(&mut env, &Set::new(), &f.body, ret)?;
-            self.eat("}\n")?;
+            for (index, result) in slots.into_iter().enumerate() {
+                self.charge()?;
+                self.projection = index;
+                self.facts = Context::default();
+                self.assumptions.clear();
+                if product {
+                    self.eat(&format!(
+                        "function {}result{}_{index}(",
+                        self.prefix, f.name.offset
+                    ))?
+                } else {
+                    if f.public
+                        && f.parameters
+                            .iter()
+                            .all(|(_, t)| self.decl(t.name.text).is_none())
+                    {
+                        self.eat("export ")?
+                    }
+                    self.eat(&format!("function '{}'(", f.name.text))?
+                }
+                let mut first = true;
+                let mut env = Map::new();
+                for (n, t) in &f.parameters {
+                    require(
+                        t.inner.is_none() && t.borrow.is_none() && self.decl(n.text).is_none(),
+                    )?;
+                    let mut v = self.schema(t.name.text, 0)?;
+                    v.each(&mut |x| {
+                        if !first {
+                            self.eat(",")?
+                        }
+                        first = false;
+                        x.text = self.fresh()?;
+                        let id = self.used.len();
+                        x.origin = Some(id);
+                        x.form = Some(Form::arg(id));
+                        if let Some(d) = self.decl(x.ty) {
+                            self.eat(&format!(":{}tag{}", self.prefix, d.name.offset))?
+                        } else {
+                            self.eat(&format!(":'{}'", x.ty))?;
+                            if self.base(x.ty) == "natural" {
+                                if let Some(d) = p
+                                    .types
+                                    .iter()
+                                    .find(|r| r.name.text == x.ty)
+                                    .and_then(super::interval::domain)
+                                {
+                                    self.facts.natural(id, d.range.1)
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    self.instantiate(&v)?;
+                    require(env.insert(n.text, v).is_none())?;
+                }
+                self.eat(&format!(") -> {result} {{\n"))?;
+                self.block(&mut env, &Set::new(), &f.body, ret)?;
+                self.eat("}\n")?;
+            }
         }
         for s in std::mem::take(&mut self.predicates).values() {
             self.eat(s)?
@@ -1032,7 +993,11 @@ fn predicate(e: &E) -> bool {
         _ => false,
     }
 }
-pub(crate) fn check(source: &str, core: &str) -> Result<(), String> {
+pub(crate) fn check(
+    source: &str,
+    core: &str,
+    imported: &super::interface::Imports,
+) -> Result<(), String> {
     let tokens = lexer::lex(source).map_err(|e| e.2.text)?;
     if tokens.len() > crate::budget::TOKENS
         || source.len() > crate::budget::SOURCE_BYTES
@@ -1063,10 +1028,12 @@ pub(crate) fn check(source: &str, core: &str) -> Result<(), String> {
         .ok_or("namespace exhausted")?;
     let p = parser::parse(tokens, source.len()).map_err(|e| e.2.text)?;
     Witness {
+        imported,
         p: &p,
         rest: core,
         prefix: format!("C{index}_"),
         used: Set::new(),
+        projection: 0,
         result_ids: 0,
         fuel: crate::budget::TOKENS,
         facts: Context::default(),

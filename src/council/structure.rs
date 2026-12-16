@@ -278,6 +278,16 @@ impl<'a> Replay<'a> {
                     self.expr(r, state)?.scalar()?;
                 }
             }
+            E::Call(Some(module), _, args) => {
+                if !self.p.imports.iter().any(|m| m.text == module.text) {
+                    return Err("unknown structural import");
+                }
+                for arg in args {
+                    let x = self.expr(arg, state)?;
+                    x.scalar()?;
+                    x.unrestricted()?;
+                }
+            }
             E::Call(None, name, args) => {
                 let f = self
                     .p

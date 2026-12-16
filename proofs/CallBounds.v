@@ -101,3 +101,33 @@ Proof.
   f_equal. eapply codec; eauto.
 Qed.
 End ReturnInterface.
+
+(* A pure deterministic body, on one captured argument. None denotes
+   an execution without a returning edge. Each coordinate implementation
+   must simulate the same body, including its non-returning paths. *)
+Section ProjectedCalls.
+Variables Input Product Field Path : Type.
+Variable evaluate : Input -> option Product.
+Variable project : Path -> Product -> Field.
+Variable native : Input -> Path -> option Field.
+Hypothesis projection_correct : forall a p,
+  native a p = option_map (project p) (evaluate a).
+Fixpoint collect_fields (a : Input) (ps : list Path) : option (list Field) :=
+  match ps with
+  | [] => Some []
+  | p :: tail =>
+    match native a p with
+    | None => None
+    | Some v => option_map (cons v) (collect_fields a tail)
+    end
+  end.
+Lemma returning_product : forall a ps v, evaluate a = Some v ->
+  collect_fields a ps = Some (map (fun p => project p v) ps).
+Proof.
+  intros a ps v E. induction ps as [|p tail IH]; simpl; auto.
+  rewrite projection_correct, E, IH. reflexivity.
+Qed.
+Lemma no_fabricated_product : forall a p tail, evaluate a = None ->
+  collect_fields a (p :: tail) = None.
+Proof. intros a p tail E. simpl. rewrite projection_correct, E. reflexivity. Qed.
+End ProjectedCalls.

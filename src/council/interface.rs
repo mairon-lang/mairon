@@ -1,71 +1,112 @@
-//! Arithmetic definition of the one-word product ABI. Declaration traversal,
-//! expression evaluation and individual projections are checked separately.
-use crate::parser::Program;
-pub(crate) struct Digit {
-    pub low: i128,
-    pub radix: i128,
-    pub stride: i128,
+//! Evidence for the local product interfaces and the enclosing public graph.
+//! Module identities follow import discovery order. The graph is rebuilt
+//! from the checked imports, never taken from the scalar function table.
+use crate::{budget, lexer, parser};
+use std::collections::{HashMap, HashSet};
+pub(crate) type Imports = std::collections::BTreeMap<(String, String), &'static str>;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModuleEvidence {
+    pub names: Vec<String>,
+    pub start: usize,
+    pub nominal: Option<String>,
+    pub scalar: String,
 }
-pub(crate) struct Layout {
-    pub digits: Vec<Digit>,
-    pub family: &'static str,
-    pub maximum: i128,
-}
-impl Layout {
-    pub fn new(p: &Program, coordinates: &[&str]) -> Option<Self> {
-        let mut family = None;
-        let mut stride = 1i128;
-        let mut digits = vec![];
-        let width = 60usize.checked_div(coordinates.len()).unwrap_or(60).min(60);
-        for &ty in coordinates {
-            let (low, high) = if let Some(d) = p.composites.iter().find(|d| d.name.text == ty) {
-                (0, i128::try_from(d.variants.len()).ok()? - 1)
-            } else if ty == "bool" {
-                (0, 1)
-            } else if ty == "unit" {
-                (0, 0)
-            } else {
-                let refinement = p.types.iter().find(|r| r.name.text == ty);
-                let base = match refinement.map_or(ty, |r| r.base.text) {
-                    "integer" => "integer",
-                    "natural" => "natural",
-                    _ => return None,
-                };
-                if family.replace(base).is_some_and(|f| f != base) {
-                    return None;
-                }
-                if let Some(r) = refinement {
-                    let range = super::interval::domain(r)?.range;
-                    (range.0, range.1)
-                } else if base == "integer" {
-                    let n = 1i128.checked_shl(width.checked_sub(1)? as u32)?;
-                    (-n, n - 1)
-                } else {
-                    (0, (1i128 << width) - 1)
-                }
-            };
-            let radix = high.checked_sub(low)?.checked_add(1)?;
-            if radix < 1 {
-                return None;
-            }
-            digits.push(Digit { low, radix, stride });
-            stride = stride.checked_mul(radix)?;
-        }
-        let family = family.unwrap_or("natural");
-        let maximum = stride - 1;
-        if maximum
-            > if family == "natural" {
-                u64::MAX as i128
-            } else {
-                i64::MAX as i128
-            }
-        {
-            return None;
-        }
-        Some(Self {
-            digits,
-            family,
-            maximum,
-        })
+
+pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<(), String> {
+    let modules: Vec<ModuleEvidence> =
+        serde_json::from_str(evidence).map_err(|_| "invalid composite module evidence")?;
+    if modules.is_empty()
+        || modules.len() > budget::MODULES
+        || !modules.iter().any(|m| m.nominal.is_some())
+        || serde_json::to_string(&modules).map_err(|_| "invalid module encoding")? != evidence
+    {
+        return Err("noncanonical composite project".into());
     }
+    let mut names = HashMap::new();
+    for (i, m) in modules.iter().enumerate() {
+        if (i != 0 && m.names.is_empty())
+            || m.names.windows(2).any(|w| w[0] >= w[1])
+            || m.names
+                .iter()
+                .any(|name| name.is_empty() || names.insert(name.as_str(), i).is_some())
+        {
+            return Err("duplicate or unnamed composite module".into());
+        }
+    }
+    let mut programs = vec![];
+    let mut graph = vec![];
+    let mut end = 0;
+    let mut next = 1;
+    let mut remaining = budget::TOKENS;
+    for (i, m) in modules.iter().enumerate() {
+        if i >= next || (i == 0 && m.start != 0) || m.start < end {
+            return Err("invalid module discovery order or overlapping declarations".into());
+        }
+        end = m
+            .start
+            .checked_add(m.scalar.len())
+            .filter(|&n| n <= budget::SOURCE_BYTES)
+            .ok_or("composite declaration budget exceeded")?
+            + 1;
+        let mut tokens = lexer::lex(&m.scalar).map_err(|e| e.2.text)?;
+        remaining = remaining
+            .checked_sub(tokens.len())
+            .ok_or("composite project token budget exceeded")?;
+        for t in &mut tokens {
+            t.offset += m.start
+        }
+        let p = parser::parse(tokens, end - 1).map_err(|e| e.2.text)?;
+        let mut declared = HashSet::new();
+        if !p.composites.is_empty() || p.functions.iter().any(|f| !declared.insert(f.name.text)) {
+            return Err("invalid scalar function identities".into());
+        }
+        let mut imports = HashMap::new();
+        for t in &p.imports {
+            let target = *names
+                .get(t.text)
+                .ok_or("missing composite import authority")?;
+            if target > next || imports.insert(t.text.to_owned(), target).is_some() {
+                return Err("invalid composite module identity".into());
+            }
+            if target == next {
+                next += 1
+            }
+        }
+        graph.push(imports);
+        programs.push(p);
+    }
+    if names
+        .keys()
+        .any(|n| !graph.iter().any(|edges| edges.contains_key(*n)))
+    {
+        return Err("unbound module name".into());
+    }
+    for (m, edges) in modules.iter().zip(&graph) {
+        let Some(original) = &m.nominal else { continue };
+        let mut visible = Imports::new();
+        for (alias, &target) in edges {
+            let p = &programs[target];
+            for f in p.functions.iter().filter(|f| f.public) {
+                let mut ty = f.result.name.text;
+                if let Some(t) = p.types.iter().find(|t| t.name.text == ty) {
+                    ty = t.base.text
+                }
+                let family = match ty {
+                    "bool" => "bool",
+                    "unit" => "unit",
+                    "natural" => "natural",
+                    "integer" => "integer",
+                    _ => return Err("nonpublic imported result".into()),
+                };
+                visible.insert((alias.clone(), f.name.text.to_owned()), family);
+            }
+        }
+        super::correspondence::check(original, &m.scalar, &visible)?;
+    }
+    // Source replay resolves qualified calls only through this module's
+    // direct import map and the target's exported declaration identities.
+    super::source::check(&programs, &graph, subject)?;
+    Ok(())
 }

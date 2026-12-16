@@ -125,6 +125,21 @@ fn scan(s: &str) -> Result<(&'static str, usize), &'static str> {
     Err("unexpected character")
 }
 
+/// Preserve scalar declaration byte identities without publishing comments.
+pub(crate) fn public_spelling(source: &str) -> Result<String, Diagnostic> {
+    let mut result = String::new();
+    let mut rest = source;
+    while !rest.is_empty() {
+        let (kind, n) = scan(rest).map_err(|why| Diagnostic(result.len(), 1, why.into()))?;
+        if matches!(kind, "space" | "comment") {
+            result.push_str(&" ".repeat(n))
+        } else {
+            result.push_str(&rest[..n])
+        }
+        rest = &rest[n..];
+    }
+    Ok(result)
+}
 pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
     let mut tokens = Vec::new();
     let mut offset = 0;

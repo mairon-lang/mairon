@@ -39,9 +39,9 @@ Binding annotations can name local composites. Use public numbers, Booleans, uni
 
 Use named, nonempty initializers for bundles and payloads. Fields may appear in any order. Keep the two sides of a bundle predicate in the same numerical family and use `==`, `<`, `<=`, `>` or `>=`. Use finite input domains. The checker can use an input bundle's linear equality together with a comparison on its immutable fields. Change related fields together with a whole-value assignment.
 
-Return bundles and Either values directly, including from early exits and after loops. Keep returned numerical fields in one family with tight finite bounds. The native implementation currently needs all result coordinates to fit one word, including inactive alternatives. Large products, loop guards needing temporaries and complex relational proofs can fail verification. Keep `main` numerical or unit.
+Return bundles and Either values directly, including from early exits and after loops. Each numerical result field uses independent bounds. Mixed natural and integer fields are supported. Forge emits a separate pure call per result coordinate, so nested calls may exhaust computation or proof budgets. Loop guards needing temporaries and complex relational proofs can also fail verification. Keep `main` numerical or unit.
 
-Unrelated declarations can coexist with imports, resources or effects. For checking mixed modules, keep composite operations in separate local pure functions. Do not pass an aggregate across that boundary. For native builds using composite operations use a closed public module. Protected or ownership-bearing fields remain unsupported.
+Use ordinary direct imports and exported scalar functions in public native projects. Both callers and imported functions can use local composites. A composite signature cannot cross an import boundary. Keep resource and effect operations separate from composite operations for checking. Active native composites require an effect-free public project. Protected or ownership-bearing fields remain unsupported.
 
 `Disk.open` requires a shared `FileRead` parameter bound to the target file. A path literal cannot authorize access. The success arm binds an owned built-in `FileHandle`. `Disk.close` consumes an owned `FileHandle`. Both require the `Disk` capability.
 

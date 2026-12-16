@@ -166,3 +166,41 @@ Theorem every_finite_prefix : forall n s t, corresponds s t ->
 Proof. induction n; simpl; auto. Qed.
 End Correspondence.
 
+(* A caller owns bounded, non-overlapping intervals. A checked store at
+   an aligned slot initializes its first byte's abstract field value.
+   The implementation must separately check encoding and all bytes. *)
+Section CallerSlots.
+Variable Field : Type.
+Variables capacity : nat.
+Variables offset width : nat -> nat.
+Hypothesis bounded : forall i, offset i + width i <= capacity.
+Hypothesis positive : forall i, 0 < width i.
+Variable count : nat.
+Hypothesis separate : forall i j, i < j -> j < count ->
+  offset i + width i <= offset j \/ offset j + width j <= offset i.
+Definition slot_write (frame : nat -> option Field) i (v : Field) :=
+  fun k => if Nat.eq_dec k (offset i) then Some v else frame k.
+Lemma initializes : forall frame i v, i < count ->
+  offset i < capacity /\ slot_write frame i v (offset i) = Some v.
+Proof.
+  intros. split.
+  - specialize (bounded i). specialize (positive i). lia.
+  - unfold slot_write. destruct (Nat.eq_dec _ _); congruence.
+Qed.
+Lemma earlier_value_survives : forall frame i j v, i < j -> j < count ->
+  slot_write frame j v (offset i) = frame (offset i).
+Proof.
+  intros frame i j v A B. pose proof (separate i j A B).
+  pose proof (positive i). pose proof (positive j).
+  unfold slot_write. destruct (Nat.eq_dec _ _); [lia|reflexivity].
+Qed.
+Variable callee : (nat -> option Field) -> nat -> option Field.
+Hypothesis confined : forall frame k, k < capacity -> callee frame k = frame k.
+Theorem live_across_call : forall frame i v, i < count ->
+  callee (slot_write frame i v) (offset i) = Some v.
+Proof.
+  intros frame i v H. destruct (initializes frame i v H) as [A B].
+  rewrite confined by assumption. exact B.
+Qed.
+End CallerSlots.
+
