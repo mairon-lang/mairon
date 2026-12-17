@@ -1,0 +1,150 @@
+use super::*;
+use crate::{lexer, parser};
+
+fn module(source: &str) -> (Program<'_>, Templates<'_>) {
+    parser::parse_module(lexer::lex(source).unwrap(), source.len(), true).unwrap()
+}
+
+fn check(source: &str) -> Result<Table> {
+    let (p, s) = module(source);
+    resolve(&p, &s)
+}
+
+#[test]
+fn simultaneous_substitution_preserves_owner_and_order() {
+    let source = "bundle Product<T,U>{ left:T right:U }
+        type A = natural where itself <= 8
+        type B = natural where itself <= 8
+        function flip<T,U>(x:Product<T,U>)->Product<U,T>{
+            return Product<U,T>{left:x.right right:x.left}
+        }
+        function sample(x:Product<A,B>)->Product<B,A>{return flip(x)}";
+    let (p, s) = module(source);
+    let mut table = resolve(&p, &s).unwrap();
+    let f = &p.functions[0];
+    let actual = &p.functions[1];
+    let input = table.uses[&actual.parameters[0].1.name.offset];
+    let expected = table.uses[&actual.result.name.offset];
+    assert_ne!(input, expected);
+    let Type::Named(_, args) = table.nodes[input.0].clone() else {
+        panic!()
+    };
+    let template = table.uses[&f.result.name.offset];
+    assert_eq!(
+        table
+            .apply(f.name, template, f.name.offset, &args, 0)
+            .unwrap(),
+        expected
+    );
+    let other = p.composites[0].name.offset;
+    assert_eq!(
+        table.apply(f.name, template, other, &args, 0).unwrap(),
+        template
+    );
+    assert!(table
+        .apply(f.name, template, f.name.offset, &args[..1], 0)
+        .is_err());
+    let reversed = table.apply(f.name, expected, other, &args, 0).unwrap();
+    assert_eq!(expected, reversed);
+}
+
+#[test]
+fn finite_nesting_and_expanding_cycles_differ() {
+    check("bundle Cell<X>{v:X} bundle Outer<T>{x:Cell<Cell<T>>}").unwrap();
+    check("bundle Empty<X>{} bundle Finite<T>{x:Empty<Finite<T>>}").unwrap();
+    for source in [
+        "bundle A<T>{x:A<T>}",
+        "bundle A<T>{x:B<T>} either B<V>{ End More{x:A<V>} }",
+        "bundle A<T>{x:A<A<T>>}",
+        "bundle A<T>{x:B<A<T>>} bundle B<U>{x:U}",
+    ] {
+        assert!(
+            check(source).unwrap_err().2.text.contains("infinite"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn unused_signatures_and_fields_are_checked() {
+    for (source, reason) in [
+        ("function f<X,X>(x:X)->X{return x}", "duplicate"),
+        ("function f<X,Y>(x:X)->X{return x}", "cannot infer 'Y'"),
+        ("bundle B<X>{x:Missing}", "unknown type"),
+        ("bundle B<X>{x:X x:bool}", "duplicate field"),
+        (
+            "bundle B<X>{x:X} function f(x:B)->bool{return true}",
+            "expects 1",
+        ),
+        (
+            "bundle B<X>{x:X} function f(x:B<bool,unit>)->bool{return true}",
+            "expects 1",
+        ),
+        ("either E<T>{A A{x:T}}", "duplicate alternative"),
+    ] {
+        assert!(
+            check(source).unwrap_err().2.text.contains(reason),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn application_syntax_stays_out_of_concrete_parser() {
+    let source = "either Choice<Item>{Some{x:Item} None}
+      function empty<Item>()->Choice<Item>{return Choice<Item>.None}
+      function id<T>(x:T)->T{return x}
+      function main()->natural{bind a:Choice<bool> to empty() if 1 < 2 {return id(42)} return 0}";
+    check(source).unwrap();
+    assert!(parser::parse(lexer::lex(source).unwrap(), source.len()).is_err());
+    let bad = source.replace("id(42)", "id<natural>(42)");
+    assert!(
+        parser::parse_module(lexer::lex(&bad).unwrap(), bad.len(), true)
+            .unwrap_err()
+            .2
+            .text
+            .contains("ordinary call")
+    );
+}
+
+#[test]
+fn nesting_capacity_is_not_a_cycle() {
+    let source = format!(
+        "bundle Wrap<T>{{x:T}} function f(x:{}bool{})->bool{{return true}}",
+        "Wrap<".repeat(65),
+        ">".repeat(65)
+    );
+    assert_eq!(
+        parser::parse_module(lexer::lex(&source).unwrap(), source.len(), true)
+            .unwrap_err()
+            .2
+            .code,
+        "F1502"
+    );
+}
+
+#[test]
+fn generated_permutations_preserve_distinct_ordered_applications() {
+    for n in 2..=12 {
+        let names = (0..n).map(|i| format!("Element{i}")).collect::<Vec<_>>();
+        let mut source = format!("bundle Tuple<{}>{{}} ", names.join(","));
+        for i in 0..n {
+            source += &format!("type N{i} = natural where itself <= 50 ");
+        }
+        for i in 0..n {
+            let args = (0..n)
+                .map(|j| format!("N{}", (i + j) % n))
+                .collect::<Vec<_>>()
+                .join(",");
+            source += &format!("function f{i}(x:Tuple<{args}>)->Tuple<{args}>{{return x}} ");
+        }
+        let (p, s) = module(&source);
+        let table = resolve(&p, &s).unwrap();
+        let mut seen = Set::new();
+        for f in p.functions {
+            let id = table.uses[&f.result.name.offset];
+            assert_eq!(table.uses[&f.parameters[0].1.name.offset], id);
+            assert!(seen.insert(id));
+        }
+    }
+}

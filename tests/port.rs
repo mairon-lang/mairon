@@ -32,6 +32,36 @@ fn forge(command: &str, source: &str, expected: Option<&str>) {
 }
 
 #[test]
+fn generic_declaration_diagnostics() {
+    forge(
+        "parse",
+        "bundle Box<T>{value:T} function wrap<U>(x:U)->Box<U>{return Box<U>{value:x}}",
+        None,
+    );
+    for (source, reason) in [
+        (
+            "function f<X,X>(x:X)->X{return x}",
+            "duplicate type parameter",
+        ),
+        ("function f<X>() -> bool{return false}", "cannot infer 'X'"),
+        (
+            "bundle Box<X>{value:X} function f(x:Box)->bool{return true}",
+            "expects 1 type arguments",
+        ),
+        (
+            "either Tree<T>{End More{next:Tree<Tree<T>>}}",
+            "infinite layout",
+        ),
+        (
+            "function f<T>(x:T)->T{return x} function main()->bool{return f<bool>(true)}",
+            "ordinary call",
+        ),
+    ] {
+        forge("check", source, Some(reason));
+    }
+}
+
+#[test]
 fn example_parses_and_checks() {
     for command in ["parse", "check"] {
         forge(command, include_str!("../examples/port.mai"), None);

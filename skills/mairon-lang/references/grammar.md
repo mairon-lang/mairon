@@ -1,5 +1,7 @@
 # Grammar accepted by the prototype
 
+The grammar below describes checked programs. For syntax inspection only, `forge parse` also accepts a nonempty list such as `<T, U>` after a function, bundle or Either declaration name. Type references and constructors can supply nested arguments, as in `Box<Pair<T, U>>`. Write ordinary function calls such as `reverse(pair)`. Generic modules cannot yet pass checking or native publication.
+
 ```ebnf
 file        = { "import" name | refinement | resource | function | composite } ;
 composite   = "bundle" name fields [ "where" relation { "&&" relation } ]

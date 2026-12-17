@@ -192,6 +192,18 @@ impl Source {
         for token in &mut tokens {
             token.offset += self.start;
         }
+        if parser::has_templates(&tokens) {
+            let (program, syntax) = parser::parse_module(tokens, self.start + input.len(), true)
+                .map_err(|error| self.render(error))?;
+            check::typed::generics::resolve(&program, &syntax)
+                .map_err(|error| self.render(error))?;
+            // Never hand the template view to a concrete consumer.
+            return Err(self.render(Diagnostic(
+                self.start,
+                1,
+                "generic specialization is not yet available".into(),
+            )));
+        }
         let mut p =
             parser::parse(tokens, self.start + input.len()).map_err(|error| self.render(error))?;
         p.structure = self.project_evidence.clone();

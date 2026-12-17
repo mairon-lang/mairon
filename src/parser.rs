@@ -185,8 +185,19 @@ pub struct Program<'a> {
     pub functions: Vec<Function<'a>>,
 }
 
-struct Parser<'a> {
-    tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
+/// Kept separate from Program so concrete admission cannot silently erase
+/// parameters. Keys are project-relative source sites, including nested uses.
+#[derive(Default, Debug)]
+pub(crate) struct Templates<'a> {
+    pub parameters: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
+    pub arguments: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
+    pub uses: Vec<(Token<'a>, Token<'a>)>,
+}
+
+struct Parser<'a, 't> {
+    templates: Option<Templates<'a>>,
+    owner: Option<Token<'a>>,
+    tokens: std::iter::Peekable<std::iter::Copied<std::slice::Iter<'t, Token<'a>>>>,
     end: usize,
     structural: bool,
     qualified_calls: std::collections::HashSet<usize>,
@@ -195,7 +206,7 @@ struct Parser<'a> {
     enclosing_loop: Option<Token<'a>>,
 }
 
-impl<'a> Parser<'a> {
+impl<'a> Parser<'a, '_> {
     fn take_if(&mut self, text: &str) -> bool {
         self.tokens
             .next_if(|t| t.text == text && matches!(t.kind, "keyword" | "symbol"))
@@ -231,19 +242,74 @@ impl<'a> Parser<'a> {
         self.expect("identifier", |t| t.kind == "identifier")
     }
 
+    fn declaration(&mut self) -> Result<Token<'a>, Diagnostic> {
+        let name = self.name()?;
+        self.owner = Some(name);
+        if self.templates.is_some() && self.take_if("<") {
+            let params = self.list(">", Self::name)?;
+            if params.is_empty() {
+                return Err(name.error("expected a type parameter"));
+            }
+            self.templates
+                .as_mut()
+                .unwrap()
+                .parameters
+                .insert(name.offset, params);
+        }
+        Ok(name)
+    }
+
+    fn type_arguments(&mut self, root: Token<'a>, depth: usize) -> Result<(), Diagnostic> {
+        if depth >= 64 {
+            return Err(root.property("F1502", "resource-limit", "type nesting exceeds 64 levels"));
+        }
+        if self.take_if("<") {
+            let mut args = Vec::new();
+            loop {
+                let arg = self.name()?;
+                self.type_arguments(arg, depth + 1)?;
+                args.push(arg);
+                if !self.take_if(",") {
+                    break;
+                }
+            }
+            self.symbol(">")?;
+            self.templates
+                .as_mut()
+                .unwrap()
+                .arguments
+                .insert(root.offset, args);
+        }
+        Ok(())
+    }
+
+    fn type_use(&mut self, root: Token<'a>) -> Result<(), Diagnostic> {
+        if self.templates.is_some() {
+            self.type_arguments(root, 0)?;
+            self.templates
+                .as_mut()
+                .unwrap()
+                .uses
+                .push((self.owner.unwrap(), root));
+        }
+        Ok(())
+    }
+
     fn fields(&mut self) -> Result<Vec<(Token<'a>, Token<'a>)>, Diagnostic> {
         self.symbol("{")?;
         let mut fields = Vec::new();
         while !self.take_if("}") {
             let name = self.name()?;
             self.symbol(":")?;
-            fields.push((name, self.name()?));
+            let ty = self.name()?;
+            self.type_use(ty)?;
+            fields.push((name, ty));
         }
         Ok(fields)
     }
 
     fn composite(&mut self, sum: bool) -> Result<Composite<'a>, Diagnostic> {
-        let name = self.name()?;
+        let name = self.declaration()?;
         let mut decl = Composite {
             name,
             fields: vec![],
@@ -296,7 +362,7 @@ impl<'a> Parser<'a> {
     }
 
     fn function(&mut self, public: bool) -> Result<Function<'a>, Diagnostic> {
-        let name = self.name()?;
+        let name = self.declaration()?;
         self.symbol("(")?;
         let mut parameters = Vec::new();
         if !self.take_if(")") {
@@ -335,7 +401,10 @@ impl<'a> Parser<'a> {
         borrow: Option<BorrowKind>,
     ) -> Result<SignatureType<'a>, Diagnostic> {
         let name = self.name()?;
-        let inner = if matches!(name.text, "Unseen" | "UnseenSource") {
+        let inner = if self.templates.is_some() {
+            self.type_use(name)?;
+            None
+        } else if matches!(name.text, "Unseen" | "UnseenSource") {
             self.symbol("<")?;
             let inner = self.name()?;
             self.symbol(">")?;
@@ -630,6 +699,39 @@ impl<'a> Parser<'a> {
             inner
         } else {
             let mut t = self.atom()?;
+            // Only consume angle brackets in expression position when a
+            // complete application is followed by constructor or call syntax.
+            if self.templates.is_some()
+                && t.kind == "identifier"
+                && self.tokens.peek().is_some_and(|x| x.text == "<")
+            {
+                let mut look = self.tokens.clone();
+                let mut level = 0;
+                while let Some(x) = look.next() {
+                    match x.text {
+                        "<" => level += 1,
+                        ">" => {
+                            level -= 1;
+                            if level == 0 {
+                                match look.next().map(|n| n.text) {
+                                    Some("(") => return Err(t.error("generic function arguments must be inferred from an ordinary call")),
+                                    Some("{" | ".") => {
+                                        self.type_use(t)?;
+                                        if let Some(b) = self.tokens.peek().filter(|b| b.text == "{") {
+                                            self.constructors.insert(b.offset);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                break;
+                            }
+                        }
+                        "," => {}
+                        _ if x.kind == "identifier" => {}
+                        _ => break,
+                    }
+                }
+            }
             let qualified = !self.structural || self.qualified_calls.contains(&t.offset);
             let module = if qualified && t.kind == "identifier" && self.take_if(".") {
                 let module = t;
@@ -766,7 +868,23 @@ impl<'a> Parser<'a> {
     }
 }
 
+pub(crate) fn has_templates(tokens: &[Token]) -> bool {
+    tokens.windows(3).any(|w| {
+        w[0].kind == "keyword"
+            && matches!(w[0].text, "bundle" | "either" | "function")
+            && w[2].text == "<"
+    })
+}
+
 pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnostic> {
+    parse_module(tokens, end, false).map(|(p, _)| p)
+}
+
+pub(crate) fn parse_module(
+    tokens: Vec<Token<'_>>,
+    end: usize,
+    generic: bool,
+) -> Result<(Program<'_>, Templates<'_>), Diagnostic> {
     // An empty initializer has no first field to distinguish it from
     // an empty statement block. Only a declared bundle name can start it.
     let empty: std::collections::HashSet<_> = tokens
@@ -777,6 +895,8 @@ pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnost
         .map(|w| w[1].text)
         .collect();
     let mut p = Parser {
+        templates: generic.then(Templates::default),
+        owner: None,
         qualified_calls: tokens
             .windows(4)
             .filter(|w| w[1].text == "." && w[3].text == "(")
@@ -797,7 +917,7 @@ pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnost
             .iter()
             .any(|t| t.kind == "keyword" && matches!(t.text, "bundle" | "either")),
         predicate: false,
-        tokens: tokens.into_iter().peekable(),
+        tokens: tokens.iter().copied().peekable(),
         end,
         enclosing_loop: None,
     };
@@ -826,5 +946,5 @@ pub fn parse(tokens: Vec<Token<'_>>, end: usize) -> Result<Program<'_>, Diagnost
             }
         }
     }
-    Ok(program)
+    Ok((program, p.templates.unwrap_or_default()))
 }

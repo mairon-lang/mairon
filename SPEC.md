@@ -186,6 +186,14 @@ The structural state carries sets of outstanding operation identities per path. 
 
 The [Coq composite model](proofs/Composites.v) covers nominal schemas, projections, equality, valid replacement, snapshots, wrong-path rejection and finite prefixes. Its caller-slot model establishes initialization, survival of earlier results under disjoint writes and preservation across confined calls. [CallBounds](proofs/CallBounds.v) models one execution event, bounded field initialization, confinement, snapshot survival across reuse and completion with zero slots. The read rule requires a live execution index, a returning event and an initialized in-range coordinate. The older deterministic projection lemmas are separate mathematical results and play no role in admission. [Ownership](proofs/Ownership.v) covers permutations of obligation inventories. Theorems assume the local simulation, faithful mapping of nominal fields to aligned cells, field codecs, interval bounds and call confinement. They do not prove the Rust implementation satisfies those premises.
 
+### 3.8 Generic declaration analysis
+
+In modules declaring generic functions, bundles or Either types, `forge parse` records ordered type parameters and nested type arguments alongside the syntax tree. A declaration uses a nonempty comma-separated list after the name, as in `bundle Box<T> { value: T }`. Construction uses explicit arguments such as `Box<bool> { value: true }`. Function calls use ordinary parentheses.
+
+The preliminary checker identifies parameters by declaration site and ordinal. Nominal applications retain their declaration and ordered argument identities. Simultaneous substitution preserves variables from other scopes. Signature checks reject parameters absent from both inputs and result. Layout analysis follows stored arguments and rejects recursive definitions. Type nesting and expansion have separate capacity checks.
+
+This stage does not admit templates for execution. Checking and building a generic module still fail closed pending specialization and independent replay. Ordinary numerical parameter requirements remain unchanged.
+
 ## 4. Memory & Resource Ownership
 
 ### 4.1 Supported ownership rules

@@ -1,6 +1,6 @@
 # Mairon for Visual Studio Code
 
-Open a `.mai` file to highlight Mairon source. The grammar recognizes refinement types, capability names, linear resources, and secret types such as `Unseen<T>`. The extension also provides comment toggling and bracket matching.
+Open a `.mai` file to highlight Mairon source. The grammar recognizes refinement types, capability names, linear resources, generic declaration parameters, type applications and secret types such as `Unseen<T>`. The extension also provides comment toggling and bracket matching.
 
 ```mairon
 type Port = natural where itself >= 1 && itself <= 65535
