@@ -621,7 +621,7 @@ pub struct JoinValue {
     pub version: usize,
     pub incoming: [Option<usize>; 2],
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Expr {
     Constant(i128),
@@ -633,7 +633,7 @@ pub enum Expr {
     Call(usize, CallKind, Vec<Expr>),
     Binary(Arithmetic, Box<Expr>, Box<Expr>),
 }
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CallKind {
     Local,
     Imported,

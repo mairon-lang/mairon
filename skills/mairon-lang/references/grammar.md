@@ -1,6 +1,6 @@
 # Grammar accepted by the prototype
 
-The grammar below describes checked programs. For syntax inspection only, `forge parse` also accepts a nonempty list such as `<T, U>` after a function, bundle or Either declaration name. Type references and constructors can supply nested arguments, as in `Box<Pair<T, U>>`. Write ordinary function calls such as `reverse(pair)`. Generic modules cannot yet pass checking or native publication.
+For local pure scalar generics, write `function identity<T>(value: T) -> T { return value }` and call `identity(42)`. Type parameters use ordinary identifiers, separated by commas. Generic modules currently require a concrete use of every template and cannot mix in imports, exports, composites or effects. Generic bundle and Either applications have syntax and declaration support only.
 
 ```ebnf
 file        = { "import" name | refinement | resource | function | composite } ;
@@ -15,7 +15,7 @@ resource    = "linear" "resource" name ;
 refinement  = "type" name "=" ( "natural" | "integer" ) "where" comparison { "&&" comparison } ;
 comparison  = "itself" relop signed_num ;
 signed_num  = [ "-" ] number ;
-function    = [ "export" ] "function" name "(" [ parameter { "," parameter } ] ")"
+function    = [ "export" ] "function" name [ "<" name { "," name } ">" ] "(" [ parameter { "," parameter } ] ")"
               "->" type_name [ "!" "{" [ name { "," name } ] "}" ]
               block ;
 block       = "{" { statement } [ "break" | "continue" | "return" [ expr ] | "shadow" "{" "return" expr "}" ] "}" ;
@@ -49,7 +49,7 @@ Use ordinary direct imports and exported scalar functions in public native proje
 
 The host-issued `UnseenSource<T>` is linear and requires `T` to be a named `natural` refinement admitting the complete two-byte acquisition domain `0..=65535` with no excluded values inside `0..=65535` (narrower domains and domains with exclusions fail closed). Call `UnseenSource.read(input)` once per source or transfer the owned source. The result is protected (`Unseen<T>`) and preserves the established `0..=65535` acquisition domain across subsequent secret contracts. The hosted native subset starts with acquisition, permits a chain of protected moves or comparisons with public literals, and ends with a public `natural` literal.
 
-A type name resolves to `unit`, `bool`, `natural` (non-negative mathematical integers $\ge 0$), `integer` (signed mathematical integers), a named refinement over `natural` or `integer`, or a resource declared with `linear resource Name`. Public fixed-width integer types (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`) do not exist in the surface language. Every whole-number function parameter (including `Unseen<T>`) must carry finite mathematical bounds via a refinement type; unrefined `natural` or `integer` parameters fail closed. Unrefined `natural` or `integer` return types are permitted when the compiler can infer finite bounds from the function body.
+A type name resolves to `unit`, `bool`, `natural` (non-negative mathematical integers $\ge 0$), `integer` (signed mathematical integers), a named refinement over `natural` or `integer`, or a resource declared with `linear resource Name`. Public fixed-width integer types (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`) do not exist in the surface language. Finite mathematical bounds are mandatory for each numerical parameter. Forge can infer them for public `natural` and `integer` parameters from all verified calls, including callers in other modules. Named refinements remain authoritative. Protected numerical parameters require finite declared refinements. Unrefined `natural` or `integer` return types are permitted when the compiler can infer finite bounds from the function body.
 
 Continuing arms of a public Boolean conditional reach the following statement. An omitted `else` leaves the preceding state on the false path. Branch-local bindings end at the closing brace of their arm. Every reachable completion requires an explicit `return`. A bare `return` requires `-> unit`. Unit has a single value and no literal syntax. Use an ordinary call to obtain a unit value for a binding, argument, or return expression. A returning `main() -> unit` exits successfully without printing a result.
 

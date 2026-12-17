@@ -224,6 +224,7 @@ pub fn check<'a>(
     let mut numeric = crate::council::semantic::numeric::check(&typed)?;
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
     let checker = Checker {
+        inputs: &numeric.inputs,
         typed: &typed,
         inferred_returns: numeric.inferred_returns(),
         loops: &numeric.loops,
@@ -235,14 +236,39 @@ pub fn check<'a>(
             budget: budget.clone(),
             ..State::default()
         };
+        let rows = numeric.inputs.get(&function.contract.name.offset);
+        let mut variables = vec![];
         for &(declaration, _) in &function.contract.parameters {
+            if matches!(declaration.ty, Type::Num(_, None))
+                && rows.is_some()
+                && !function.contract.is_entry()
+            {
+                let i = variables.len();
+                let bounds = rows
+                    .into_iter()
+                    .flatten()
+                    .map(|row| row[i])
+                    .reduce(|a, b| a.join(b))
+                    .filter(|r| r.fits_native())
+                    .ok_or_else(|| {
+                        declaration.name.property(
+                            "F1105",
+                            "bounds",
+                            "combined input domain exceeds supported representation",
+                        )
+                    })?;
+                let value = state.fresh(declaration.name, declaration.ty, Some(bounds.bounds()));
+                variables.push(format!("v{}", declaration.name.offset));
+                state.bind(declaration, value)?;
+                continue;
+            }
             if let Type::Num(_, domain) | Type::Secret(_, domain) = declaration.ty {
                 if domain.and_then(crate::council::interval::domain).is_none() {
                     return Err(declaration.name.property(
                         "F1105",
                         "bounds",
                         format!(
-                            "parameter '{}' requires finite mathematical bounds within supported 64-bit representation",
+                            "parameter '{}' requires finite mathematical bounds within supported 64-bit representation. No complete finite calling domain established",
                             declaration.name.text
                         ),
                     ));
@@ -250,6 +276,11 @@ pub fn check<'a>(
             }
             let value = state.fresh(declaration.name, declaration.ty, None);
             state.bind(declaration, value)?;
+        }
+        if let Some(rows) = rows {
+            state
+                .facts
+                .assume(input_formula(function.contract.name, rows, &variables)?);
         }
         if checker
             .block(&function.contract, &function.body, state)?
@@ -1094,7 +1125,39 @@ impl<'a> Module<'a> {
             .ok_or_else(|| t.error(format!("unknown or unsupported type '{}'", t.text)))
     }
 }
+fn input_formula(
+    site: Token,
+    rows: &[Vec<crate::council::interval::Range>],
+    names: &[String],
+) -> Result<String, Diagnostic> {
+    let mut formula = String::from("(or");
+    for row in rows {
+        if names.len() != row.len() || row.is_empty() {
+            return Err(site.error("incomplete input domain"));
+        }
+        formula.push_str(" (and");
+        for (r, n) in row.iter().zip(names) {
+            formula.push_str(&format!(
+                " (<= {} {n} {})",
+                solver::smt_int(r.0),
+                solver::smt_int(r.1)
+            ));
+            if formula.len() > 256 * 1024 {
+                return Err(site.property(
+                    "F1502",
+                    "resource-limit",
+                    "input formula budget exhausted",
+                ));
+            }
+        }
+        formula.push(')');
+    }
+    formula.push(')');
+    Ok(formula)
+}
+
 struct Checker<'a, 'r> {
+    inputs: &'r crate::council::semantic::numeric::Inputs,
     typed: &'r typed::TypedProject<'a>,
     inferred_returns: &'r HashMap<usize, native::Bounds>,
     loops: &'r HashMap<(usize, usize), crate::council::interval::LoopDomain>,
@@ -1590,11 +1653,15 @@ help: use a callee whose effects fit the caller's contract",
                     }
                 }
                 let outer_loans = state.loans.len();
+                let mut actuals = Vec::new();
                 for (arg, &(parameter, spelling)) in arguments.iter().zip(&callee.parameters) {
                     let value = match arg.kind {
                         TermKind::Borrow(owner, kind) => state.borrow(owner, kind)?,
                         _ => self.eval(function, arg, state)?,
                     };
+                    if let (Type::Num(_, None), Value::Num(_, term)) = (parameter.ty, &value) {
+                        actuals.push(term.clone());
+                    }
                     if let Some(reason) = state.violation(&value, parameter.ty, arg.site)? {
                         return Err(value.base_type().contract_error(
                             arg.site,
@@ -1608,6 +1675,37 @@ help: use a callee whose effects fit the caller's contract",
                     }
                 }
                 state.loans.truncate(outer_loans);
+                if !actuals.is_empty() {
+                    let rows = self.inputs.get(&callee.name.offset).ok_or_else(|| {
+                        site.property("F1105", "bounds", "cannot establish finite calling domain")
+                    })?;
+                    let mut definitions = String::new();
+                    let mut names = vec![];
+                    for (i, term) in actuals.iter().enumerate() {
+                        let name = format!("input{i}");
+                        definitions.push_str(&format!("(define-fun {name} () Int {term})\n"));
+                        names.push(name);
+                    }
+                    let required = input_formula(site, rows, &names)?;
+                    let query = crate::budget::smt(format_args!(
+                        "{}{definitions}(assert (not {required}))",
+                        state.facts
+                    ))
+                    .map_err(|e| site.property("F1502", "resource-limit", e))?;
+                    if solver::model(&state.budget, &query, &["input0"])
+                        .map_err(|e| site.property("F1103", "solver", e))?
+                        .is_some()
+                    {
+                        return Err(site.property(
+                            "F1105",
+                            "bounds",
+                            format!(
+                                "cannot prove argument containment in the inferred domain of '{}'",
+                                callee.name.text
+                            ),
+                        ));
+                    }
+                }
                 let inferred = self.inferred_returns.get(&callee.name.offset).copied();
                 Ok(state.fresh(site, callee.result, inferred))
             }

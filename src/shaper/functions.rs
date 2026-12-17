@@ -269,6 +269,7 @@ pub(crate) struct Functions {
 type Locals = crate::council::interval::ValueFacts<(Reg, Option<(NumFamily, Range)>)>;
 
 struct LowerContext<'a> {
+    operations: &'a HashMap<Expr, Bounds>,
     products: &'a crate::council::interface::Products,
     targets: std::cell::RefCell<Vec<LoopTarget>>,
     functions: &'a HashMap<usize, &'a crate::check::native::Function>,
@@ -379,6 +380,7 @@ impl Function {
                 }
                 let res_range = ra
                     .arithmetic(*op, rb, fa)
+                    .or_else(|| ctx.operations.get(e).copied().map(Range::from_bounds))
                     .ok_or("intermediate arithmetic exceeds 64-bit representation")?;
                 let b = res_range.bounds();
                 let rep =
@@ -824,6 +826,7 @@ impl Functions {
             p.entry(),
             p.functions(),
             admitted.param_bounds(),
+            &admitted.operations,
             admitted.return_bounds(),
             admitted.binding_types(),
             admitted.joined_bounds(),
@@ -840,6 +843,7 @@ impl Functions {
             verified.entry(),
             verified.functions(),
             verified.param_bounds(),
+            &verified.operations,
             verified.return_bounds(),
             verified.binding_types(),
             verified.joined_bounds(),
@@ -853,6 +857,7 @@ impl Functions {
         entry: usize,
         source_functions: &[crate::check::native::Function],
         param_bounds: &HashMap<(usize, usize), Bounds>,
+        operations: &HashMap<Expr, Bounds>,
         return_bounds: &HashMap<usize, Bounds>,
         binding_types: &HashMap<usize, Signature>,
         joined_bounds: &HashMap<usize, Bounds>,
@@ -861,6 +866,7 @@ impl Functions {
     ) -> Result<Self, String> {
         let function_table = source_functions.iter().map(|f| (f.id, f)).collect();
         let ctx = LowerContext {
+            operations,
             products,
             targets: Default::default(),
             functions: &function_table,

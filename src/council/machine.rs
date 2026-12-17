@@ -441,6 +441,7 @@ impl SymVal {
 
 #[derive(Default)]
 struct SymArena {
+    operations: std::sync::Arc<HashMap<Expr, Bounds>>,
     exprs: Vec<SymExpr>,
     index: HashMap<SymExpr, usize>,
     obligations: VecDeque<(usize, Option<Bounds>)>,
@@ -530,10 +531,18 @@ impl SymArena {
                 // Public semantic replay has already checked the numerical family.
                 // Native correspondence needs the mathematical result even when
                 // two nonnegative integer operands produce a negative value.
-                let rb = Range::from_bounds(ab)
-                    .arithmetic(*op, Range::from_bounds(bb), NumFamily::Integer)
-                    .ok_or("semantic arithmetic exceeds 64-bit bounds")?
-                    .bounds();
+                let path = Range::from_bounds(ab).arithmetic(
+                    *op,
+                    Range::from_bounds(bb),
+                    NumFamily::Integer,
+                );
+                let rb = match (path, self.operations.get(expr)) {
+                    (Some(r), Some(all)) => Bounds::new(r.0.max(all.lo), r.1.min(all.hi))
+                        .ok_or("inconsistent path and calling bounds")?,
+                    (Some(r), None) => r.bounds(),
+                    (None, Some(all)) => *all,
+                    (None, None) => return Err("semantic arithmetic exceeds 64-bit bounds".into()),
+                };
                 let id = self.semantic_operation(SymExpr::Binary(*op, aid, bid), rb);
                 path_bounds.insert(id, rb);
                 SymVal::Int(id)
@@ -2031,7 +2040,10 @@ pub(crate) fn verify_module(
             0
         };
 
-        let mut arena = SymArena::default();
+        let mut arena = SymArena {
+            operations: program.operations.clone(),
+            ..Default::default()
+        };
         let mut regs = HashMap::new();
         let mut stack = Stack::default();
         let mut sem_env = HashMap::new();

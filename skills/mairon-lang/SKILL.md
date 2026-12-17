@@ -5,7 +5,15 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
-Generic declarations currently have parser and preliminary declaration support only. Keep checked programs concrete. See the [grammar](references/grammar.md) for the distinction.
+Use ordinary calls for local pure scalar generic functions. Forge infers type arguments and checks the operations required for each concrete instance. Use the same named type for established arguments sharing a parameter. Numerical literals can adapt to that type. Keep generic modules free of imports, exports, composites, resources and effects for now. Generic bundles and Either declarations support preliminary analysis only.
+
+Public numerical parameters can obtain finite bounds from all verified calls, including ordinary calls across modules. Declare a refinement when the application requires it. Forge checks its full domain. An unrefined parameter without a complete finite calling domain fails verification.
+
+```mairon
+function identity<T>(value: T) -> T { return value }
+function double(value: natural) -> natural { return value * 2 }
+function main() -> natural { return identity(double(21)) }
+```
 
 Mairon's ordinary whole-number types are `natural` (nonnegative mathematical integers) and `integer` (signed mathematical integers, including negative values). Neither has a fixed machine width; public fixed-width types such as `u16` or `i64` do not exist. Express meaningful mathematical bounds in `where` clauses (joined with `&&`). Every executable whole-number parameter requires finite mathematical bounds, while return bounds and intermediate widths are inferred automatically. Shaper infers compact 8/16/32/64-bit signed or unsigned native representations and widens intermediates automatically when needed. Mixed arithmetic between `natural` and `integer` is rejected; nonnegative literals adapt to their expected family while negative literals belong to `integer`. Division (`/`) and remainder (`%`) use Euclidean semantics (`a = b * q + r`, `0 <= r < abs(b)`).
 
@@ -29,7 +37,7 @@ function main() -> natural {
 
 Use `set` with available mutable public whole numbers or Booleans. Each branch has its own state and lexical scope. Forge checks the state from each continuing arm before subsequent statements. A guard about an old value can still justify an operation on an immutable snapshot, while a later assignment has its own proof obligations.
 
-Use a `bundle` for fields that belong together and an `either` for exclusive alternatives. Name every field once in a constructor. For `bundle Done {}` use `Done {}`. A call executes once even when the result needs no data bytes. Use public copyable fields and give numerical parameters finite refinements. A result can combine full-width natural and integer fields, Boolean, unit and nested values. Functions can return through conditionals, early exits and loops. Keep composite types local to their module. Export only scalar interfaces across imports. A comparison with a qualified alternative checks its identity. Access a payload only after establishing its alternative.
+Use a `bundle` for fields that belong together and an `either` for exclusive alternatives. Name every field once in a constructor. For `bundle Done {}` use `Done {}`. A call executes once even when the result needs no data bytes. Use public copyable fields and ensure numerical arguments have provable finite bounds. A result can combine full-width natural and integer fields, Boolean, unit and nested values. Functions can return through conditionals, early exits and loops. Keep composite types local to their module. Export only scalar interfaces across imports. A comparison with a qualified alternative checks its identity. Access a payload only after establishing its alternative.
 
 ```mairon
 type Count = natural where itself <= 100

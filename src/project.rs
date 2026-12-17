@@ -61,6 +61,7 @@ impl<'a> AdmittedProject<'a> {
     }
 }
 struct Source {
+    generic: Option<crate::council::interface::GenericEvidence>,
     project_evidence: Option<String>,
     path: PathBuf,
     text: String,
@@ -171,6 +172,7 @@ impl Source {
         let text = read_snapshot(&path, crate::budget::SOURCE_BYTES.saturating_sub(start))
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(Self {
+            generic: None,
             project_evidence: None,
             path,
             text,
@@ -220,6 +222,15 @@ impl Source {
     fn render(&self, Diagnostic(offset, width, mut message): Diagnostic) -> Report {
         if let Some(e) = &self.expansion {
             if let Some((_, site)) = e.sites.range(..=offset - self.start).next_back() {
+                // Scalar specialization records each original token. An
+                // inactive composite expansion has no site mapping.
+                if e.structure.is_empty() {
+                    return render(
+                        &self.path.to_string_lossy(),
+                        &self.text,
+                        Diagnostic(*site, 1, message),
+                    );
+                }
                 if offset - self.start < e.structure.split_once('\n').map_or(0, |(_, s)| s.len()) {
                     message.text = if message.text.contains("counterexample") {
                         format!("composite proof unavailable for this function. The scalar counterexample may omit field relationships. {}",message.text)
@@ -260,7 +271,20 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
     let mut exports = Vec::new();
     let mut tokens = crate::budget::TOKENS;
     while imports.len() < sources.len() {
-        let source = &sources[imports.len()];
+        let count = sources.len();
+        let source = &mut sources[imports.len()];
+        if let Some(projection) = check::typed::generics::specialize(&source.text)
+            .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?
+        {
+            crate::council::generic::check(&projection.evidence, &projection.core)?;
+            source.generic = Some(projection.evidence);
+            source.expansion = Some(check::composite::Expansion {
+                core: projection.core,
+                structure: String::new(),
+                sites: projection.sites,
+                products: vec![],
+            });
+        }
         let mut aliases = HashMap::new();
         let mut discovered = Vec::new();
         let original = source.parse_counted(&mut tokens)?;
@@ -282,7 +306,7 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
                     import.error("import must resolve to a file in the project directory"),
                 ));
             }
-            let next_index = sources.len() + discovered.len();
+            let next_index = count + discovered.len();
             if next_index >= crate::budget::MODULES && !indices.contains_key(&path) {
                 return Err(source.render(import.property(
                     "F1502",
@@ -315,8 +339,10 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
                     .map(move |(n, &ty)| ((alias.clone(), n.clone()), ty))
             })
             .collect();
-        s.expansion = check::composite::expand(&s.text, &imported)
-            .map_err(|e| render(&s.path.to_string_lossy(), &s.text, e))?;
+        if s.generic.is_none() {
+            s.expansion = check::composite::expand(&s.text, &imported)
+                .map_err(|e| render(&s.path.to_string_lossy(), &s.text, e))?;
+        }
         s.start = base;
         let len = s
             .expansion
@@ -328,16 +354,17 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
         }
     }
     if sources.iter().any(|s| {
-        s.expansion
-            .as_ref()
-            .is_some_and(|e| !e.structure.is_empty())
+        s.generic.is_some()
+            || s.expansion
+                .as_ref()
+                .is_some_and(|e| !e.structure.is_empty())
     }) {
         let mut evidence = vec![];
         let mut names = vec![std::collections::BTreeSet::new(); sources.len()];
         for (alias, &i) in imports.iter().flatten() {
             names[i].insert(alias.clone());
         }
-        for (source, name) in sources.iter().zip(names) {
+        for (source, name) in sources.iter_mut().zip(names) {
             let input = source
                 .expansion
                 .as_ref()
@@ -353,6 +380,7 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
                 lexer::public_spelling(input).map_err(|e| e.2.text)?
             };
             evidence.push(crate::council::interface::ModuleEvidence {
+                generic: source.generic.take(),
                 names: name.into_iter().collect(),
                 start: source.start,
                 nominal,
@@ -590,7 +618,9 @@ fn build_machine(
     // Rule 6 always validates the decoded module against the semantic program.
     if let (EntryResult::Number(_, result_rep), Some(expr)) = (
         result,
-        native.entry_expression().filter(|_| structure.is_none()),
+        native.entry_expression().filter(|_| {
+            structure.is_none() && !crate::council::public::inferred(native.functions())
+        }),
     ) {
         let computed = || {
             ir.closed_result()?
@@ -659,6 +689,11 @@ fn build_machine(
                 shaper::EncodeError::Unsupported(reason) => ("unsupported-encoding", reason.into()),
                 shaper::EncodeError::Invalid(reason) => return Err(reason),
             };
+            if crate::council::public::inferred(native.functions()) {
+                return Err(format!(
+                    "inferred domains require machine correspondence: {reason}"
+                ));
+            }
             if structure.is_some() {
                 return Err(format!("unsupported composite encoding: {reason}"));
             }
@@ -694,7 +729,9 @@ fn build_machine(
         rule,
         &image,
         output,
-        if structure.is_some() {
+        if admitted.subject().starts_with(b"C8") {
+            PublicFormat::Domains
+        } else if structure.is_some() {
             PublicFormat::Composite
         } else {
             PublicFormat::of(native.functions(), result)

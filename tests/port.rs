@@ -228,6 +228,7 @@ fn cl03_native_indefinite_entry_has_no_result() {
     let bin = dir.join(format!("cycle{}", std::env::consts::EXE_SUFFIX));
     let forge = env!("CARGO_BIN_EXE_forge");
     for program in [
+        "function double(value:natural)->natural{return value*2} function main()->unit {start counter at 0 while true {bind result to double(counter) if counter==100 {set counter to 0} else {set counter to counter+1}}}",
         "function main() -> unit { while true {} }",
         "function main() -> natural { start n at 0 while n < 10 { if n == 3 { continue } set n to n + 1 } return n }",
         "type Total = natural where itself == 100 function main() -> unit { start x at 0 start y at 100 while true { bind checkSum: Total to x + y if x == 100 { set x to 0 set y to 100 continue } set x to x + 1 set y to y - 1 } }",
@@ -4595,7 +4596,8 @@ mod aggregate_returns {
         let read = |i| u32::from_le_bytes(original[i..i + 4].try_into().unwrap()) as usize;
         let proof = read(end + 24).next_multiple_of(4096);
         let subject = proof + 68 + read(proof + 64);
-        assert_eq!(&bytes[subject..subject + 2], b"C7");
+        let version = &original[subject..subject + 2];
+        assert!(matches!(version, b"C7" | b"C8"));
         let start = subject + 6;
         let at = start
             + bytes[start..start + read(subject + 2)]
@@ -4604,7 +4606,11 @@ mod aggregate_returns {
                 .unwrap_or_else(|| panic!("{old}"));
         bytes[at..at + new.len()].copy_from_slice(new.as_bytes());
         let mut hash = Sha256::new();
-        hash.update(b"mairon-semantic-program-v12");
+        hash.update(if version == b"C8" {
+            b"mairon-semantic-program-v13"
+        } else {
+            b"mairon-semantic-program-v12"
+        });
         hash.update(&bytes[subject..end]);
         bytes[proof + 32..proof + 64].copy_from_slice(&hash.finalize());
         let digest = Sha256::digest(&bytes[..end + 32]);
@@ -4615,6 +4621,60 @@ mod aggregate_returns {
         let dir = std::env::temp_dir().join(format!("forge-wide-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn cl05_call_domains() {
+        let dir = fixture("contexts");
+        for (src,n) in [
+            ("function identity(value:natural)->natural{return value} function main()->natural{return identity(42)}",42),
+            ("function identity<T>(value:T)->T{return value} function main()->natural{return identity(42)}",42),
+            ("function double<T>(value:T)->T{return value*2} function main()->natural{bind a to double(10) bind b to double(500) bind c to double(100000) return a+b+c}",201020),
+            ("function subtract<X>(first:X,second:X)->X{return first-second} function main()->natural{bind a to subtract(10,5) bind b to subtract(100,90) return a+b}",15),
+            ("function double(value:natural)->natural{return value*2} function main()->natural{bind a to double(10) bind b to double(500) bind c to double(100000) return a+b+c}",201020),
+            ("function subtract(first:natural,second:natural)->natural{return first-second} function main()->natural{bind a to subtract(10,5) bind b to subtract(100,90) return a+b}",15),
+            ("function g(y:integer)->integer{return y*2} function f(x:integer)->integer{return g(x)} function main()->integer{return f(-150)}",-300),
+            ("type Age=natural where itself<=150 function larger<X>(a:X,b:X)->X{if a>b{return a} return b} function main()->natural{bind a:Age to 35 return larger(50,a)}",50),
+            ("function id<T>(v:T)->T{return v} function wrap<U>(x:U)->U{return id(x)} function main()->integer{if id(true){return wrap(-42)} return 0}",-42),
+            ("type Small=natural where itself<=100 function increment(x:natural)->natural{return x+1} function use(n:Small)->natural{if n<50{return increment(n)} return 0} function main()->natural{return use(17)}",18),
+            ("bundle B{v:natural} function read(b:B)->natural{return b.v} function main()->natural{return read(B{v:12})}",12),
+        ]{build(&dir,&[("main.mai",src)],n);}
+        build(
+            &dir,
+            &[
+                (
+                    "main.mai",
+                    "import lib function main()->natural{return lib.f(20)}",
+                ),
+                (
+                    "lib.mai",
+                    "export function f(x:natural)->natural{return x*2}",
+                ),
+            ],
+            40,
+        );
+        for (i, n) in [0, 255, 256, 65536, 4294967296, u64::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            let src=format!("function pass{i}<Item>(value:Item)->Item{{return value}} function main()->natural{{return pass{i}({n})}}");
+            let image = build(&dir, &[("main.mai", &src)], i128::from(n));
+            reject(&dir, &change(&image, "[\"natural\"]", "[\"integer\"]"));
+            reject(&dir, &change(&image, "return value", "return other"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cl05_reject_invalid_domains() {
+        for (src,why) in [
+            ("type Age=natural where itself<=150 function doubleAge(x:Age)->Age{return x*2} function main()->natural{return doubleAge(1)}","counterexample"),
+            ("type Age=natural where itself<=150 function twice<T>(x:T)->T{return x+x} function main()->natural{bind age:Age to 1 return twice(age)}","counterexample"),
+            ("function sub(x:natural,y:natural)->natural{return x-y} function main()->natural{return sub(1,2)}","below zero"),
+            ("function inc(x:natural)->natural{return x+1} function main()->natural{return inc(18446744073709551615)}","64-bit"),
+            ("function id(x:natural)->natural{return x} function main()->unit{start n at 0 while true{bind seen to id(n) set n to n+1}}","finite"),
+            ("type A=natural where itself<=10 type B=natural where itself<=10 function f<T>(x:T,y:T)->T{return x} function main()->natural{bind a:A to 1 bind b:B to 1 return f(a,b)}","conflicting types")
+        ]{forge("check",src,Some(why));}
     }
 
     #[test]

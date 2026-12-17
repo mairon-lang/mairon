@@ -6,6 +6,8 @@ use crate::{
     Diagnostic,
 };
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
+mod instances;
+pub(crate) use instances::specialize;
 
 #[cfg(test)]
 mod tests;

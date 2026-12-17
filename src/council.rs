@@ -2,6 +2,7 @@
 //! Consume exact bytes so comments, attributes and trailing items cannot hide
 //! additional Rust syntax. This checker does not invoke the source emitter.
 pub(crate) mod correspondence;
+pub(crate) mod generic;
 pub(crate) mod induction;
 pub(crate) mod interface;
 pub(crate) mod relations;

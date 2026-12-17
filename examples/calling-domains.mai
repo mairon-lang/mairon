@@ -1,0 +1,14 @@
+function difference(first: natural, second: natural) -> natural {
+    return first - second
+}
+
+function larger<Value>(first: Value, second: Value) -> Value {
+    if first > second { return first }
+    return second
+}
+
+function main() -> natural {
+    bind first to difference(10, 5)
+    bind second to difference(100, 90)
+    return larger(first, second)
+}

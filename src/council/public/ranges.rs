@@ -8,7 +8,20 @@ use crate::{
 };
 use std::collections::HashMap;
 
+// Each request represents an entire product of possible inputs at a call.
+// Named parameters always use their full contract. The wire program already
+// contains the call edges and expressions: no trusted interval hints needed.
+type Request = (usize, Vec<Bounds>);
+
+fn widen<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Bounds>, key: K, r: Range) -> Result<()> {
+    let b = map.entry(key).or_insert(r.bounds());
+    *b = Range::from_bounds(*b).join(r).bounds();
+    IntRep::for_bounds(*b).ok_or("combined domains exceed supported representation")?;
+    Ok(())
+}
+
 pub(super) struct VerifiedDomains {
+    pub(super) operations: HashMap<Expr, Bounds>,
     pub(super) param_bounds: HashMap<(usize, usize), Bounds>,
     pub(super) return_bounds: HashMap<usize, Bounds>,
     pub(super) joined_bounds: HashMap<usize, Bounds>,
@@ -16,6 +29,10 @@ pub(super) struct VerifiedDomains {
 }
 
 struct Checker<'a> {
+    operations: std::cell::RefCell<HashMap<Expr, Bounds>>,
+    fuel: std::cell::Cell<usize>,
+    pending: std::cell::RefCell<Option<Request>>,
+    summaries: HashMap<Request, Option<Range>>,
     products: &'a crate::council::interface::Products,
     table: &'a Table<'a>,
     obligations: &'a Obligations<'a>,
@@ -62,6 +79,10 @@ pub(super) fn verify(
     order.sort_unstable_by_key(|f| call_depths[&f.id].0);
 
     let mut checker = Checker {
+        operations: Default::default(),
+        fuel: std::cell::Cell::new(super::MAX_PROOF),
+        pending: Default::default(),
+        summaries: HashMap::new(),
         products,
         table,
         obligations,
@@ -72,18 +93,40 @@ pub(super) fn verify(
     };
     let mut param_bounds = HashMap::new();
 
-    for f in order {
-        if products.reads.contains_key(&f.id) {
-            continue;
-        }
+    let mut work: Vec<Request> = order
+        .into_iter()
+        .rev()
+        .filter(|f| {
+            !products.reads.contains_key(&f.id)
+                && !f
+                    .parameters
+                    .iter()
+                    .any(|(_, ty)| matches!(ty, Signature::Num(_)))
+        })
+        .map(|f| (f.id, vec![]))
+        .collect();
+    let mut fuel = super::MAX_PROOF;
+    let mut checked = std::collections::HashSet::new();
+    while let Some(request) = work.pop() {
+        let f = table[&request.0];
+        fuel = fuel
+            .checked_sub(1 + f.parameters.len() + f.body.bindings.len())
+            .ok_or("calling context replay budget exhausted")?;
+        let mut coordinates = request.1.iter();
         let mut locals = Locals::default();
         for &(id, ty) in &f.parameters {
             if let Scalar::Num(family) = ty.scalar() {
-                let obligation = checker
+                let contract = checker
                     .obligations
                     .get(&(f.id, ContractSite::Parameter(id)))
-                    .ok_or("public parameter requires finite mathematical bounds")?;
-                let range = obligation.domain.range;
+                    .map(|o| o.domain);
+                let range = match (ty, contract) {
+                    (Signature::Num(_), None) => {
+                        Range::from_bounds(*coordinates.next().ok_or("missing input coordinate")?)
+                    }
+                    (Signature::Refined(..), Some(d)) => d.range,
+                    _ => return Err("invalid parameter contract".into()),
+                };
                 if family == NumFamily::Natural && range.0 < 0 {
                     return Err("natural parameter domain cannot include negative values".into());
                 }
@@ -94,21 +137,36 @@ pub(super) fn verify(
                     id,
                     None,
                     Word {
-                        contract: Some(obligation.domain),
+                        contract,
                         ..Word::new(family, range)
                     },
                 );
-                param_bounds.insert((f.id, id), range.bounds());
+                widen(&mut param_bounds, (f.id, id), range)?;
             }
         }
         let mut inferred_return: Option<Range> = None;
-        checker.block(
+        if coordinates.next().is_some() {
+            return Err("extra input coordinate".into());
+        }
+        let result = checker.block(
             &f.body,
             f.id,
             f.result.family(),
             &mut locals,
             &mut inferred_return,
-        )?;
+        );
+        // Suspend at an unsummarized edge. The acyclic graph was checked
+        // before range replay. Never assume a pending summary, even briefly.
+        if let Some(child) = checker.pending.take() {
+            work.push(request);
+            work.push(child);
+            continue;
+        }
+        result?;
+        if !checked.insert(f.id) && f.body.cyclic() {
+            return Err("multiple input domains require a common inductive proof".into());
+        }
+        checker.summaries.insert(request, inferred_return);
         // Every reachable Return above must supply all numeric fields.
         // No update means there was no reachable return at all.
         if let Some(fields) = products.outputs.get(&f.id) {
@@ -135,10 +193,17 @@ pub(super) fn verify(
             }
             // If the function declares a refined return contract, we already checked
             // every arm against it; use the tighter of inferred vs declared domain.
-            checker.return_bounds.insert(f.id, ret.bounds());
+            widen(&mut checker.return_bounds, f.id, ret)?;
         }
     }
+    if functions
+        .iter()
+        .any(|f| !products.reads.contains_key(&f.id) && !checked.contains(&f.id))
+    {
+        return Err("incomplete calling context coverage for public function".into());
+    }
     Ok(VerifiedDomains {
+        operations: checker.operations.into_inner(),
         param_bounds,
         return_bounds: checker.return_bounds,
         joined_bounds: checker.joined_bounds,
@@ -178,6 +243,12 @@ impl<'a> Checker<'a> {
         locals: &Locals<'a>,
         expected: Option<NumFamily>,
     ) -> Result<Option<Word<'a>>> {
+        self.fuel.set(
+            self.fuel
+                .get()
+                .checked_sub(1)
+                .ok_or("expression replay budget exhausted")?,
+        );
         Ok(match e {
             Expr::Constant(n) => {
                 let family = if *n < 0 {
@@ -240,16 +311,42 @@ impl<'a> Checker<'a> {
                     .range
                     .arithmetic(*op, b.range, a.family)
                     .ok_or("cannot prove public arithmetic is defined across the input domain")?;
+                // Equal trees can occur in several paths. Combine their
+                // proven results only after checking each path separately.
+                widen(&mut self.operations.borrow_mut(), e.clone(), res)?;
                 Some(Word::new(a.family, res))
             }
             Expr::Call(id, _, args) => {
                 let f = self.table[id];
+                let mut row = vec![];
                 for ((param, sig), arg) in f.parameters.iter().zip(args) {
-                    self.require(
-                        *id,
-                        ContractSite::Parameter(*param),
-                        self.expr(arg, locals, sig.family())?,
-                    )?;
+                    let value = self.expr(arg, locals, sig.family())?;
+                    if let Signature::Num(family) = sig {
+                        let word = value
+                            .filter(|w| w.family == *family)
+                            .ok_or("missing argument domain or mismatched numerical family")?;
+                        row.push(word.range.bounds());
+                    }
+                    self.require(*id, ContractSite::Parameter(*param), value)?;
+                }
+                if !row.is_empty() {
+                    if self.products.reads.contains_key(id) {
+                        return Err("inferred parameters on aggregate reader".into());
+                    }
+                    let request = (*id, row);
+                    let Some(summary) = self.summaries.get(&request) else {
+                        self.pending.replace(Some(request));
+                        return Err("missing calling context summary".into());
+                    };
+                    if let Some(family) = f.result.family() {
+                        return Ok(Some(Word {
+                            contract: self
+                                .obligations
+                                .get(&(*id, ContractSite::Return))
+                                .map(|o| o.domain),
+                            ..Word::new(family, summary.ok_or("no verified numerical return")?)
+                        }));
+                    }
                 }
                 match f.result.family() {
                     Some(family) => {
@@ -456,7 +553,7 @@ impl<'a> Checker<'a> {
                     let range = joined
                         .filter(|range| range.fits_native())
                         .ok_or("joined public range exceeds supported native representation")?;
-                    self.joined_bounds.insert(join.version, range.bounds());
+                    widen(&mut self.joined_bounds, join.version, range)?;
                     locals.define(
                         join.version,
                         None,

@@ -78,6 +78,7 @@ pub fn read(reader: impl Read) -> Result<Vec<u8>, String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublicFormat {
+    Domains,
     Composite,
     Entry,
     Bindings,
@@ -95,11 +96,14 @@ impl PublicFormat {
             Self::Unit => [11, 5, 2],
             Self::General => [15, 8, 5],
             Self::Composite => [19, 12, 6],
+            Self::Domains => [20, 13, 6],
         }
     }
 
     pub(crate) fn of(functions: &[crate::check::native::Function], result: EntryResult) -> Self {
-        if result == EntryResult::Unclaimed || functions.iter().any(|f| f.body.cyclic()) {
+        if super::public::inferred(functions) {
+            Self::Domains
+        } else if result == EntryResult::Unclaimed || functions.iter().any(|f| f.body.cyclic()) {
             Self::General
         } else if crate::check::native::uses_unit(functions) {
             Self::Unit
@@ -385,6 +389,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         PublicFormat::Unit,
         PublicFormat::General,
         PublicFormat::Composite,
+        PublicFormat::Domains,
     ]
     .into_iter()
     .find(|format| footer[8..11] == format.bytes())
@@ -397,6 +402,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
                 | PublicFormat::Unit
                 | PublicFormat::General
                 | PublicFormat::Composite
+                | PublicFormat::Domains
         ) && footer[11] != 6)
         || footer[13] != 2
     {
@@ -408,16 +414,20 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         _ => return Err("unsupported Inscription target".into()),
     };
     let result = if footer[15] == 0xfd {
-        if !matches!(format, PublicFormat::General | PublicFormat::Composite)
-            || footer[14] != 0
+        if !matches!(
+            format,
+            PublicFormat::General | PublicFormat::Composite | PublicFormat::Domains
+        ) || footer[14] != 0
             || footer[16..24] != [0; 8]
         {
             return Err("invalid contract-only entry record".into());
         }
         EntryResult::Unclaimed
     } else if footer[15] == 0xfe {
-        if !matches!(format, PublicFormat::General | PublicFormat::Composite)
-            || footer[14] != 0
+        if !matches!(
+            format,
+            PublicFormat::General | PublicFormat::Composite | PublicFormat::Domains
+        ) || footer[14] != 0
             || footer[16..24] != [0; 8]
         {
             return Err("invalid non-returning entry record".into());
@@ -426,7 +436,10 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     } else if footer[15] == 0xff {
         if !matches!(
             format,
-            PublicFormat::Unit | PublicFormat::General | PublicFormat::Composite
+            PublicFormat::Unit
+                | PublicFormat::General
+                | PublicFormat::Composite
+                | PublicFormat::Domains
         ) || footer[14] != 0
             || footer[16..24] != [0; 8]
         {
@@ -462,7 +475,9 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         6 => {
             let parsed = parse_machine_proof(proof)?;
             let verified = super::public::replay_program(parsed.semantic_subject)?;
-            let expected = if parsed.semantic_subject.starts_with(b"C7") {
+            let expected = if parsed.semantic_subject.starts_with(b"C8") {
+                PublicFormat::Domains
+            } else if parsed.semantic_subject.starts_with(b"C7") {
                 PublicFormat::Composite
             } else {
                 PublicFormat::of(verified.functions(), verified.result())
@@ -484,7 +499,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         }
         5 if i128::from(replay_expression(proof)?) == result.number()?.0 => Rule::NativeAdd,
         3 => {
-            if proof.get(32..34) == Some(b"C7") {
+            if matches!(proof.get(32..34), Some(b"C7" | b"C8")) {
                 return Err("composites require machine correspondence".into());
             }
             let verified =
@@ -572,7 +587,10 @@ pub fn verify(
     }
     let claim = replay(&bytes)?;
     if source.is_some_and(|(programs, _, _)| programs.iter().any(|p| p.structure.is_some()))
-        && claim.format != PublicFormat::Composite
+        && !matches!(
+            claim.format,
+            PublicFormat::Composite | PublicFormat::Domains
+        )
     {
         return Err("structural source requires composite evidence".into());
     }
@@ -606,7 +624,9 @@ pub fn verify(
         .into();
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
-        record["function_correspondence"] = if claim.format == PublicFormat::Composite {
+        record["function_correspondence"] = if claim.format == PublicFormat::Domains {
+            "universal-symbolic-v11"
+        } else if claim.format == PublicFormat::Composite {
             "universal-symbolic-v10"
         } else if claim.format == PublicFormat::General {
             "universal-symbolic-v6"

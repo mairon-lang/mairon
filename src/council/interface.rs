@@ -8,10 +8,25 @@ pub(crate) type Imports = std::collections::BTreeMap<(String, String), &'static 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModuleEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generic: Option<GenericEvidence>,
     pub names: Vec<String>,
     pub start: usize,
     pub nominal: Option<String>,
     pub scalar: String,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GenericEvidence {
+    pub source: String,
+    pub instances: Vec<Instance>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Instance {
+    pub declaration: usize,
+    pub arguments: Vec<String>,
+    pub name: String,
 }
 
 /// Keys are project-wide declaration identities. Empty vectors still
@@ -26,13 +41,21 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
         serde_json::from_str(evidence).map_err(|_| "invalid composite module evidence")?;
     if modules.is_empty()
         || modules.len() > budget::MODULES
-        || !modules.iter().any(|m| m.nominal.is_some())
+        || !modules
+            .iter()
+            .any(|m| m.nominal.is_some() || m.generic.is_some())
         || serde_json::to_string(&modules).map_err(|_| "invalid module encoding")? != evidence
     {
         return Err("noncanonical composite project".into());
     }
     let mut names = HashMap::new();
     for (i, m) in modules.iter().enumerate() {
+        if let Some(g) = &m.generic {
+            if m.nominal.is_some() {
+                return Err("unexpected nominal generic evidence".into());
+            }
+            super::generic::check(g, &m.scalar)?;
+        }
         if (i != 0 && m.names.is_empty())
             || m.names.windows(2).any(|w| w[0] >= w[1])
             || m.names

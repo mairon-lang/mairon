@@ -96,6 +96,7 @@ impl EntryResult {
 /// canonical decoding, type/visibility/call-bound checks, universal domain
 /// range checks and mandatory entry contracts succeed.
 pub(crate) struct VerifiedPublicProgram {
+    pub(crate) operations: std::sync::Arc<HashMap<Expr, Bounds>>,
     entry: usize,
     functions: Vec<Function>,
     bounds: HashMap<usize, (usize, usize)>,
@@ -150,6 +151,7 @@ impl VerifiedPublicProgram {
 
 /// Council's admission of the exact immutable public program used by Shaper.
 pub(crate) struct AdmittedProgram<'a> {
+    pub(crate) operations: std::sync::Arc<HashMap<Expr, Bounds>>,
     program: &'a Program,
     subject: Vec<u8>,
     param_bounds: HashMap<(usize, usize), Bounds>,
@@ -199,6 +201,14 @@ impl<'a> AdmittedProgram<'a> {
 pub(crate) fn admit(program: &Program) -> Result<AdmittedProgram<'_>> {
     admit_with_structure(program, None)
 }
+pub(crate) fn inferred(functions: &[Function]) -> bool {
+    functions.iter().any(|f| {
+        f.parameters
+            .iter()
+            .any(|(_, ty)| matches!(ty, Signature::Num(_)))
+    })
+}
+
 pub(crate) fn admit_with_structure<'a>(
     program: &'a Program,
     structure: Option<&str>,
@@ -211,7 +221,11 @@ pub(crate) fn admit_with_structure<'a>(
     )?;
     let bytes = if let Some(s) = structure {
         [
-            b"C7".as_slice(),
+            if s.contains("\"generic\":{") || inferred(program.functions()) {
+                b"C8".as_slice()
+            } else {
+                b"C7".as_slice()
+            },
             &(s.len() as u32).to_le_bytes(),
             s.as_bytes(),
             &bytes,
@@ -225,6 +239,7 @@ pub(crate) fn admit_with_structure<'a>(
     }
     let verified = replay_program(&bytes)?;
     Ok(AdmittedProgram {
+        operations: verified.operations,
         program,
         subject: bytes,
         products: verified.products,
@@ -330,7 +345,7 @@ pub(super) fn split_structure(bytes: &[u8]) -> Result<(Option<&str>, &[u8])> {
     if bytes.len() > MAX_PROOF {
         return Err("structural evidence exceeds budget".into());
     }
-    if !bytes.starts_with(b"C7") {
+    if !bytes.starts_with(b"C7") && !bytes.starts_with(b"C8") {
         return Ok((None, bytes));
     }
     let len = u32::from_le_bytes(
@@ -524,7 +539,13 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
         _ => return Err("closed entry result disagrees with its declared type".into()),
     };
     let mut hash = Sha256::new();
-    hash.update(if structure.is_some() {
+    let extended = inferred(&functions) || structure.is_some_and(|s| s.contains("\"generic\":{"));
+    if structure.is_some() && extended != bytes.starts_with(b"C8") {
+        return Err("structural evidence version mismatch".into());
+    }
+    hash.update(if extended {
+        b"mairon-semantic-program-v13".as_slice()
+    } else if structure.is_some() {
         b"mairon-semantic-program-v12".as_slice()
     } else if functions.iter().any(|f| f.body.cyclic()) {
         b"mairon-semantic-program-v8"
@@ -538,6 +559,7 @@ pub(crate) fn replay_program(bytes: &[u8]) -> Result<VerifiedPublicProgram> {
     hash.update(bytes);
     let semantic_digest: [u8; 32] = hash.finalize().into();
     Ok(VerifiedPublicProgram {
+        operations: verified_domains.operations.into(),
         products,
         entry,
         functions,

@@ -29,6 +29,8 @@ struct Obligation {
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Coverage {
     #[serde(skip)]
+    pub(crate) inputs: Inputs,
+    #[serde(skip)]
     pub(crate) evidence: crate::check::native::Evidence,
     #[serde(skip)]
     pub(crate) loops: HashMap<(usize, usize), crate::council::interval::LoopDomain>,
@@ -237,7 +239,23 @@ impl Word {
     }
 }
 
+// A row is a product of ranges in signature order, restricted to inferred
+// coordinates. Different rows form a union, never a Cartesian product.
+pub(crate) type Inputs = std::collections::BTreeMap<usize, Vec<Vec<Range>>>;
+
 pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
+    let mut inputs = Inputs::new();
+    let mut fuel = 1_000_000usize;
+    loop {
+        let mut coverage = pass(ir, &inputs, &mut fuel)?;
+        if coverage.inputs == inputs {
+            return Ok(coverage);
+        }
+        inputs = std::mem::take(&mut coverage.inputs);
+    }
+}
+
+fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Coverage, Diagnostic> {
     let mut domains = HashMap::new();
     for (_, ty) in &ir.refinements {
         if NumFamily::from_name(ty.base.text).is_none() || ty.conditions.is_empty() {
@@ -250,6 +268,8 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
         }
     }
     let mut replay = Replay {
+        exhausted: false,
+        coordinates: 0,
         fields: HashMap::new(),
         ir,
         domains,
@@ -272,19 +292,70 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
         if slots.contains(&c.name.offset) {
             continue;
         }
-        let mut locals = Locals::default();
-        for (p, _) in &c.parameters {
-            let id = p.name.offset;
-            if let Type::Num(family, Some(refinement)) = p.ty {
-                if let Some(word) = replay.refined_word(family, refinement.name.offset) {
-                    locals.define(id, None, word.with_origin(Origin::Local(id)));
-                }
-            }
+        let inferred = c
+            .parameters
+            .iter()
+            .any(|(p, _)| matches!(p.ty, Type::Num(_, None)));
+        let default = [Vec::new()];
+        let rows = if inferred {
+            inputs.get(&c.name.offset).map_or(&[][..], Vec::as_slice)
+        } else {
+            &default
+        };
+        if rows.is_empty() {
+            continue;
         }
         let fallback_before = replay.coverage.forge_checked.len();
         let trusted_before = replay.coverage.trusted_returns.len();
         let mut ret_range = None;
-        replay.block(&f.body, c, &mut locals, &mut ret_range);
+        for row in rows {
+            let mut values = row.iter();
+            let mut locals = Locals::default();
+            replay.arithmetic_origins = ArithmeticOrigins::default();
+            let before = replay.coverage.evidence.0.len();
+            let used = replay.coverage.proved.len() + replay.coverage.forge_checked.len();
+            for (p, _) in &c.parameters {
+                let id = p.name.offset;
+                if let Type::Num(family, None) = p.ty {
+                    let r = *values
+                        .next()
+                        .ok_or_else(|| p.name.error("missing input coordinate"))?;
+                    locals.define(
+                        id,
+                        None,
+                        Word::ranged(family, r).with_origin(Origin::Local(id)),
+                    );
+                }
+                if let Type::Num(family, Some(refinement)) = p.ty {
+                    if let Some(word) = replay.refined_word(family, refinement.name.offset) {
+                        locals.define(id, None, word.with_origin(Origin::Local(id)));
+                    }
+                }
+            }
+            replay.block(&f.body, c, &mut locals, &mut ret_range);
+            let work = 1
+                + c.parameters.len()
+                + replay.coverage.proved.len()
+                + replay.coverage.forge_checked.len()
+                - used;
+            *fuel = fuel
+                .checked_sub(work)
+                .filter(|_| !replay.exhausted)
+                .ok_or_else(|| {
+                    c.name.property(
+                        "F1502",
+                        "resource-limit",
+                        "input domain discovery budget exhausted",
+                    )
+                })?;
+            if rows.len() > 1 && replay.coverage.evidence.0.len() != before {
+                return Err(c.name.property(
+                    "F1105",
+                    "bounds",
+                    "multiple input domains require a common inductive proof",
+                ));
+            }
+        }
         if replay.coverage.forge_checked.len() == fallback_before
             && replay.coverage.trusted_returns.len() == trusted_before
         {
@@ -318,6 +389,8 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
 }
 
 struct Replay<'a, 'r> {
+    coordinates: usize,
+    exhausted: bool,
     fields: HashMap<usize, Option<Range>>,
     ir: &'r TypedProject<'a>,
     domains: HashMap<usize, Domain>,
@@ -454,9 +527,35 @@ impl Replay<'_, '_> {
             } => {
                 let callee = &self.ir.functions[*target].contract;
                 let mut covered = true;
+                let mut row = vec![];
+                let mut complete = true;
                 for (arg, (parameter, _)) in arguments.iter().zip(&callee.parameters) {
                     let word = self.term(arg, c, locals);
+                    if let Type::Num(family, None) = parameter.ty {
+                        if let Some(w) = word.filter(|w| {
+                            w.family == family
+                                && w.range.fits_native()
+                                && (family != NumFamily::Natural || w.range.0 >= 0)
+                        }) {
+                            row.push(w.range)
+                        } else {
+                            complete = false
+                        }
+                    }
                     covered &= self.contract(c, arg.site, "argument", parameter.ty, word);
+                }
+                if complete && !row.is_empty() {
+                    self.coordinates += row.len();
+                    if self.coordinates > crate::budget::TOKENS {
+                        self.exhausted = true
+                    } else {
+                        let rows = self.coverage.inputs.entry(callee.name.offset).or_default();
+                        if rows.len() >= 1024 {
+                            self.exhausted = true
+                        } else if !rows.contains(&row) {
+                            rows.push(row);
+                        }
+                    }
                 }
                 match callee.result {
                     Type::Num(family, Some(ty))

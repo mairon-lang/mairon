@@ -4,6 +4,8 @@ Mairon is an experimental systems programming language designed to catch securit
 
 ## Try it
 
+Forge can infer finite numerical bounds across calls. The [calling domains example](examples/calling-domains.mai) combines ordinary arithmetic with a generic function and prints `10`.
+
 ```mairon
 type Port = natural where itself >= 1 && itself <= 65535
 
