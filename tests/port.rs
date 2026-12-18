@@ -4629,6 +4629,7 @@ mod aggregate_returns {
         for (src,n) in [
             ("function identity(value:natural)->natural{return value} function main()->natural{return identity(42)}",42),
             ("function identity<T>(value:T)->T{return value} function main()->natural{return identity(42)}",42),
+            ("function identity<T>(value:T)->T{return value} function double(v:natural)->natural{return v*2} function main()->natural{return identity(double(identity(21)))}",42),
             ("function double<T>(value:T)->T{return value*2} function main()->natural{bind a to double(10) bind b to double(500) bind c to double(100000) return a+b+c}",201020),
             ("function subtract<X>(first:X,second:X)->X{return first-second} function main()->natural{bind a to subtract(10,5) bind b to subtract(100,90) return a+b}",15),
             ("function double(value:natural)->natural{return value*2} function main()->natural{bind a to double(10) bind b to double(500) bind c to double(100000) return a+b+c}",201020),
@@ -4662,6 +4663,44 @@ mod aggregate_returns {
             reject(&dir, &change(&image, "[\"natural\"]", "[\"integer\"]"));
             reject(&dir, &change(&image, "return value", "return other"));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn typed_instances_are_the_only_generic_witness() {
+        let dir = fixture("typed-instances");
+        let src = "type Age=natural where itself<=150
+            function id<T>(v:T)->T{bind copy:T to v return copy}
+            function main()->natural{bind age:Age to 35 if id(true){return id(age)} return 0}";
+        let bytes = build(&dir, &[("main.mai", src)], 35);
+        let end = bytes.len() - 64;
+        let read = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        let proof = read(end + 24).next_multiple_of(4096);
+        let subject = proof + 68 + read(proof + 64);
+        let start = subject + 6;
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&bytes[start..start + read(subject + 2)]).unwrap();
+        assert_eq!(evidence[0]["scalar"], "");
+        let instances = &evidence[0]["generic"]["typed_instances_v1"];
+        reject(
+            &dir,
+            &change(&bytes, "typed_instances_v1", "typed_instances_v2"),
+        );
+        assert_eq!(instances.as_array().unwrap().len(), 3);
+        assert_eq!(
+            instances[2]["arguments"][0]["refinement"],
+            src.find("Age").unwrap()
+        );
+        let call = instances[0]["calls"][0][0].as_u64().unwrap();
+        reject(
+            &dir,
+            &change(&bytes, &format!("[{call},1]"), &format!("[{call},2]")),
+        );
+        reject(&dir, &change(&bytes, "@1", "@2"));
+        reject(
+            &dir,
+            &change(&bytes, "\"refinement\":5", "\"refinement\":6"),
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

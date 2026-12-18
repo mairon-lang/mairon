@@ -1,6 +1,6 @@
-//! Validate an untrusted specialization witness against both parsed trees.
-//! This checker consumes concrete assignments. It does not search for them.
-use super::interface::GenericEvidence;
+//! Validate typed assignments against original declarations without invoking
+//! Forge's type inference, planner or specialization work list.
+use crate::instance::{Concrete, GenericEvidence};
 use crate::{
     budget, lexer,
     parser::{self, Block, Exit, Expression as E, Statement as S},
@@ -8,59 +8,50 @@ use crate::{
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 type Result<T> = std::result::Result<T, String>;
 
-#[cfg(test)]
-#[test]
-fn nested_claims_cannot_justify_each_other() {
-    use super::interface::Instance;
-    let source =
-        "function wrap<T>(x:T)->T{return x} function main()->integer{return wrap(wrap(1+2))}";
-    let mut evidence = GenericEvidence {
-        source: source.to_string(),
-        instances: vec![
-            Instance {
-                declaration: source.find("main").unwrap(),
-                arguments: vec![],
-                name: "main".into(),
-            },
-            Instance {
-                declaration: source.find("wrap").unwrap(),
-                arguments: vec!["integer".into()],
-                name: "inner".into(),
-            },
-        ],
-    };
-    let scalar="function main()->integer{return inner(inner(1+2))} function inner(x:integer)->integer{return x}";
-    check(&evidence, scalar).unwrap();
-    evidence.instances[1].arguments[0] = "natural".into();
-    let altered = scalar.replace("inner(x:integer)->integer", "inner(x:natural)->natural");
-    assert!(check(&evidence, &altered)
-        .unwrap_err()
-        .contains("unjustified"));
-}
-
-pub(crate) fn check(g: &GenericEvidence, scalar: &str) -> Result<()> {
+pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
+    if g.source.len() > budget::SOURCE_BYTES {
+        return Err("oversized template".into());
+    }
     let source = lexer::lex(&g.source).map_err(|e| e.2.text)?;
-    let tokens = lexer::lex(scalar).map_err(|e| e.2.text)?;
-    if source.len() > budget::TOKENS
-        || tokens.len() > budget::TOKENS
-        || !parser::has_templates(&source)
-    {
+    if source.len() > budget::TOKENS || !parser::has_templates(&source) {
         return Err("invalid template evidence size or syntax".into());
     }
     let (original, syntax) =
         parser::parse_module(source.clone(), g.source.len(), true).map_err(|e| e.2.text)?;
-    let projected = parser::parse(tokens.clone(), scalar.len()).map_err(|e| e.2.text)?;
     if !original.imports.is_empty()
         || !original.resources.is_empty()
         || !original.composites.is_empty()
         || !syntax.arguments.is_empty()
-        || g.instances.len() != projected.functions.len()
     {
         return Err("unsupported generic evidence".into());
     }
+    let concrete = g.instantiate(&original, &syntax, &source, start)?;
+    let instances = &g.typed_instances;
+    let concrete_program = &concrete.program;
     let mut defs = Map::new();
-    let mut types = Set::from(["natural", "integer", "unit", "bool"]);
-    types.extend(original.types.iter().map(|r| r.name.text));
+    let types: Map<_, _> = original
+        .types
+        .iter()
+        .map(|r| (r.name.offset, r.name.text))
+        .collect();
+    let mut names = Set::from([
+        "natural",
+        "integer",
+        "unit",
+        "bool",
+        "FileRead",
+        "FileHandle",
+        "Unseen",
+        "UnseenSource",
+    ]);
+    if types.values().any(|&name| !names.insert(name)) {
+        return Err("duplicate or reserved template type".into());
+    }
+    let tokens: Map<_, _> = source.iter().map(|t| (t.offset, t.text)).collect();
+    let mut uses: Map<usize, Vec<_>> = Map::new();
+    for (owner, t) in &syntax.uses {
+        uses.entry(owner.offset).or_default().push(*t);
+    }
     let mut seen = Set::new();
     for f in &original.functions {
         if f.public
@@ -73,26 +64,56 @@ pub(crate) fn check(g: &GenericEvidence, scalar: &str) -> Result<()> {
         defs.insert(f.name.offset, f);
     }
     let mut keys = Set::new();
-    let mut targets = Map::new();
+
     let mut covered = Set::new();
     let mut strict = Map::new();
-    for (instance, f) in g.instances.iter().zip(&projected.functions) {
+    for (idx, (instance, f)) in instances
+        .iter()
+        .zip(&concrete_program.functions)
+        .enumerate()
+    {
         let d = instance.declaration;
         let src = defs.get(&d).ok_or("unknown generic declaration")?;
         let params = syntax.parameters.get(&d).map_or(&[][..], Vec::as_slice);
         if params.len() != instance.arguments.len()
             || params.iter().map(|t| t.text).collect::<Set<_>>().len() != params.len()
-            || instance
-                .arguments
-                .iter()
-                .any(|a| !types.contains(a.as_str()))
             || !keys.insert((d, &instance.arguments))
-            || f.name.text != instance.name
-            || targets.insert(f.name.text, src.name.text).is_some()
+            || (!params.is_empty() && f.name.text != format!("@{idx}"))
             || (params.is_empty() && src.name.text != f.name.text)
             || (!params.is_empty() && (seen.contains(f.name.text) || src.name.text == "main"))
         {
             return Err("invalid generic identity or substitution".into());
+        }
+        let mut substitutions = Map::new();
+        for (p, a) in params.iter().zip(&instance.arguments) {
+            substitutions.insert(p.text, a.name(&types)?);
+        }
+        let expected = uses.get(&d).map_or(&[][..], Vec::as_slice);
+        if expected.len() != instance.types.len()
+            || instance.types.windows(2).any(|w| w[0].0 >= w[1].0)
+            || instance.calls.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
+            return Err("noncanonical instance assignments".into());
+        }
+        for t in expected {
+            let i = instance
+                .types
+                .binary_search_by_key(&t.offset, |p| p.0)
+                .map_err(|_| "missing type site")?;
+            if instance.types[i].1.name(&types)?
+                != substitutions.get(t.text).copied().unwrap_or(t.text)
+            {
+                return Err("invalid type substitution".into());
+            }
+        }
+        for &(site, index) in &instance.calls {
+            let target = instances.get(index).ok_or("missing instance target")?;
+            let decl = defs
+                .get(&target.declaration)
+                .ok_or("unknown target declaration")?;
+            if tokens.get(&site) != Some(&decl.name.text) {
+                return Err("redirected instance edge".into());
+            }
         }
         covered.insert(d);
         let mut positions = vec![];
@@ -110,7 +131,7 @@ pub(crate) fn check(g: &GenericEvidence, scalar: &str) -> Result<()> {
             positions.push(Parameter {
                 inputs,
                 output,
-                claimed: claimed.as_str(),
+                claimed: claimed.name(&types)?,
             });
         }
         if !params.is_empty() {
@@ -120,85 +141,14 @@ pub(crate) fn check(g: &GenericEvidence, scalar: &str) -> Result<()> {
     if covered.len() != defs.len() {
         return Err("missing generic declaration".into());
     }
-    let mut cursor = 0;
-    let mut sections = Map::new();
-    let mut i = 0;
-    while i < source.len() {
-        let start = i;
-        i += 1;
-        while i < source.len()
-            && !(source[i].kind == "keyword" && matches!(source[i].text, "type" | "function"))
-        {
-            i += 1;
-        }
-        if source[start].text == "type" {
-            for t in &source[start..i] {
-                if !tokens
-                    .get(cursor)
-                    .is_some_and(|x| x.kind == t.kind && x.text == t.text)
-                {
-                    return Err("altered refinement in generic evidence".into());
-                }
-                cursor += 1;
-            }
-        } else {
-            sections.insert(source[start + 1].offset, &source[start..i]);
-        }
-    }
-    let sites: Set<_> = syntax.uses.iter().map(|(_, t)| t.offset).collect();
-    for instance in &g.instances {
-        let d = instance.declaration;
-        let part = sections.get(&d).ok_or("missing template")?;
-        let mut bindings = Map::new();
-        if let Some(params) = syntax.parameters.get(&d) {
-            for (p, a) in params.iter().zip(&instance.arguments) {
-                bindings.insert(p.text, a.as_str());
-            }
-        }
-        let mut j = 0;
-        while j < part.len() {
-            let t = part[j];
-            if j == 2 && !bindings.is_empty() {
-                while part.get(j).is_some_and(|p| p.text != ">") {
-                    j += 1
-                }
-                j += 1;
-                continue;
-            }
-            let actual = tokens.get(cursor).ok_or("incomplete specialized body")?;
-            let correct = if t.offset == d {
-                actual.text == instance.name
-            } else if sites.contains(&t.offset) {
-                actual.text == bindings.get(t.text).copied().unwrap_or(t.text)
-            } else if t.kind == "identifier"
-                && part.get(j + 1).is_some_and(|x| x.text == "(")
-                && seen.contains(t.text)
-            {
-                targets.get(actual.text) == Some(&t.text)
-            } else {
-                actual.text == t.text
-            };
-            if actual.kind != t.kind || !correct {
-                return Err(format!(
-                    "specialization differs at template site {}",
-                    t.offset
-                ));
-            }
-            cursor += 1;
-            j += 1;
-        }
-    }
-    if cursor != tokens.len() {
-        return Err("extra specialized operations".into());
-    }
     let mut calls = Calls {
         result: "unit",
-        families: projected
+        families: concrete_program
             .types
             .iter()
             .map(|r| (r.name.text, r.base.text))
             .collect(),
-        functions: projected
+        functions: concrete_program
             .functions
             .iter()
             .map(|f| (f.name.text, f))
@@ -206,7 +156,7 @@ pub(crate) fn check(g: &GenericEvidence, scalar: &str) -> Result<()> {
         strict,
         used: Set::new(),
     };
-    for f in &projected.functions {
+    for f in &concrete_program.functions {
         calls.result = f.result.name.text;
         let env = f
             .parameters
@@ -218,7 +168,7 @@ pub(crate) fn check(g: &GenericEvidence, scalar: &str) -> Result<()> {
     if calls.strict.keys().any(|n| !calls.used.contains(n)) {
         return Err("unjustified specialization".into());
     }
-    Ok(())
+    Ok(concrete)
 }
 
 type Env<'a> = Map<&'a str, &'a str>;
@@ -236,7 +186,7 @@ struct Calls<'a, 'p> {
 }
 impl<'a> Calls<'a, '_> {
     // Trace an equality class back to independent evidence. In particular a
-    // projected generic result cannot justify its own choice of family.
+    // concrete_program generic result cannot justify its own choice of family.
     fn justified(
         &self,
         mut pending: Vec<(&E<'a>, bool)>,
@@ -402,5 +352,81 @@ impl<'a> Calls<'a, '_> {
             }
         }
         self.exit(&b.exit, &env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn plan(source: &str) -> GenericEvidence {
+        crate::check::typed::generics::specialize(source)
+            .unwrap()
+            .unwrap()
+    }
+    #[test]
+    fn each_instance_retains_original_sites_and_nominal_arguments() {
+        let src="type Age=natural where itself<=150 function id<T>(v:T)->T{bind copy:T to v return copy} function main()->natural{bind age:Age to 35 if id(true){return id(age)} return 0}";
+        let g = plan(src);
+        let view = check(&g, 120).unwrap();
+        let [_, a, b] = &view.program.functions[..] else {
+            panic!()
+        };
+        assert_ne!(a.name.offset, b.name.offset);
+        for f in [a, b] {
+            assert_eq!(view.sites[&(f.name.offset - 120)], src.find("id<").unwrap());
+            assert_eq!(f.parameters[0].1.name.text, f.result.name.text);
+            let S::Bind {
+                name,
+                annotation: Some(ty),
+                ..
+            } = &f.body.statements[0]
+            else {
+                panic!()
+            };
+            assert_eq!(view.sites[&(name.offset - 120)], src.find("copy").unwrap());
+            assert_eq!(ty.name.text, f.result.name.text);
+        }
+        assert_eq!(b.result.name.text, "Age");
+        assert_eq!(
+            g.typed_instances[2].arguments,
+            [crate::instance::Scalar::Refinement(
+                src.find("Age").unwrap()
+            )]
+        );
+    }
+
+    #[test]
+    fn reject_misdirected_or_incomplete_typed_assignments() {
+        let g=plan("function left<T>(x:T)->T{return x} function right<T>(x:T)->T{return x} function main()->natural{return left(1)+right(2)}");
+        check(&g, 0).unwrap();
+        for mutate in [
+            |g: &mut GenericEvidence| g.typed_instances[0].calls.swap(0, 1),
+            |g: &mut GenericEvidence| g.typed_instances[0].calls[0].1 = 2,
+            |g: &mut GenericEvidence| g.typed_instances[0].calls.clear(),
+            |g: &mut GenericEvidence| {
+                g.typed_instances[1].types[0].1 = crate::instance::Scalar::Integer
+            },
+            |g: &mut GenericEvidence| g.typed_instances[1].types.clear(),
+            |g: &mut GenericEvidence| g.typed_instances[1].symbol = "main".into(),
+            |g: &mut GenericEvidence| g.typed_instances[1].declaration = usize::MAX,
+        ] {
+            let mut altered = g.clone();
+            mutate(&mut altered);
+            assert!(check(&altered, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn nested_claims_cannot_justify_each_other() {
+        let mut evidence = plan(
+            "function wrap<T>(x:T)->T{return x} function main()->integer{return wrap(wrap(1+2))}",
+        );
+        check(&evidence, 0).unwrap();
+        let inner = &mut evidence.typed_instances[1];
+        inner.arguments[0] = crate::instance::Scalar::Natural;
+        for (_, ty) in &mut inner.types {
+            *ty = crate::instance::Scalar::Natural;
+        }
+        assert!(check(&evidence, 0).err().unwrap().contains("unjustified"));
     }
 }

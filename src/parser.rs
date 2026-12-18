@@ -1,13 +1,13 @@
 use crate::{lexer::Token, Diagnostic};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Refinement<'a> {
     pub name: Token<'a>,
     pub base: Token<'a>,
     pub conditions: Vec<(Token<'a>, i128)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Function<'a> {
     pub name: Token<'a>,
     pub public: bool,
@@ -54,13 +54,13 @@ impl BorrowKind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Block<'a> {
     pub statements: Vec<Statement<'a>>,
     pub exit: Exit<'a>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Statement<'a> {
     FieldSet(Token<'a>, Vec<Token<'a>>, Expression<'a>),
     Bind {
@@ -85,7 +85,7 @@ pub enum Statement<'a> {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Exit<'a> {
     Unreachable(Token<'a>),
     Fallthrough(Token<'a>),
@@ -153,7 +153,7 @@ impl<'a> Exit<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Expression<'a> {
     Field(Box<Self>, Token<'a>),
     Construct(Box<Self>, Vec<(Token<'a>, Self)>),
@@ -189,6 +189,7 @@ pub struct Program<'a> {
 /// parameters. Keys are project-relative source sites, including nested uses.
 #[derive(Default, Debug)]
 pub(crate) struct Templates<'a> {
+    pub function_tokens: std::collections::BTreeMap<usize, usize>,
     pub parameters: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
     pub arguments: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
     pub uses: Vec<(Token<'a>, Token<'a>)>,
@@ -362,6 +363,7 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn function(&mut self, public: bool) -> Result<Function<'a>, Diagnostic> {
+        let before = self.tokens.len();
         let name = self.declaration()?;
         self.symbol("(")?;
         let mut parameters = Vec::new();
@@ -386,6 +388,11 @@ impl<'a> Parser<'a, '_> {
             Vec::new()
         };
         let body = self.block(0)?;
+        if let Some(syntax) = &mut self.templates {
+            syntax
+                .function_tokens
+                .insert(name.offset, before - self.tokens.len());
+        }
         Ok(Function {
             name,
             public,

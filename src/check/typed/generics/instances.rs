@@ -1,8 +1,7 @@
-//! Resolve template calls on the parsed tree. Only resolved type and call
-//! sites are projected into the concrete parser. No lexical name replacement.
+//! Bind typed uses and call edges by original site, independently of storage.
 use super::*;
 use crate::{
-    council::interface::{GenericEvidence, Instance},
+    instance::{GenericEvidence, Instance, Scalar},
     lexer,
     parser::{self, Block, Exit, Expression as E, Statement as S},
 };
@@ -39,10 +38,10 @@ struct Planner<'a, 'p> {
     s: &'p Templates<'a>,
     table: Table,
     functions: Map<&'a str, usize>,
-    keys: Map<(usize, Vec<Id>), String>,
+    keys: Map<(usize, Vec<Id>), usize>,
     work: Vec<(usize, Vec<Id>)>,
-    replacements: Map<Site, String>,
-    prefix: String,
+    ordinary: usize,
+    calls: Map<Site, usize>,
     owner: usize,
     args: Vec<Id>,
     result: Id,
@@ -72,22 +71,28 @@ impl<'a> Planner<'a, '_> {
             _ => Err(site.error("unsupported protected or structural generic argument")),
         }
     }
-    fn request(&mut self, i: usize, args: Vec<Id>) -> Result<String> {
-        let f = &self.p.functions[i];
-        if args.is_empty() {
-            return Ok(f.name.text.to_owned());
-        }
+    fn scalar(&self, id: Id, site: Token) -> Result<Scalar> {
+        Ok(match &self.table.nodes[id.0] {
+            Type::Builtin("natural", None) => Scalar::Natural,
+            Type::Builtin("integer", None) => Scalar::Integer,
+            Type::Builtin("bool", None) => Scalar::Bool,
+            Type::Builtin("unit", None) => Scalar::Unit,
+            Type::Named(d, xs) if xs.is_empty() => Scalar::Refinement(*d),
+            _ => return Err(site.error("unsupported protected or structural generic argument")),
+        })
+    }
+    fn request(&mut self, i: usize, args: Vec<Id>) -> Result<usize> {
         let key = (i, args);
-        if let Some(n) = self.keys.get(&key) {
-            return Ok(n.clone());
+        if let Some(&target) = self.keys.get(&key) {
+            return Ok(target);
         }
-        if self.keys.len() >= 1024 {
-            return Err(capacity(f.name));
+        if self.keys.len() - self.ordinary >= crate::instance::MAX_SPECIALIZATIONS {
+            return Err(capacity(self.p.functions[i].name));
         }
-        let name = format!("{}{}", self.prefix, self.keys.len());
-        self.keys.insert(key.clone(), name.clone());
+        let target = self.work.len();
+        self.keys.insert(key.clone(), target);
         self.work.push(key);
-        Ok(name)
+        Ok(target)
     }
     fn family(&mut self, id: Id) -> Id {
         if let Type::Named(d, _) = self.table.nodes[id.0] {
@@ -278,12 +283,16 @@ impl<'a> Planner<'a, '_> {
                         self.expr(x, env, Some(formal))?;
                     }
                 }
-                if arity == 0 {
-                    return Ok(result);
-                }
-                let ret = self.table.apply(*t, result, owner, &args, 0)?;
+
+                // Ordinary declarations participate in the call graph but
+                // already have concrete signatures and no substitution scope.
+                let ret = if arity == 0 {
+                    result
+                } else {
+                    self.table.apply(*t, result, owner, &args, 0)?
+                };
                 let target = self.request(i, args)?;
-                self.replacements.insert(t.offset, target);
+                self.calls.insert(t.offset, target);
                 Ok(ret)
             }
             E::Call(_, t, _) | E::Borrow(t, _) | E::Acquire(t, _) | E::Field(_, t) => {
@@ -348,13 +357,7 @@ impl<'a> Planner<'a, '_> {
     }
 }
 
-pub(crate) struct Projection {
-    pub core: String,
-    pub evidence: GenericEvidence,
-    pub sites: Map<Site, Site>,
-}
-
-pub(crate) fn specialize(source: &str) -> Result<Option<Projection>> {
+pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
     let tokens = lexer::lex(source)?;
     if !parser::has_templates(&tokens) {
         return Ok(None);
@@ -386,15 +389,12 @@ pub(crate) fn specialize(source: &str) -> Result<Option<Projection>> {
             return Err(f.name.error("entry requires a concrete signature"));
         }
     }
-    let names: Set<_> = tokens
+    let keys = work
         .iter()
-        .filter_map(|t| t.text.split_once('_').map(|x| x.0))
+        .cloned()
+        .enumerate()
+        .map(|(i, k)| (k, i))
         .collect();
-    let prefix = (0usize..)
-        .map(|i| format!("G{i}"))
-        .find(|x| !names.contains(x.as_str()))
-        .unwrap()
-        + "_";
     let result = table.intern(Type::Builtin("unit", None));
     let mut plan = Planner {
         p: &p,
@@ -406,100 +406,55 @@ pub(crate) fn specialize(source: &str) -> Result<Option<Projection>> {
             .enumerate()
             .map(|(i, f)| (f.name.text, i))
             .collect(),
-        keys: Map::new(),
+        keys,
+        ordinary: work.len(),
         work,
-        replacements: Map::new(),
-        prefix,
+        calls: Map::new(),
         owner: 0,
         args: vec![],
         result,
     };
     let mut evidence = GenericEvidence {
         source: lexer::public_spelling(source)?,
-        instances: vec![],
+        typed_instances: vec![],
     };
-    let mut output = String::new();
-    let mut sites = Map::new();
-    let mut parts = Map::new();
-    let starts: Vec<_> = tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.kind == "keyword" && matches!(t.text, "function" | "type"))
-        .map(|(i, _)| i)
-        .chain([tokens.len()])
-        .collect();
-    for pair in starts.windows(2) {
-        let part = &tokens[pair[0]..pair[1]];
-        if part[0].text == "type" {
-            for t in part {
-                sites.insert(output.len() + t.offset - part[0].offset, t.offset);
-            }
-            output.push_str(
-                &evidence.source
-                    [part[0].offset..tokens.get(pair[1]).map_or(source.len(), |t| t.offset)],
-            );
-            output.push(' ');
-        } else {
-            parts.insert(part[1].offset, part);
-        }
-    }
     let mut cursor = 0;
     while let Some((i, args)) = plan.work.get(cursor).cloned() {
         cursor += 1;
         let f = &p.functions[i];
         let d = f.name.offset;
-        let part = parts[&d];
-        plan.table.charge(f.name, part.len() + s.uses.len())?;
-        let name = plan.request(i, args.clone())?;
+        let size = s.function_tokens[&d];
+        plan.table.charge(f.name, size + s.uses.len())?;
+        let symbol = if args.is_empty() {
+            f.name.text.to_owned()
+        } else {
+            format!("@{}", cursor - 1)
+        };
         let arguments = args
             .iter()
-            .map(|&id| plan.spelling(id, f.name))
+            .map(|&id| plan.scalar(id, f.name))
             .collect::<Result<Vec<_>>>()?;
         plan.owner = d;
         plan.args = args;
-        plan.replacements.clear();
-        plan.replacements.insert(d, name.clone());
+        let mut types = vec![];
         for &(_, t) in s.uses.iter().filter(|(owner, _)| owner.offset == d) {
             let id = plan.concrete(t)?;
-            plan.replacements.insert(t.offset, plan.spelling(id, t)?);
+            types.push((t.offset, plan.scalar(id, t)?));
         }
+        types.sort_unstable();
         let mut env = Locals::new();
         for (t, ty) in &f.parameters {
             env.insert(t.text, plan.concrete(ty.name)?);
         }
         plan.result = plan.concrete(f.result.name)?;
         plan.block(&f.body, env)?;
-        evidence.instances.push(Instance {
+        evidence.typed_instances.push(Instance {
             declaration: d,
             arguments,
-            name,
+            symbol,
+            types,
+            calls: std::mem::take(&mut plan.calls).into_iter().collect(),
         });
-        let skip = if plan.args.is_empty() {
-            0
-        } else {
-            2 * plan.args.len() + 1
-        };
-        for (j, t) in part.iter().enumerate() {
-            if j >= 2 && j < 2 + skip {
-                continue;
-            }
-            let text = plan
-                .replacements
-                .get(&t.offset)
-                .map_or(t.text, String::as_str);
-            if output.len() + text.len() + 3 > crate::budget::SOURCE_BYTES {
-                return Err(capacity(*t));
-            }
-            sites.insert(output.len(), t.offset);
-            if t.kind == "identifier" {
-                output.push('\'');
-                output.push_str(text);
-                output.push('\'')
-            } else {
-                output.push_str(text)
-            }
-            output.push(' ');
-        }
     }
     for f in &p.functions {
         if !plan
@@ -512,9 +467,5 @@ pub(crate) fn specialize(source: &str) -> Result<Option<Projection>> {
                 .error("cannot establish generic body requirements without a concrete instance"));
         }
     }
-    Ok(Some(Projection {
-        core: output,
-        evidence,
-        sites,
-    }))
+    Ok(Some(evidence))
 }

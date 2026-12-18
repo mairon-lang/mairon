@@ -61,7 +61,8 @@ impl<'a> AdmittedProject<'a> {
     }
 }
 struct Source {
-    generic: Option<crate::council::interface::GenericEvidence>,
+    generic: Option<crate::instance::GenericEvidence>,
+    origins: std::collections::BTreeMap<usize, usize>,
     project_evidence: Option<String>,
     path: PathBuf,
     text: String,
@@ -173,6 +174,7 @@ impl Source {
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(Self {
             generic: None,
+            origins: Default::default(),
             project_evidence: None,
             path,
             text,
@@ -182,6 +184,18 @@ impl Source {
     }
 
     fn parse_counted(&self, remaining: &mut usize) -> Result<parser::Program<'_>, Report> {
+        if let Some(g) = &self.generic {
+            let tokens = lexer::lex(&self.text)
+                .map_err(|e| render(&self.path.to_string_lossy(), &self.text, e))?;
+            let (original, syntax) = parser::parse_module(tokens.clone(), self.text.len(), true)
+                .map_err(|e| render(&self.path.to_string_lossy(), &self.text, e))?;
+            let mut concrete = g.instantiate(&original, &syntax, &tokens, self.start)?;
+            *remaining = remaining
+                .checked_sub(concrete.cost)
+                .ok_or("project instance budget exhausted")?;
+            concrete.program.structure = self.project_evidence.clone();
+            return Ok(concrete.program);
+        }
         let input = self
             .expansion
             .as_ref()
@@ -193,18 +207,6 @@ impl Source {
             .ok_or("project syntax token budget exhausted")?;
         for token in &mut tokens {
             token.offset += self.start;
-        }
-        if parser::has_templates(&tokens) {
-            let (program, syntax) = parser::parse_module(tokens, self.start + input.len(), true)
-                .map_err(|error| self.render(error))?;
-            check::typed::generics::resolve(&program, &syntax)
-                .map_err(|error| self.render(error))?;
-            // Never hand the template view to a concrete consumer.
-            return Err(self.render(Diagnostic(
-                self.start,
-                1,
-                "generic specialization is not yet available".into(),
-            )));
         }
         let mut p =
             parser::parse(tokens, self.start + input.len()).map_err(|error| self.render(error))?;
@@ -220,17 +222,15 @@ impl Source {
         self.parse_counted(&mut remaining)
     }
     fn render(&self, Diagnostic(offset, width, mut message): Diagnostic) -> Report {
+        if let Some(&site) = self.origins.get(&(offset - self.start)) {
+            return render(
+                &self.path.to_string_lossy(),
+                &self.text,
+                Diagnostic(site, width, message),
+            );
+        }
         if let Some(e) = &self.expansion {
             if let Some((_, site)) = e.sites.range(..=offset - self.start).next_back() {
-                // Scalar specialization records each original token. An
-                // inactive composite expansion has no site mapping.
-                if e.structure.is_empty() {
-                    return render(
-                        &self.path.to_string_lossy(),
-                        &self.text,
-                        Diagnostic(*site, 1, message),
-                    );
-                }
                 if offset - self.start < e.structure.split_once('\n').map_or(0, |(_, s)| s.len()) {
                     message.text = if message.text.contains("counterexample") {
                         format!("composite proof unavailable for this function. The scalar counterexample may omit field relationships. {}",message.text)
@@ -273,17 +273,10 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
     while imports.len() < sources.len() {
         let count = sources.len();
         let source = &mut sources[imports.len()];
-        if let Some(projection) = check::typed::generics::specialize(&source.text)
-            .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?
-        {
-            crate::council::generic::check(&projection.evidence, &projection.core)?;
-            source.generic = Some(projection.evidence);
-            source.expansion = Some(check::composite::Expansion {
-                core: projection.core,
-                structure: String::new(),
-                sites: projection.sites,
-                products: vec![],
-            });
+        source.generic = check::typed::generics::specialize(&source.text)
+            .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
+        if let Some(g) = &source.generic {
+            source.origins = crate::council::generic::check(g, 0)?.sites;
         }
         let mut aliases = HashMap::new();
         let mut discovered = Vec::new();
@@ -348,7 +341,7 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
             .expansion
             .as_ref()
             .map_or(s.text.len(), |e| s.text.len().max(e.core.len()));
-        base += len + 1;
+        base += len.max(s.origins.len()) + 1;
         if base > crate::budget::SOURCE_BYTES + 1 {
             return Err("expanded project exceeds source budget".into());
         }
@@ -374,13 +367,15 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
                 .as_ref()
                 .and_then(|e| e.structure.split_once('\n'))
                 .map(|(s, _)| s.to_string());
-            let scalar = if nominal.is_some() {
+            let scalar = if source.generic.is_some() {
+                String::new()
+            } else if nominal.is_some() {
                 input.to_owned()
             } else {
                 lexer::public_spelling(input).map_err(|e| e.2.text)?
             };
             evidence.push(crate::council::interface::ModuleEvidence {
-                generic: source.generic.take(),
+                generic: source.generic.clone(),
                 names: name.into_iter().collect(),
                 start: source.start,
                 nominal,

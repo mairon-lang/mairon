@@ -2,6 +2,7 @@ mod bootstrap;
 mod budget;
 mod check;
 mod council;
+mod instance;
 mod lexer;
 mod parser;
 mod project;
