@@ -309,22 +309,8 @@ impl<'a> TypedProject<'a> {
         }
         let mut outputs = HashMap::new();
         for program in programs.iter().filter(|p| !p.products.is_empty()) {
-            let declarations: HashMap<_, _> = program
-                .functions
-                .iter()
-                .map(|f| (f.name.text, f.name.offset))
-                .collect();
-            let resolve = |name: &String| {
-                declarations
-                    .get(name.as_str())
-                    .copied()
-                    .ok_or_else(|| Diagnostic(0, 1, "missing product signature".into()))
-            };
-            for (name, fields) in &program.products {
-                outputs.insert(
-                    resolve(name)?,
-                    fields.iter().map(resolve).collect::<Result<_, _>>()?,
-                );
+            for (owner, fields) in &program.products {
+                outputs.insert(*owner, fields.clone());
             }
         }
         Ok(Self {

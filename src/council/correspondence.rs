@@ -1,15 +1,15 @@
-//! A consuming proof checker for the scalar witness. Each scalar local is
+//! A consuming proof checker for structural operations. Each scalar local is
 //! introduced once by the witness. The simulation relates a source place
 //! (declaration path) to those locals, not to an offset in a frame. There is
 //! no search, translation entry point, or executable output from this pass.
-//! Exact syntax for administrative steps keeps the checker fail-closed.
 use super::{
     relations::{Context, Form},
     structure::{self, Proposition},
 };
+use crate::structural::{Op, Term, Ty};
 use crate::{
-    lexer::{self, Token},
-    parser::{self, Block, Composite, Exit, Expression as E, Program, Statement as S},
+    lexer::Token,
+    parser::{Block, Composite, Exit, Expression as E, Program, Statement as S},
 };
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 type Check<T> = Result<T, &'static str>;
@@ -19,7 +19,7 @@ fn require(ok: bool) -> Check<()> {
 #[derive(Clone, Default)]
 struct Place<'a> {
     ty: &'a str,
-    text: String,
+    text: Term,
     tags: Set<usize>,
     members: Map<usize, Place<'a>>,
     origin: Option<usize>,
@@ -27,7 +27,7 @@ struct Place<'a> {
 }
 type Env<'a> = Map<&'a str, Place<'a>>;
 impl<'a> Place<'a> {
-    fn scalar(ty: &'a str, text: String) -> Self {
+    fn scalar(ty: &'a str, text: Term) -> Self {
         Self {
             ty,
             text,
@@ -55,15 +55,14 @@ impl<'a> Place<'a> {
 struct Witness<'a> {
     imported: &'a super::interface::Imports,
     p: &'a Program<'a>,
-    rest: &'a str,
-    prefix: String,
+    rest: &'a [Op],
     used: Set<usize>,
-    products: Vec<(String, Vec<String>)>,
+
     result_ids: usize,
     fuel: usize,
     facts: Context,
     assumptions: Set<Proposition>,
-    predicates: Map<usize, String>,
+    predicates: Map<usize, Op>,
     prototype: bool,
 }
 impl<'a> Witness<'a> {
@@ -74,27 +73,31 @@ impl<'a> Witness<'a> {
             .ok_or("correspondence budget exceeded")?;
         Ok(())
     }
-    fn eat(&mut self, s: &str) -> Check<()> {
+    fn eat(&mut self, expected: Op) -> Check<()> {
         if !self.prototype {
-            self.rest = self
+            let (op, rest) = self
                 .rest
-                .strip_prefix(s)
-                .ok_or("unexpected scalar operation or coordinate")?
+                .split_first()
+                .ok_or("missing structural operation")?;
+            require(op == &expected)?;
+            self.rest = rest;
         }
         Ok(())
     }
-    fn fresh(&mut self) -> Check<String> {
+    fn fresh(&mut self) -> Check<Term> {
         if self.prototype {
-            return Ok(String::new());
+            return Ok(Term::Empty);
         }
-        self.eat(&self.prefix.clone())?;
-        let n = self.rest.bytes().take_while(u8::is_ascii_digit).count();
-        let id = self.rest[..n]
-            .parse::<usize>()
-            .map_err(|_| "missing scalar identity")?;
-        self.eat(&id.to_string())?;
-        require(self.used.insert(id))?;
-        Ok(format!("{}{id}", self.prefix))
+        let Some(
+            Op::Bind(Term::Local(id), ..)
+            | Op::Input(Term::Local(id), _)
+            | Op::Publish(Term::Local(id), ..),
+        ) = self.rest.first()
+        else {
+            return Err("missing coordinate declaration");
+        };
+        require(self.used.insert(*id))?;
+        Ok(Term::Local(*id))
     }
     fn decl(&self, ty: &str) -> Option<&'a Composite<'a>> {
         self.p.composites.iter().find(|d| d.name.text == ty)
@@ -111,22 +114,23 @@ impl<'a> Witness<'a> {
         require(depth <= 32)?;
         let Some(d) = self.decl(ty) else {
             let text = match self.base(ty) {
-                "unit" => format!("{}unit()", self.prefix),
+                "unit" => Term::Unit,
                 "bool" => "false".into(),
-                "natural" | "integer" => self
-                    .p
-                    .types
-                    .iter()
-                    .find(|r| r.name.text == ty)
-                    .and_then(super::interval::domain)
-                    .and_then(|d| d.representative())
-                    .unwrap_or_default()
-                    .to_string(),
+                "natural" | "integer" => Term::number(
+                    self.p
+                        .types
+                        .iter()
+                        .find(|r| r.name.text == ty)
+                        .and_then(super::interval::domain)
+                        .and_then(|d| d.representative())
+                        .unwrap_or_default(),
+                ),
+
                 _ => return Err("nonpublic coordinate"),
             };
             return Ok(Place::scalar(ty, text));
         };
-        let mut v = Place::scalar(ty, String::new());
+        let mut v = Place::scalar(ty, Term::Empty);
         if !d.variants.is_empty() {
             v.tags = (0..d.variants.len()).collect();
             v.text = "0".into()
@@ -174,14 +178,13 @@ impl<'a> Witness<'a> {
                 x.ty
             };
             let write = mutable && ty != "unit";
-            self.eat(if write { "start " } else { "bind " })?;
             let id = self.fresh()?;
-            if (group || typed) && !matches!(ty, "" | "unit") {
-                self.eat(&format!(":'{ty}'"))?
-            }
-            self.eat(if write { " at " } else { " to " })?;
-            self.eat(&x.text)?;
-            self.eat("\n")?;
+            let ann = if (group || typed) && !matches!(ty, "" | "unit") {
+                Some(ty.into())
+            } else {
+                None
+            };
+            self.eat(Op::Bind(id.clone(), write, ann, x.text.clone()))?;
             x.text = id;
             if mutable {
                 x.form = None;
@@ -206,30 +209,33 @@ impl<'a> Witness<'a> {
                 self.capture(&mut x, false, true)?
             }
             x.each(&mut |v| {
+                self.charge()?;
                 inputs.push(v.text.clone());
                 Ok(())
             })?;
         }
-        let call = format!("'{}'({})", n.text, inputs.join(","));
+        let call = Term::Call(f.name.offset, inputs);
         let ty = f.result.name.text;
         if self.decl(ty).is_none() {
             return Ok(Place::scalar(ty, call));
         }
         let mut v = self.schema(ty, 0)?;
-        self.eat("bind ")?;
+
         let done = self.fresh()?;
-        self.eat(&format!(" to {call}\n"))?;
+        self.eat(Op::Bind(done.clone(), false, None, call))?;
         let mut slot = 0;
         v.each(&mut |x| {
             if x.ty == "unit" {
                 x.text = done.clone();
                 return Ok(());
             }
-            self.eat("bind ")?;
+
             x.text = self.fresh()?;
-            self.eat(&format!(
-                " to {}slot{}_{slot}()\n",
-                self.prefix, f.name.offset
+            self.eat(Op::Bind(
+                x.text.clone(),
+                false,
+                None,
+                Term::Read(f.name.offset, slot),
             ))?;
             slot += 1;
             Ok(())
@@ -277,7 +283,9 @@ impl<'a> Witness<'a> {
         let mut v = if let Some((ty, i)) = self.tag(base) {
             let mut v = self.schema(ty, 0)?;
             v.tags = [i].into();
-            v.text = i.to_string();
+            let d = self.decl(ty).ok_or("missing alternative")?;
+            self.eat(Op::Variant(base.site().offset, d.variants[i].0.offset))?;
+            v.text = Term::number(i);
             v
         } else {
             let E::Atom(n) = base else {
@@ -297,6 +305,7 @@ impl<'a> Witness<'a> {
         for (k, e) in args {
             let id = self.index(&v, *k)?;
             require(seen.insert(id))?;
+            self.eat(Op::Init(k.offset, id))?;
             let mut x = self.eval(e, env)?;
             self.expect(&mut x, v.members[&id].ty)?;
             if self.decl(x.ty).is_none() {
@@ -321,12 +330,14 @@ impl<'a> Witness<'a> {
             E::Field(..) if self.tag(e).is_some() => self.construct(e, &[], env),
             E::Field(base, k) => {
                 let v = self.eval(base, env)?;
-                Ok(v.members[&self.index(&v, *k)?].clone())
+                let id = self.index(&v, *k)?;
+                self.eat(Op::Project(k.offset, id))?;
+                Ok(v.members[&id].clone())
             }
             E::Negate(_, a) => {
                 let x = self.eval(a, env)?;
                 require(self.decl(x.ty).is_none())?;
-                Ok(Place::scalar("integer", format!("-{}", x.text)))
+                Ok(Place::scalar("integer", Term::Negative(Box::new(x.text))))
             }
             E::Call(None, n, args) => self.invoke(*n, args, env),
             E::Call(Some(module), name, args) => {
@@ -339,65 +350,76 @@ impl<'a> Witness<'a> {
                 for arg in args {
                     let mut x = self.eval(arg, env)?;
                     require(self.decl(x.ty).is_none())?;
-                    if x.text.contains('(') {
+                    if x.text.complex() {
                         self.capture(&mut x, false, false)?
                     }
                     inputs.push(x.text)
                 }
                 Ok(Place::scalar(
                     ty,
-                    format!("'{}'.'{}'({})", module.text, name.text, inputs.join(",")),
+                    Term::Import(module.text.into(), name.text.into(), inputs),
                 ))
             }
             E::Binary(op, l, r) => {
                 let mut a = self.eval(l, env)?;
                 if let Some((ty, i)) = self.tag(r) {
                     require(a.ty == ty && matches!(op.text, "==" | "!="))?;
-                    return Ok(Place::scalar("bool", format!("{} {} {i}", a.text, op.text)));
+                    return Ok(Place::scalar(
+                        "bool",
+                        a.text.binary(op.text, &Term::number(i)),
+                    ));
                 }
                 require(op.text != "&&")?;
                 // A left expression that might call must already have been evaluated
                 // before any administrative steps for its right operand.
-                let complex = a.text.contains('(') && self.decl(a.ty).is_none();
+                let complex = a.text.complex() && self.decl(a.ty).is_none();
                 let captured = complex
-                    && self.rest.lines().next().is_some_and(|s| {
-                        s.starts_with("bind ") && s.ends_with(&format!(" to {}", a.text))
-                    });
+                    && matches!(self.rest.first(),Some(Op::Bind(_,false,None,x)) if x==&a.text);
                 if captured {
                     self.capture(&mut a, false, false)?
                 }
-                let before = self.rest.len();
+                let before = self.rest;
                 let b = self.eval(r, env)?;
                 if self.decl(a.ty).is_some() || self.decl(b.ty).is_some() {
                     require(a.ty == b.ty && matches!(op.text, "==" | "!="))?;
-                    self.eat("start ")?;
+
                     let flag = self.fresh()?;
-                    self.eat(" at true\n")?;
+                    self.eat(Op::Bind(flag.clone(), true, None, "true".into()))?;
                     self.compare(&a, &b, &flag)?;
                     return Ok(Place::scalar(
                         "bool",
                         if op.text == "==" {
                             flag
                         } else {
-                            format!("{flag} == false")
+                            flag.binary("==", &"false".into())
                         },
                     ));
                 }
-                require(!complex || captured == (before != self.rest.len()))?;
+                require(
+                    !complex
+                        || captured
+                            == before[..before.len() - self.rest.len()].iter().any(|op| {
+                                !matches!(op, Op::Project(..) | Op::Variant(..) | Op::Init(..))
+                            }),
+                )?;
                 let ty = if op.comparison() {
                     "bool"
                 } else {
                     self.base(if a.ty.is_empty() { b.ty } else { a.ty })
                 };
-                let mut v = Place::scalar(ty, format!("({} {} {})", a.text, op.text, b.text));
+                let mut v = Place::scalar(ty, a.text.binary(op.text, &b.text));
                 if let Some((x, y)) = a.form.as_ref().zip(b.form.as_ref()) {
                     v.form = x.combine(op.text, y);
                     if ty == "natural" && a.origin.is_some() && b.origin.is_some() {
                         if let Some(m) = v.form.as_ref().and_then(|z| self.facts.modulus(z)) {
                             match op.text {
-                                "+" => v.text = format!("({} % {m})", v.text),
+                                "+" => v.text = v.text.binary("%", &Term::number(m)),
                                 "-" if self.facts.proves(&Form::literal(m - 1), ">=", y) => {
-                                    v.text = format!("((({} + {m}) - {}) % {m})", a.text, b.text)
+                                    v.text = a
+                                        .text
+                                        .binary("+", &Term::number(m))
+                                        .binary("-", &b.text)
+                                        .binary("%", &Term::number(m))
                                 }
                                 _ => (),
                             }
@@ -409,16 +431,15 @@ impl<'a> Witness<'a> {
             _ => Err("unsupported structural expression"),
         }
     }
-    fn compare(&mut self, a: &Place, b: &Place, flag: &str) -> Check<()> {
+    fn compare(&mut self, a: &Place, b: &Place, flag: &Term) -> Check<()> {
         require(a.ty == b.ty)?;
         if a.ty == "unit" {
             return Ok(());
         }
         if !a.text.is_empty() {
-            self.eat(&format!(
-                "if {} != {} {{ set {flag} to false }}\n",
-                a.text, b.text
-            ))?
+            self.eat(Op::If(a.text.binary("!=", &b.text)))?;
+            self.eat(Op::Set(flag.clone(), "false".into()))?;
+            self.eat(Op::End)?
         }
         if let Some(d) = self.decl(a.ty) {
             for (k, _) in &d.fields {
@@ -426,12 +447,11 @@ impl<'a> Witness<'a> {
             }
             for (i, (_, fields)) in d.variants.iter().enumerate() {
                 for (k, _) in fields {
-                    self.eat(&format!(
-                        "if {} == {i} {{ if {} == {i} {{\n",
-                        a.text, b.text
-                    ))?;
+                    self.eat(Op::If(a.text.binary("==", &Term::number(i))))?;
+                    self.eat(Op::If(b.text.binary("==", &Term::number(i))))?;
                     self.compare(&a.members[&k.offset], &b.members[&k.offset], flag)?;
-                    self.eat("} }\n")?
+                    self.eat(Op::End)?;
+                    self.eat(Op::End)?
                 }
             }
         }
@@ -495,27 +515,33 @@ impl<'a> Witness<'a> {
                     .all(|&s| s.is_empty() || self.base(s) == base),
         )?;
         let (mut x, mut y) = (a.text, b.text);
-        self.eat("bind ")?;
-        self.fresh()?;
+        let id = self.fresh()?;
         if fact.is_some_and(|p| self.assumptions.contains(&p))
             || a.form
                 .as_ref()
                 .zip(b.form.as_ref())
                 .is_some_and(|(x, y)| self.facts.proves(x, op.text, y))
         {
-            return self.eat(&format!(" to ({x}) {} ({y})\n", op.text));
+            return self.eat(Op::Bind(id, false, None, x.binary(op.text, &y)));
         }
         let number = |x: &E| matches!(x,E::Atom(t) if t.kind=="number");
         if op.text == "==" && (number(l) || number(r)) {
             if number(l) {
                 std::mem::swap(&mut x, &mut y)
             }
-            let ty = format!("{}predicate{}", self.prefix, op.offset);
+            let ty = Ty::Predicate(op.offset);
             self.predicates.insert(
                 op.offset,
-                format!("type {ty} = {base} where itself == {y}\n"),
+                Op::Contract(
+                    ty.clone(),
+                    base.into(),
+                    vec![(
+                        "==".into(),
+                        y.literal().ok_or("nonliteral equality")?.into(),
+                    )],
+                ),
             );
-            return self.eat(&format!(":{ty} to {x}\n"));
+            return self.eat(Op::Bind(id, false, Some(ty), x));
         }
         if matches!(op.text, "<" | "<=") {
             std::mem::swap(&mut x, &mut y)
@@ -526,9 +552,20 @@ impl<'a> Witness<'a> {
             "<=" | ">=" => "Ge",
             _ => return Err("unknown relation"),
         };
-        self.eat(&format!(":{}{base}{rel} to ({x}) - ({y})\n", self.prefix))
+        self.eat(Op::Bind(
+            id,
+            false,
+            Some(Ty::Relation(base.into(), rel.into())),
+            x.binary("-", &y),
+        ))
     }
-    fn update(&mut self, v: &mut Place<'a>, path: &[Token], mut src: Place<'a>) -> Check<()> {
+    fn update(
+        &mut self,
+        site: usize,
+        v: &mut Place<'a>,
+        path: &[Token],
+        mut src: Place<'a>,
+    ) -> Check<()> {
         let mut dest = &mut *v;
         let mut ids = vec![];
         for k in path {
@@ -536,6 +573,7 @@ impl<'a> Witness<'a> {
             ids.push(id);
             dest = dest.members.get_mut(&id).ok_or("bad path")?
         }
+        self.eat(Op::Path(site, ids.clone()))?;
         self.expect(&mut src, dest.ty)?;
         if self.decl(src.ty).is_some() {
             self.capture(&mut src, false, false)?;
@@ -547,7 +585,7 @@ impl<'a> Witness<'a> {
             if !path.is_empty() && self.base(src.ty) != src.ty {
                 self.capture(&mut src, false, true)?
             }
-            self.eat(&format!("set {} to {}\n", dest.text, src.text))?;
+            self.eat(Op::Set(dest.text.clone(), src.text))?;
         }
         let mut node = &*v;
         self.contract(node)?;
@@ -560,7 +598,7 @@ impl<'a> Witness<'a> {
     fn replace(&mut self, dest: &mut Place<'a>, src: &Place) -> Check<()> {
         require(dest.ty == src.ty)?;
         if dest.ty != "unit" && !dest.text.is_empty() {
-            self.eat(&format!("set {} to {}\n", dest.text, src.text))?
+            self.eat(Op::Set(dest.text.clone(), src.text.clone()))?
         }
         dest.tags.clone_from(&src.tags);
         for (id, x) in &mut dest.members {
@@ -599,17 +637,19 @@ impl<'a> Witness<'a> {
         }
         Ok(true)
     }
-    fn guard(&mut self, env: &Env<'a>, e: &E<'a>) -> Check<String> {
+    fn guard(&mut self, env: &Env<'a>, e: &E<'a>) -> Check<Term> {
         if let E::Binary(op, l, r) = e {
             if op.text == "&&" {
                 let left = self.guard(env, l)?;
-                self.eat("start ")?;
+
                 let b = self.fresh()?;
-                self.eat(&format!(" at false if {left} {{\n"))?;
+                self.eat(Op::Bind(b.clone(), true, None, "false".into()))?;
+                self.eat(Op::If(left))?;
                 let mut edge = env.clone();
                 self.assume(&mut edge, l, true)?;
                 let right = self.guard(&edge, r)?;
-                self.eat(&format!("set {b} to {right} }}\n"))?;
+                self.eat(Op::Set(b.clone(), right))?;
+                self.eat(Op::End)?;
                 return Ok(b);
             }
         }
@@ -631,6 +671,7 @@ impl<'a> Witness<'a> {
         let mut constraint = None;
         let (test, yt, nt) = match e {
             Exit::When { condition, .. } => {
+                self.eat(Op::At(condition.site().offset))?;
                 if let E::Binary(op, l, r) = condition {
                     if op.text == "&&"
                         && no.statements.is_empty()
@@ -638,7 +679,7 @@ impl<'a> Witness<'a> {
                     {
                         for part in [l, r] {
                             let test = self.guard(&y, part)?;
-                            self.eat(&format!("if {test} {{\n"))?;
+                            self.eat(Op::If(test))?;
                             self.assume(&mut y, part, true)?;
                         }
                         if self.block(&mut y, mutable, yes, ret)? {
@@ -646,7 +687,8 @@ impl<'a> Witness<'a> {
                                 v.join(&y[k])?
                             }
                         }
-                        self.eat("} }\n")?;
+                        self.eat(Op::End)?;
+                        self.eat(Op::End)?;
                         return Ok(true);
                     }
                     constraint = self
@@ -665,8 +707,9 @@ impl<'a> Witness<'a> {
                 name, op, bound, ..
             } => {
                 let v = env.get(name.text).ok_or("unknown guard")?;
+                self.eat(Op::At(name.offset))?;
                 require(self.decl(v.ty).is_none())?;
-                (format!("{} {} {bound}", v.text, op.text), true, true)
+                (v.text.binary(op.text, &Term::number(bound)), true, true)
             }
             _ => return Err("invalid control edge"),
         };
@@ -679,19 +722,20 @@ impl<'a> Witness<'a> {
             return self.block(&mut y, mutable, yes, ret);
         }
         let test = if !nt && tail {
-            "true"
+            "true".into()
         } else if !yt {
-            "false"
+            "false".into()
         } else {
-            &test
+            test
         };
-        self.eat(&format!("if {test} {{\n"))?;
+        self.eat(Op::If(test))?;
         let before = self.facts.clone();
         let mut live = vec![];
         for (state, arm, taken, reachable) in [(&mut y, yes, true, yt), (&mut n, no, false, nt)] {
             self.facts = before.clone();
             if !taken {
-                self.eat("} else {\n")?
+                self.eat(Op::End)?;
+                self.eat(Op::Else)?
             }
             if let Some((a, op, b)) = &constraint {
                 self.facts.condition(a, op, b, taken)
@@ -701,7 +745,7 @@ impl<'a> Witness<'a> {
             }
         }
         self.facts = before;
-        self.eat("}\n")?;
+        self.eat(Op::End)?;
         for (name, v) in env {
             if let Some(first) = live.first() {
                 *v = first[name].clone()
@@ -729,6 +773,7 @@ impl<'a> Witness<'a> {
                     value,
                     mutable: w,
                 } => {
+                    self.eat(Op::At(name.offset))?;
                     let mut x = self.eval(value, env)?;
                     if let Some(t) = annotation {
                         require(t.borrow.is_none() && t.inner.is_none() && t.name.text != "unit")?;
@@ -754,6 +799,7 @@ impl<'a> Witness<'a> {
                         &[]
                     };
                     self.update(
+                        name.offset,
                         env.get_mut(name.text).ok_or("unknown destination")?,
                         path,
                         src,
@@ -771,6 +817,7 @@ impl<'a> Witness<'a> {
                 S::While {
                     condition, body, ..
                 } => {
+                    self.eat(Op::At(condition.site().offset))?;
                     for n in &mutable {
                         let x = env.get_mut(n).ok_or("missing loop state")?;
                         x.each(&mut |v| {
@@ -780,20 +827,25 @@ impl<'a> Witness<'a> {
                             Ok(())
                         })?
                     }
-                    let pos = self.rest.len();
+                    let before = self.rest;
                     let guard = self.eval(condition, env)?;
-                    require(pos == self.rest.len() && self.decl(guard.ty).is_none())?;
-                    self.eat(&format!("while {} {{\n", guard.text))?;
+                    require(
+                        before[..before.len() - self.rest.len()].iter().all(|op| {
+                            matches!(op, Op::Project(..) | Op::Variant(..) | Op::Init(..))
+                        }) && self.decl(guard.ty).is_none(),
+                    )?;
+                    self.eat(Op::Loop(guard.text))?;
                     let mut edge = env.clone();
                     self.assume(&mut edge, condition, true)?;
                     self.block(&mut edge, &mutable, body, ret)?;
-                    self.eat("}\n")?;
+                    self.eat(Op::End)?;
                 }
                 _ => return Err("unsupported resource operation"),
             }
         }
         match &b.exit {
             Exit::Return(e) => {
+                self.eat(Op::At(e.site().offset))?;
                 let mut x = self.eval(e, env)?;
                 self.expect(&mut x, ret)?;
                 if self.decl(ret).is_some() {
@@ -801,62 +853,60 @@ impl<'a> Witness<'a> {
                         if leaf.ty == "unit" {
                             return Ok(());
                         }
-                        self.eat("bind ")?;
-                        self.fresh()?;
+                        let id = self.fresh()?;
                         let sig = match self.decl(leaf.ty) {
-                            Some(d) => format!("{}tag{}", self.prefix, d.name.offset),
-                            None => format!("'{}'", leaf.ty),
+                            Some(d) => Ty::Tag(d.name.offset),
+                            None => leaf.ty.into(),
                         };
-                        self.eat(&format!(":{sig} to {}\n", leaf.text))
+                        self.eat(Op::Publish(id, sig, leaf.text.clone()))
                     })?;
-                    self.eat("return\n")?
+                    self.eat(Op::Return(None))?
                 } else {
-                    self.eat(&format!("return {}\n", x.text))?
+                    self.eat(Op::Return(Some(x.text)))?
                 }
             }
             Exit::ReturnUnit(_) => {
                 require(ret == "unit")?;
-                self.eat("return\n")?
+                self.eat(Op::Return(None))?
             }
             Exit::Fallthrough(_) => return Ok(true),
-            Exit::Continue { .. } => self.eat("continue\n")?,
-            Exit::Break { .. } => self.eat("break\n")?,
+            Exit::Continue { .. } => self.eat(Op::Continue)?,
+            Exit::Break { .. } => self.eat(Op::Break)?,
             Exit::Unreachable(_) => (),
             e => return self.branch(env, &mutable, e, ret, true),
         }
         Ok(false)
     }
-    fn verify(mut self) -> Check<Vec<(String, Vec<String>)>> {
+    fn verify(mut self) -> Check<()> {
         let p = self.p;
         require(!p.composites.is_empty() && p.resources.is_empty())?;
-        for m in &p.imports {
-            self.eat(&format!("import '{}'\n", m.text))?
-        }
+
         if p.composites.iter().any(|d| {
             d.fields
                 .iter()
                 .chain(d.variants.iter().flat_map(|(_, fs)| fs))
                 .any(|(_, t)| t.text == "unit")
         }) {
-            self.eat(&format!("function {}unit()->unit{{return}}\n", self.prefix))?
+            self.eat(Op::Unit)?
         }
         for r in &p.types {
-            self.eat(&format!(
-                "type '{}' = '{}' where ",
-                r.name.text, r.base.text
+            self.eat(Op::Refinement(
+                r.name.offset,
+                r.base.text.into(),
+                r.conditions
+                    .iter()
+                    .map(|(op, n)| (op.text.into(), n.to_string()))
+                    .collect(),
             ))?;
-            for (i, (op, n)) in r.conditions.iter().enumerate() {
-                if i > 0 {
-                    self.eat(" && ")?
-                }
-                self.eat(&format!("itself {} {n}", op.text))?
-            }
-            self.eat("\n")?
         }
         if p.composites.iter().any(|d| d.contract.is_some()) {
             for family in ["natural", "integer"] {
                 for (rel, op) in [("Eq", "=="), ("Gt", ">"), ("Ge", ">=")] {
-                    self.eat(&format!("type {}{family}{rel} = {family} where itself {op} 0 && itself <= 18446744073709551615\n",self.prefix))?
+                    self.eat(Op::Contract(
+                        Ty::Relation(family.into(), rel.into()),
+                        family.into(),
+                        vec![(op.into(), "0".into()), ("<=".into(), u64::MAX.to_string())],
+                    ))?;
                 }
             }
         }
@@ -888,11 +938,10 @@ impl<'a> Witness<'a> {
                 self.prototype = false;
             }
             if !tags.is_empty() {
-                self.eat(&format!(
-                    "type {}tag{} = natural where itself <= {}\n",
-                    self.prefix,
-                    d.name.offset,
-                    tags.len() - 1
+                self.eat(Op::Contract(
+                    Ty::Tag(d.name.offset),
+                    "natural".into(),
+                    vec![("<=".into(), (tags.len() - 1).to_string())],
                 ))?
             }
         }
@@ -920,34 +969,29 @@ impl<'a> Witness<'a> {
             }
             let result = if product {
                 require(f.name.text != "main")?;
-                let mut slots = vec![];
+                let mut count = 0;
                 shape.each(&mut |leaf| {
                     if leaf.ty == "unit" {
                         return Ok(());
                     }
                     let sig = match self.decl(leaf.ty) {
-                        Some(d) => format!("{}tag{}", self.prefix, d.name.offset),
-                        None => format!("'{}'", leaf.ty),
+                        Some(d) => Ty::Tag(d.name.offset),
+                        None => leaf.ty.into(),
                     };
-                    let key = format!("{}slot{}_{}", self.prefix, f.name.offset, slots.len());
-                    self.eat(&format!("function {key}()->{sig}{{while true{{}}}}\n"))?;
-                    slots.push(key);
+                    self.eat(Op::Slot(f.name.offset, count, sig))?;
+                    count += 1;
                     Ok(())
                 })?;
-                self.products.push((f.name.text.into(), slots));
+
                 "unit".into()
             } else {
-                format!("'{ret}'")
+                ret.into()
             };
             {
                 self.charge()?;
                 self.facts = Context::default();
                 self.assumptions.clear();
-                if f.public {
-                    self.eat("export ")?
-                }
-                self.eat(&format!("function '{}'(", f.name.text))?;
-                let mut first = true;
+                self.eat(Op::Function(f.name.offset, f.public, result, product))?;
                 let mut env = Map::new();
                 for (n, t) in &f.parameters {
                     require(
@@ -955,18 +999,14 @@ impl<'a> Witness<'a> {
                     )?;
                     let mut v = self.schema(t.name.text, 0)?;
                     v.each(&mut |x| {
-                        if !first {
-                            self.eat(",")?
-                        }
-                        first = false;
                         x.text = self.fresh()?;
                         let id = self.used.len();
                         x.origin = Some(id);
                         x.form = Some(Form::arg(id));
                         if let Some(d) = self.decl(x.ty) {
-                            self.eat(&format!(":{}tag{}", self.prefix, d.name.offset))?
+                            self.eat(Op::Input(x.text.clone(), Ty::Tag(d.name.offset)))?
                         } else {
-                            self.eat(&format!(":'{}'", x.ty))?;
+                            self.eat(Op::Input(x.text.clone(), x.ty.into()))?;
                             if self.base(x.ty) == "natural" {
                                 if let Some(d) = p
                                     .types
@@ -983,16 +1023,16 @@ impl<'a> Witness<'a> {
                     self.instantiate(&v)?;
                     require(env.insert(n.text, v).is_none())?;
                 }
-                self.eat(&format!(") -> {result} {{\n"))?;
+
                 self.block(&mut env, &Set::new(), &f.body, ret)?;
-                self.eat("}\n")?;
+                self.eat(Op::End)?;
             }
         }
         for s in std::mem::take(&mut self.predicates).values() {
-            self.eat(s)?
+            self.eat(s.clone())?
         }
         require(self.rest.is_empty())?;
-        Ok(self.products)
+        Ok(())
     }
 }
 fn predicate(e: &E) -> bool {
@@ -1004,46 +1044,19 @@ fn predicate(e: &E) -> bool {
     }
 }
 pub(crate) fn check(
-    source: &str,
-    core: &str,
+    p: &Program,
+    ops: &[Op],
     imported: &super::interface::Imports,
-) -> Result<Vec<(String, Vec<String>)>, String> {
-    let tokens = lexer::lex(source).map_err(|e| e.2.text)?;
-    if tokens.len() > crate::budget::TOKENS
-        || source.len() > crate::budget::SOURCE_BYTES
-        || core.len() > crate::budget::SOURCE_BYTES
-    {
+) -> Result<(), String> {
+    if ops.len() > crate::budget::TOKENS {
         return Err("structural capacity exceeded".into());
     }
-    let canonical = tokens
-        .iter()
-        .map(|t| {
-            if t.kind == "identifier" {
-                format!("'{}'", t.text)
-            } else {
-                t.text.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    if source != canonical {
-        return Err("noncanonical composite evidence".into());
-    }
-    let names: Set<_> = tokens
-        .iter()
-        .filter_map(|t| t.text.split_once('_').map(|x| x.0))
-        .collect();
-    let index = (0..=tokens.len())
-        .find(|i| !names.contains(format!("C{i}").as_str()))
-        .ok_or("namespace exhausted")?;
-    let p = parser::parse(tokens, source.len()).map_err(|e| e.2.text)?;
     Witness {
         imported,
-        p: &p,
-        rest: core,
-        prefix: format!("C{index}_"),
+        p,
+        rest: ops,
         used: Set::new(),
-        products: Vec::new(),
+
         result_ids: 0,
         fuel: crate::budget::TOKENS,
         facts: Context::default(),

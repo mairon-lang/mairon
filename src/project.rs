@@ -196,10 +196,16 @@ impl Source {
             concrete.program.structure = self.project_evidence.clone();
             return Ok(concrete.program);
         }
-        let input = self
-            .expansion
-            .as_ref()
-            .map_or(self.text.as_str(), |e| &e.core);
+        if let Some(e) = &self.expansion {
+            let mut view =
+                crate::structural::materialize(&self.text, &e.ops, &e.symbols, self.start)?;
+            *remaining = remaining
+                .checked_sub(view.cost)
+                .ok_or("structural project budget exhausted")?;
+            view.program.structure = self.project_evidence.clone();
+            return Ok(view.program);
+        }
+        let input = &self.text;
         let mut tokens = lexer::lex(input)
             .map_err(|error| render(&self.path.to_string_lossy(), input, error))?;
         *remaining = remaining
@@ -211,9 +217,7 @@ impl Source {
         let mut p =
             parser::parse(tokens, self.start + input.len()).map_err(|error| self.render(error))?;
         p.structure = self.project_evidence.clone();
-        if let Some(e) = &self.expansion {
-            p.products = e.products.clone()
-        }
+
         Ok(p)
     }
 
@@ -223,33 +227,29 @@ impl Source {
     }
     fn render(&self, Diagnostic(offset, width, mut message): Diagnostic) -> Report {
         if let Some(&site) = self.origins.get(&(offset - self.start)) {
+            if let Some(expansion) = &self.expansion {
+                let origin = lexer::lex(&self.text).ok().and_then(|tokens| {
+                    tokens
+                        .into_iter()
+                        .find(|t| t.offset == site && t.kind == "identifier")
+                });
+                message.text = expansion
+                    .symbols
+                    .describe(&message.text, origin.map(|t| t.text));
+                if message.text.contains("counterexample") {
+                    message.text=format!("composite proof unavailable for this function. The scalar counterexample may omit field relationships. {}",message.text);
+                }
+            }
             return render(
                 &self.path.to_string_lossy(),
                 &self.text,
                 Diagnostic(site, width, message),
             );
         }
-        if let Some(e) = &self.expansion {
-            if let Some((_, site)) = e.sites.range(..=offset - self.start).next_back() {
-                if offset - self.start < e.structure.split_once('\n').map_or(0, |(_, s)| s.len()) {
-                    message.text = if message.text.contains("counterexample") {
-                        format!("composite proof unavailable for this function. The scalar counterexample may omit field relationships. {}",message.text)
-                    } else {
-                        format!("{} (in composite function)", message.text)
-                    };
-                    return render(
-                        &self.path.to_string_lossy(),
-                        &self.text,
-                        Diagnostic(*site, 1, message),
-                    );
-                }
-            }
-        }
+
         render(
             &self.path.to_string_lossy(),
-            self.expansion
-                .as_ref()
-                .map_or(self.text.as_str(), |e| &e.core),
+            &self.text,
             Diagnostic(offset - self.start, width, message),
         )
     }
@@ -320,9 +320,11 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
         }
         imports.push(aliases);
     }
-    // Close the graph before projecting any function. A caller sees only
+    // Close the graph before lowering any composite. A caller sees only
     // the original exported interfaces, independent of discovery order.
     let mut base = 0;
+    let mut remaining = crate::budget::TOKENS;
+    let mut work = crate::budget::TOKENS;
     for (s, aliases) in sources.iter_mut().zip(&imports) {
         let imported = aliases
             .iter()
@@ -337,45 +339,49 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
                 .map_err(|e| render(&s.path.to_string_lossy(), &s.text, e))?;
         }
         s.start = base;
-        let len = s
-            .expansion
-            .as_ref()
-            .map_or(s.text.len(), |e| s.text.len().max(e.core.len()));
-        base += len.max(s.origins.len()) + 1;
+        let len = if let Some(e) = &s.expansion {
+            work = work
+                .checked_sub(e.ops.len())
+                .ok_or("structural operation capacity exceeded")?;
+            let view = crate::structural::materialize(&s.text, &e.ops, &e.symbols, base)?;
+            remaining = remaining
+                .checked_sub(view.cost)
+                .ok_or("structural project budget exhausted")?;
+            s.origins = view.origins;
+            s.text.len() + s.origins.len()
+        } else {
+            s.parse_counted(&mut remaining)?;
+            s.text.len().max(s.origins.len())
+        };
+        base += len + 1;
         if base > crate::budget::SOURCE_BYTES + 1 {
             return Err("expanded project exceeds source budget".into());
         }
     }
-    if sources.iter().any(|s| {
-        s.generic.is_some()
-            || s.expansion
-                .as_ref()
-                .is_some_and(|e| !e.structure.is_empty())
-    }) {
+    if sources
+        .iter()
+        .any(|s| s.generic.is_some() || s.expansion.as_ref().is_some_and(|e| e.active))
+    {
         let mut evidence = vec![];
         let mut names = vec![std::collections::BTreeSet::new(); sources.len()];
         for (alias, &i) in imports.iter().flatten() {
             names[i].insert(alias.clone());
         }
         for (source, name) in sources.iter_mut().zip(names) {
-            let input = source
-                .expansion
-                .as_ref()
-                .map_or(source.text.as_str(), |e| &e.core);
             let nominal = source
                 .expansion
                 .as_ref()
-                .and_then(|e| e.structure.split_once('\n'))
-                .map(|(s, _)| s.to_string());
-            let scalar = if source.generic.is_some() {
+                .map(|_| lexer::public_spelling(&source.text))
+                .transpose()
+                .map_err(|e| e.2.text)?;
+            let scalar = if source.generic.is_some() || nominal.is_some() {
                 String::new()
-            } else if nominal.is_some() {
-                input.to_owned()
             } else {
-                lexer::public_spelling(input).map_err(|e| e.2.text)?
+                lexer::public_spelling(&source.text).map_err(|e| e.2.text)?
             };
             evidence.push(crate::council::interface::ModuleEvidence {
                 generic: source.generic.clone(),
+                structural_v1: source.expansion.as_ref().map(|e| e.ops.clone()),
                 names: name.into_iter().collect(),
                 start: source.start,
                 nominal,

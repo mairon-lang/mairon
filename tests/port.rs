@@ -4667,6 +4667,92 @@ mod aggregate_returns {
     }
 
     #[test]
+    fn structural_diagnostics_retain_the_application_field() {
+        let dir = fixture("field-location");
+        let source = "type Small = natural where itself <= 10
+bundle Payment { amount: Small }
+function main() -> natural {
+    bind p to Payment { amount: 11 }
+    return p.amount
+}";
+        let path = dir.join("main.mai");
+        fs::write(&path, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "check"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(report["code"], "F1104");
+        assert_eq!(report["byte_offset"], source.find("amount: 11").unwrap());
+        assert!(report["message"].as_str().unwrap().contains("'amount'"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn structural_operations_replace_scalar_text() {
+        let dir = fixture("op-witness");
+        let source = "import lib bundle Pair{x:natural y:natural}
+            function swap(p:Pair)->Pair{return Pair{y:p.x x:p.y}}
+            function main()->natural{start p at Pair{x:lib.get() y:9} bind saved to p
+                set p to swap(p) set p.x to p.x+1 return saved.x+p.x}";
+        let bytes = build(
+            &dir,
+            &[
+                ("main.mai", source),
+                (
+                    "lib.mai",
+                    "bundle Spare{flag:bool} export function get()->natural{return 4}",
+                ),
+            ],
+            14,
+        );
+        let end = bytes.len() - 64;
+        let read = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        let proof = read(end + 24).next_multiple_of(4096);
+        let subject = proof + 68 + read(proof + 64);
+        let start = subject + 6;
+        let modules: serde_json::Value =
+            serde_json::from_slice(&bytes[start..start + read(subject + 2)]).unwrap();
+        assert_eq!(modules[0]["scalar"], "");
+        assert_eq!(modules[0]["nominal"], source.replace('\n', " "));
+        let ops = modules[0]["structural_v1"].as_array().unwrap();
+        for key in [
+            "Slot", "Function", "Publish", "Path", "Project", "Init", "Set",
+        ] {
+            assert!(ops.iter().any(|op| op.get(key).is_some()), "missing {key}");
+        }
+        for key in ["Slot", "Function", "Project", "Init", "Path"] {
+            let op = ops.iter().find(|op| op.get(key).is_some()).unwrap();
+            let n = op[key][0].as_u64().unwrap();
+            let replacement = if n % 10 == 9 { n - 1 } else { n + 1 };
+            reject(
+                &dir,
+                &change(
+                    &bytes,
+                    &format!("\"{key}\":[{n},"),
+                    &format!("\"{key}\":[{replacement},"),
+                ),
+            );
+        }
+        reject(&dir, &change(&bytes, "structural_v1", "structural_v2"));
+        let nested = "either Inner { Empty Ready { number: natural } }
+            either Outer { Absent Found { result: Inner } }
+            function wrap(x: Inner) -> Outer { return Outer.Found { result: x } }
+            function main() -> natural {
+                bind a to wrap(Inner.Ready { number: 42 })
+                if a == Outer.Found {
+                    if a.result == Inner.Ready { return a.result.number }
+                }
+                return 0
+            }";
+        let nested_image = build(&dir, &[("main.mai", nested)], 42);
+        reject(&dir, &change(&nested_image, "Inner.Ready", "Inner.Empty"));
+        reject(&dir, &change(&nested_image, "\"Variant\"", "\"Missing\""));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn typed_instances_are_the_only_generic_witness() {
         let dir = fixture("typed-instances");
         let src = "type Age=natural where itself<=150
@@ -4974,12 +5060,12 @@ function main() -> natural {
             reject(&dir, &bad)
         }
         for (old, new) in [
-            ("to C0_3", "to C0_4"),
-            ("->'Value'", "->'Other'"),
-            ("C0_slot", "C0_lost"),
-            ("-> 'Pair'", "-> 'Fake'"),
+            ("\"Local\":3", "\"Local\":4"),
+            ("\"Named\":\"Value\"", "\"Named\":\"Other\""),
+            ("\"Slot\"", "\"Lost\""),
+            ("-> Pair", "-> Fake"),
             ("18446744073709551615", "18446744073709551614"),
-            (" . 'first'", " . 'other'"),
+            (".first", ".other"),
         ] {
             reject(&dir, &change(&bytes, old, new))
         }
@@ -5103,8 +5189,8 @@ function main() -> natural {
             });
             reject(&dir, &bad);
         }
-        reject(&dir, &change(&bytes, "T' . 'Ready", "T' . 'Empty"));
-        reject(&dir, &change(&bytes, "while true", "while fals"));
+        reject(&dir, &change(&bytes, "T.Ready", "T.Empty"));
+        reject(&dir, &change(&bytes, "\"Read\"", "\"Lost\""));
         let mut bad = bytes.clone();
         let end = bad.len() - 64;
         bad[end + 15] = 0xfe; // returning body cannot claim divergence
@@ -5144,9 +5230,9 @@ function main() -> natural {
         for (old, new) in [
             (r#""names":["helper"]"#, r#""names":["absent"]"#),
             ("export function", "       function"),
-            ("import 'helper'", "import 'absent'"),
+            ("import helper", "import absent"),
             ("function get", "function put"),
-            ("'helper' . 'get'", "'helper' . 'put'"),
+            ("helper.get", "helper.put"),
         ] {
             reject(&dir, &change(&bytes, old, new))
         }
@@ -5743,9 +5829,9 @@ fn cl04_rehashed_native_cells_and_induction_are_checked() {
     // Keep every scalar operation, proof and instruction intact. Change
     // only the well-formed nominal input and rehash both evidence layers.
     for (old, new) in [
-        ("'step' : 1", "'step' : 2"),
-        ("'step' < 6", "'step' < 5"),
-        ("'step' + 1", "'step' + 2"),
+        ("step: 1", "step: 2"),
+        ("step < 6", "step < 5"),
+        ("step + 1", "step + 2"),
     ] {
         let at = locate(subject + 6, core, old.as_bytes());
         let mut changed = bytes.clone();

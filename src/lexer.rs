@@ -5,7 +5,7 @@ pub struct Token<'a> {
     pub offset: usize,
     pub kind: &'static str,
     pub text: &'a str,
-    width: usize,
+    pub(crate) width: usize,
 }
 
 impl<'a> Token<'a> {

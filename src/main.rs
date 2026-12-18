@@ -14,6 +14,7 @@ mod solver;
 ))]
 mod solver_linux;
 mod staging;
+mod structural;
 mod toolchain;
 
 #[derive(Debug)]

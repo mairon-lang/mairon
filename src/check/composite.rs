@@ -1,6 +1,7 @@
 //! Elaboration of finite public products and sums into scalar SSA inputs.
 //! Structural paths live until their last type check. Only then can a leaf
 //! become an ordinary local. No projection uses a byte offset as identity.
+use crate::structural::{Op, Symbols, Tape, Term, Ty};
 use crate::{
     lexer::{self, Token},
     parser::{self, Block, Composite, Exit, Expression as E, Program, Statement as S},
@@ -22,12 +23,12 @@ struct Value<'a> {
     form: Option<Form>,
     parameter: Option<usize>,
     // A scalar expression or an Either discriminator. Bundles have neither.
-    term: String,
+    term: Term,
     possible: Set<usize>,
     fields: Vec<(usize, &'a str, Value<'a>)>,
 }
 impl<'a> Value<'a> {
-    fn leaf(ty: &'a str, term: String) -> Self {
+    fn leaf(ty: &'a str, term: Term) -> Self {
         Self {
             ty,
             pending: Set::new(),
@@ -48,7 +49,7 @@ impl<'a> Value<'a> {
             Err(t.error("outstanding handling obligation requires a verified transfer"))
         }
     }
-    fn store(&mut self, src: &Self, out: &mut String, t: Token) -> Result<()> {
+    fn store(&mut self, src: &Self, out: &mut Tape, t: Token) -> Result<()> {
         self.require_copyable(t)?;
         src.require_copyable(t)?;
         if self.ty != src.ty
@@ -58,7 +59,7 @@ impl<'a> Value<'a> {
             return Err(t.error("incompatible composite storage"));
         }
         if !self.term.is_empty() && self.ty != "unit" {
-            *out += &format!("set {} to {}\n", self.term, src.term);
+            out.push(Op::Set(self.term.clone(), src.term.clone()));
         }
         self.possible.clone_from(&src.possible);
         for ((i, k, x), (j, l, y)) in self.fields.iter_mut().zip(&src.fields) {
@@ -69,7 +70,7 @@ impl<'a> Value<'a> {
         }
         Ok(())
     }
-    fn scalar(&self, t: Token) -> Result<&str> {
+    fn scalar(&self, t: Token) -> Result<&Term> {
         if self.term.is_empty() || !self.possible.is_empty() {
             return Err(t.error("expected a scalar value"));
         }
@@ -119,12 +120,11 @@ struct Resolve<'a> {
     types: Map<&'a str, &'a Composite<'a>>,
     bases: Map<&'a str, &'a str>,
     inactive: Map<&'a str, i128>,
-    out: String,
+    out: Tape,
     fresh: usize,
     fuel: usize,
 
-    prefix: String,
-    predicates: Map<usize, String>,
+    predicates: Map<usize, Op>,
     facts: Context,
     assumptions: Set<crate::council::structure::Proposition>,
 }
@@ -142,24 +142,28 @@ fn reserved(s: &str) -> bool {
             | "unit"
     )
 }
-fn quoted(s: &str) -> String {
-    format!("'{s}'")
-}
 
 impl<'a> Resolve<'a> {
     fn charge(&mut self, t: Token) -> Result<()> {
-        self.fuel = self
-            .fuel
-            .checked_sub(1)
-            .ok_or_else(|| t.error("composite expansion budget exhausted"))?;
-        if self.out.len() > crate::budget::SOURCE_BYTES {
-            return Err(t.error("expanded program exceeds size budget"));
+        self.fuel = self.fuel.checked_sub(1).ok_or_else(|| {
+            t.property(
+                "F1502",
+                "resource-limit",
+                "composite expansion budget exhausted",
+            )
+        })?;
+        if self.out.exhausted {
+            return Err(t.property(
+                "F1502",
+                "resource-limit",
+                "structural operation capacity exhausted",
+            ));
         }
         Ok(())
     }
-    fn id(&mut self) -> String {
+    fn id(&mut self) -> Term {
         self.fresh += 1;
-        format!("{}{}", self.prefix, self.fresh)
+        Term::Local(self.fresh)
     }
     fn family(&self, ty: &'a str) -> &'a str {
         self.bases.get(ty).copied().unwrap_or(ty)
@@ -183,15 +187,15 @@ impl<'a> Resolve<'a> {
             return Ok(Value::leaf(
                 t.text,
                 if init == "unit" {
-                    format!("{}unit()", self.prefix)
+                    Term::Unit
                 } else if let Some(n) = self.inactive.get(t.text) {
-                    n.to_string()
+                    Term::number(n)
                 } else {
                     init.into()
                 },
             ));
         };
-        let mut v = Value::leaf(t.text, String::new());
+        let mut v = Value::leaf(t.text, Term::Empty);
         if !d.variants.is_empty() {
             v.term = "0".into();
             v.possible = (0..d.variants.len()).collect()
@@ -223,17 +227,13 @@ impl<'a> Resolve<'a> {
             // Inactive backing cells only carry the base family. Refinements
             // belong to active payloads and are checked at each write.
             let ty = if aggregate { self.family(ty) } else { ty };
-            let ann = if (annotate || aggregate) && !matches!(ty, "" | "unit") {
-                format!(":{}", quoted(ty))
-            } else {
-                String::new()
-            };
-            let (kw, sep) = if mutable && ty != "unit" {
-                ("start", "at")
-            } else {
-                ("bind", "to")
-            };
-            self.out += &format!("{kw} {name}{ann} {sep} {}\n", leaf.term);
+            let ann = ((annotate || aggregate) && !matches!(ty, "" | "unit")).then(|| ty.into());
+            self.out.push(Op::Bind(
+                name.clone(),
+                mutable && ty != "unit",
+                ann,
+                leaf.term.clone(),
+            ));
             leaf.term = name;
             if mutable {
                 leaf.form = None;
@@ -291,7 +291,9 @@ impl<'a> Resolve<'a> {
         let mut v = self.shape(d.name, 0)?;
         if !d.variants.is_empty() {
             v.possible = Set::from([tag]);
-            v.term = tag.to_string()
+            self.out
+                .push(Op::Variant(t.offset, d.variants[tag].0.offset));
+            v.term = Term::number(tag)
         }
         let mut seen = Set::new();
         for (k, e) in fields {
@@ -299,6 +301,16 @@ impl<'a> Resolve<'a> {
             if !seen.insert(i) {
                 return Err(k.error("duplicate field initializer"));
             }
+            let fields = if d.variants.is_empty() {
+                &d.fields
+            } else {
+                &d.variants[tag].1
+            };
+            let field = fields
+                .iter()
+                .find(|(n, _)| n.text == k.text)
+                .ok_or_else(|| k.error("unknown field"))?;
+            self.out.push(Op::Init(k.offset, field.0.offset));
             let mut x = self.expr(e, env)?;
             let ty = v.fields[i].2.ty;
             self.expect(&mut x, ty, *k)?;
@@ -377,7 +389,8 @@ impl<'a> Resolve<'a> {
         {
             // Still verify all intermediate arithmetic and comparison widths.
             let name = self.id();
-            self.out += &format!("bind {name} to ({x}) {} ({y})\n", op.text);
+            self.out
+                .push(Op::Bind(name, false, None, x.binary(op.text, y)));
             return Ok(());
         }
         let literal = |e: &E| matches!(e,E::Atom(t) if t.kind=="number");
@@ -385,13 +398,14 @@ impl<'a> Resolve<'a> {
             if literal(l) {
                 std::mem::swap(&mut x, &mut y)
             }
-            let ty = format!("{}predicate{}", self.prefix, op.offset);
+            let ty = Ty::Predicate(op.offset);
+            let n = y.literal().ok_or_else(|| op.error("expected a literal"))?;
             self.predicates.insert(
                 op.offset,
-                format!("type {ty} = {family} where itself == {y}\n"),
+                Op::Contract(ty.clone(), family.into(), vec![("==".into(), n.into())]),
             );
             let name = self.id();
-            self.out += &format!("bind {name}:{ty} to {x}\n");
+            self.out.push(Op::Bind(name, false, Some(ty), x.clone()));
             return Ok(());
         }
         if matches!(op.text, "<" | "<=") {
@@ -404,10 +418,12 @@ impl<'a> Resolve<'a> {
             _ => return Err(op.error("unsupported composite predicate")),
         };
         let name = self.id();
-        self.out += &format!(
-            "bind {name}:{}{family}{rel} to ({x}) - ({y})\n",
-            self.prefix
-        );
+        self.out.push(Op::Bind(
+            name,
+            false,
+            Some(Ty::Relation(family.into(), rel.into())),
+            x.binary("-", y),
+        ));
         Ok(())
     }
 
@@ -425,6 +441,22 @@ impl<'a> Resolve<'a> {
         })
     }
 
+    fn field_id(&self, v: &Value, k: Token, index: usize) -> Result<usize> {
+        let d = self
+            .types
+            .get(v.ty)
+            .ok_or_else(|| k.error("unknown path"))?;
+        let fields = if d.variants.is_empty() {
+            &d.fields
+        } else {
+            &d.variants[v.fields[index].0].1
+        };
+        fields
+            .iter()
+            .find(|(name, _)| name.text == k.text)
+            .map(|(name, _)| name.offset)
+            .ok_or_else(|| k.error("missing field"))
+    }
     fn expr(&mut self, e: &E<'a>, env: &Scope<'a>) -> Result<Value<'a>> {
         let t = e.site();
         self.charge(t)?;
@@ -446,11 +478,17 @@ impl<'a> Resolve<'a> {
                     return self.construct(e, &[], env);
                 }
                 let v = self.expr(base, env)?;
-                Ok(v.fields[v.index(*k)?].2.clone())
+                let i = v.index(*k)?;
+                self.out
+                    .push(Op::Project(k.offset, self.field_id(&v, *k, i)?));
+                Ok(v.fields[i].2.clone())
             }
             E::Negate(_, a) => {
                 let x = self.expr(a, env)?;
-                Ok(Value::leaf("integer", format!("-{}", x.scalar(t)?)))
+                Ok(Value::leaf(
+                    "integer",
+                    Term::Negative(Box::new(x.scalar(t)?.clone())),
+                ))
             }
             E::Binary(op, l, r) => {
                 let mut a = self.expr(l, env)?;
@@ -459,34 +497,42 @@ impl<'a> Resolve<'a> {
                         if a.ty != d.name.text {
                             return Err(op.error("unrelated alternative"));
                         }
-                        return Ok(Value::leaf("bool", format!("{} {} {i}", a.term, op.text)));
+                        return Ok(Value::leaf(
+                            "bool",
+                            a.term.binary(op.text, &Term::number(i)),
+                        ));
                     }
                 }
                 if op.text == "&&" {
                     return Err(op.error("conjunction requires a conditional guard"));
                 }
-                let pos = self.out.len();
+                let pos = self.out.ops.len();
                 let b = self.expr(r, env)?;
                 if self.types.contains_key(a.ty) || self.types.contains_key(b.ty) {
                     if a.ty != b.ty || !matches!(op.text, "==" | "!=") {
                         return Err(op.error("invalid composite equality"));
                     }
                     let result = self.id();
-                    self.out += &format!("start {result} at true\n");
+                    self.out
+                        .push(Op::Bind(result.clone(), true, None, "true".into()));
                     self.equal(&a, &b, &result)?;
                     return Ok(Value::leaf(
                         "bool",
                         if op.text == "==" {
                             result
                         } else {
-                            format!("{result} == false")
+                            result.binary("==", &"false".into())
                         },
                     ));
                 }
-                if self.out.len() != pos && a.term.contains('(') {
-                    let later = self.out.split_off(pos);
+                if a.term.complex()
+                    && self.out.ops[pos..]
+                        .iter()
+                        .any(|op| !matches!(op, Op::Project(..) | Op::Variant(..) | Op::Init(..)))
+                {
+                    let later = self.out.ops.split_off(pos);
                     self.bind(&mut a, false, false);
-                    self.out += &later;
+                    self.out.ops.extend(later);
                 }
                 let ty = if op.comparison() {
                     "bool"
@@ -495,18 +541,19 @@ impl<'a> Resolve<'a> {
                 } else {
                     self.family(a.ty)
                 };
-                let mut v = Value::leaf(
-                    ty,
-                    format!("({} {} {})", a.scalar(t)?, op.text, b.scalar(t)?),
-                );
+                let mut v = Value::leaf(ty, a.scalar(t)?.binary(op.text, b.scalar(t)?));
                 if let Some((x, y)) = a.form.as_ref().zip(b.form.as_ref()) {
                     v.form = x.combine(op.text, y);
                     if ty == "natural" && a.parameter.is_some() && b.parameter.is_some() {
                         if let Some(m) = v.form.as_ref().and_then(|z| self.facts.modulus(z)) {
                             if op.text == "+" {
-                                v.term = format!("({} % {m})", v.term)
+                                v.term = v.term.binary("%", &Term::number(m))
                             } else if self.facts.proves(&Form::literal(m - 1), ">=", y) {
-                                v.term = format!("((({} + {m}) - {}) % {m})", a.term, b.term)
+                                v.term = a
+                                    .term
+                                    .binary("+", &Term::number(m))
+                                    .binary("-", &b.term)
+                                    .binary("%", &Term::number(m))
                             }
                         }
                     }
@@ -527,7 +574,7 @@ impl<'a> Resolve<'a> {
                 for arg in args {
                     let mut value = self.expr(arg, env)?;
                     value.scalar(arg.site())?;
-                    if value.term.contains('(') {
+                    if value.term.complex() {
                         self.bind(&mut value, false, false)
                     }
                     operands.push(value.term)
@@ -536,32 +583,33 @@ impl<'a> Resolve<'a> {
                 // signature. No structural value crosses this boundary.
                 Ok(Value::leaf(
                     result,
-                    format!(
-                        "{}.{}({})",
-                        quoted(module.text),
-                        quoted(name.text),
-                        operands.join(",")
-                    ),
+                    Term::Import(module.text.into(), name.text.into(), operands),
                 ))
             }
             _ => Err(t.error("unsupported operation in public composite program")),
         }
     }
-    fn equal(&mut self, a: &Value<'a>, b: &Value<'a>, result: &str) -> Result<()> {
+    fn equal(&mut self, a: &Value<'a>, b: &Value<'a>, result: &Term) -> Result<()> {
         if a.ty == "unit" {
             return Ok(());
         }
         if !a.term.is_empty() {
-            self.out += &format!("if {} != {} {{ set {result} to false }}\n", a.term, b.term)
+            self.out.push(Op::If(a.term.binary("!=", &b.term)));
+            self.out.push(Op::Set(result.clone(), "false".into()));
+            self.out.push(Op::End);
         }
         for ((i, _, x), (_, _, y)) in a.fields.iter().zip(&b.fields) {
             let sum = !a.possible.is_empty();
             if sum {
-                self.out += &format!("if {} == {i} {{ if {} == {i} {{\n", a.term, b.term)
+                for side in [a, b] {
+                    self.out
+                        .push(Op::If(side.term.binary("==", &Term::number(i))))
+                }
             }
             self.equal(x, y, result)?;
             if sum {
-                self.out += "} }\n"
+                self.out.push(Op::End);
+                self.out.push(Op::End);
             }
         }
         Ok(())
@@ -584,16 +632,32 @@ impl<'a> Resolve<'a> {
             if !self.types.contains_key(x.ty) {
                 self.bind(&mut x, false, true)
             }
-            x.visit(&mut |v| terms.push(v.term.clone()));
+            let mut exhausted = false;
+            x.visit(&mut |v| {
+                if self.fuel == 0 {
+                    exhausted = true;
+                } else {
+                    self.fuel -= 1;
+                    terms.push(v.term.clone());
+                }
+            });
+            if exhausted {
+                return Err(name.property(
+                    "F1502",
+                    "resource-limit",
+                    "structural argument capacity exhausted",
+                ));
+            }
         }
-        let call = format!("{}({})", quoted(name.text), terms.join(","));
+        let call = Term::Call(f.name.offset, terms);
         let ret = f.result.name;
         if !self.types.contains_key(ret.text) {
             return Ok(Value::leaf(ret.text, call));
         }
         let mut v = self.shape(ret, 0)?;
         let completion = self.id();
-        self.out += &format!("bind {completion} to {call}\n");
+        self.out
+            .push(Op::Bind(completion.clone(), false, None, call));
         let mut index = 0;
         v.visit(&mut |leaf| {
             if leaf.ty == "unit" {
@@ -601,10 +665,12 @@ impl<'a> Resolve<'a> {
                 return;
             }
             leaf.term = self.id();
-            self.out += &format!(
-                "bind {} to {}slot{}_{index}()\n",
-                leaf.term, self.prefix, f.name.offset
-            );
+            self.out.push(Op::Bind(
+                leaf.term.clone(),
+                false,
+                None,
+                Term::Read(f.name.offset, index),
+            ));
             index += 1;
         });
         // Give each projection a fresh mathematical identity. Subsequent
@@ -645,11 +711,14 @@ impl<'a> Resolve<'a> {
         else {
             return Err(n.error("immutable assignment target"));
         };
+        let mut ids = vec![];
         let mut target = &mut *root;
         for &k in path {
             let i = target.index(k)?;
+            ids.push(self.field_id(target, k, i)?);
             target = &mut target.fields[i].2
         }
+        self.out.push(Op::Path(n.offset, ids));
         self.expect(&mut v, target.ty, n)?;
         if self.types.contains_key(v.ty) {
             self.bind(&mut v, false, false);
@@ -665,7 +734,7 @@ impl<'a> Resolve<'a> {
             if !path.is_empty() && self.bases.contains_key(v.ty) {
                 self.bind(&mut v, false, true)
             }
-            self.out += &format!("set {} to {}\n", target.term, v.term);
+            self.out.push(Op::Set(target.term.clone(), v.term));
         }
         let mut node = &*root;
         self.contract(node)?;
@@ -686,6 +755,7 @@ impl<'a> Resolve<'a> {
                     value,
                     mutable,
                 } => {
+                    self.out.push(Op::At(name.offset));
                     let mut v = self.expr(value, env)?;
                     if let Some(ty) = annotation {
                         if ty.inner.is_some() || ty.borrow.is_some() || ty.name.text == "unit" {
@@ -717,23 +787,28 @@ impl<'a> Resolve<'a> {
                 S::While {
                     condition, body, ..
                 } => {
+                    self.out.push(Op::At(condition.site().offset));
                     for (mutable, v) in env.values_mut() {
                         if *mutable {
                             v.forget(&self.types)
                         }
                     }
-                    let pos = self.out.len();
+                    let pos = self.out.ops.len();
                     let guard = self.expr(condition, env)?;
-                    if pos != self.out.len() {
+                    if self.out.ops[pos..]
+                        .iter()
+                        .any(|op| !matches!(op, Op::Project(..) | Op::Variant(..) | Op::Init(..)))
+                    {
                         return Err(condition
                             .site()
                             .error("loop guard needs unsupported repeated temporaries"));
                     }
-                    self.out += &format!("while {} {{\n", guard.scalar(condition.site())?);
+                    self.out
+                        .push(Op::Loop(guard.scalar(condition.site())?.clone()));
                     let mut iteration = env.clone();
                     self.refine(condition, &mut iteration, true)?;
                     self.block(body, &mut iteration, ret)?;
-                    self.out += "}\n";
+                    self.out.push(Op::End);
                 }
                 S::Close(t, _) => {
                     return Err(t.error("ownership-bearing composite execution unsupported"))
@@ -780,20 +855,23 @@ impl<'a> Resolve<'a> {
         }
         Ok(true)
     }
-    fn guard(&mut self, e: &E<'a>, env: &Scope<'a>) -> Result<String> {
+    fn guard(&mut self, e: &E<'a>, env: &Scope<'a>) -> Result<Term> {
         if let E::Binary(op, l, r) = e {
             if op.text == "&&" {
                 let left = self.guard(l, env)?;
                 let flag = self.id();
-                self.out += &format!("start {flag} at false if {left} {{\n");
+                self.out
+                    .push(Op::Bind(flag.clone(), true, None, "false".into()));
+                self.out.push(Op::If(left));
                 let mut scope = env.clone();
                 self.refine(l, &mut scope, true)?;
                 let right = self.guard(r, &scope)?;
-                self.out += &format!("set {flag} to {right} }}\n");
+                self.out.push(Op::Set(flag.clone(), right));
+                self.out.push(Op::End);
                 return Ok(flag);
             }
         }
-        Ok(self.expr(e, env)?.scalar(e.site())?.into())
+        Ok(self.expr(e, env)?.scalar(e.site())?.clone())
     }
     fn branch(
         &mut self,
@@ -803,6 +881,11 @@ impl<'a> Resolve<'a> {
         tail: bool,
     ) -> Result<bool> {
         let (mut yes_env, mut no_env) = (env.clone(), env.clone());
+        match exit {
+            Exit::When { condition, .. } => self.out.push(Op::At(condition.site().offset)),
+            Exit::If { name, .. } => self.out.push(Op::At(name.offset)),
+            _ => return Err(ret.error("unsupported composite branch")),
+        }
         // Keep a chain of positive hypotheses in scope for the body. The
         // false continuation includes the state before any operand was read.
         if let Exit::When {
@@ -816,17 +899,18 @@ impl<'a> Resolve<'a> {
                 && matches!(no.exit, Exit::Fallthrough(_))
             {
                 let left = self.guard(l, env)?;
-                self.out += &format!("if {left} {{\n");
+                self.out.push(Op::If(left));
                 self.refine(l, &mut yes_env, true)?;
                 let right = self.guard(r, &yes_env)?;
-                self.out += &format!("if {right} {{\n");
+                self.out.push(Op::If(right));
                 self.refine(r, &mut yes_env, true)?;
                 if self.block(yes, &mut yes_env, ret)? {
                     for (name, (_, v)) in env {
                         v.join(&yes_env[name].1, ret)?
                     }
                 }
-                self.out += "} }\n";
+                self.out.push(Op::End);
+                self.out.push(Op::End);
                 return Ok(true);
             }
         }
@@ -849,7 +933,7 @@ impl<'a> Resolve<'a> {
                     .ok_or_else(|| name.error("unknown binding"))?
                     .1;
                 (
-                    format!("{} {} {bound}", v.scalar(*name)?, op.text),
+                    v.scalar(*name)?.binary(op.text, &Term::number(bound)),
                     yes,
                     no,
                     true,
@@ -868,13 +952,13 @@ impl<'a> Resolve<'a> {
             return self.block(yes, &mut yes_env, ret);
         }
         let test = if !nt && tail {
-            "true"
+            "true".into()
         } else if !yt {
-            "false"
+            "false".into()
         } else {
-            &guard
+            guard
         };
-        self.out += &format!("if {test} {{\n");
+        self.out.push(Op::If(test));
         let before = self.facts.clone();
         let guard_fact = if let Exit::When {
             condition: E::Binary(op, l, r),
@@ -893,14 +977,15 @@ impl<'a> Resolve<'a> {
             self.facts.condition(x, op, y, true)
         }
         let y = self.block(yes, &mut yes_env, ret)? && yt;
-        self.out += "} else {\n";
+        self.out.push(Op::End);
+        self.out.push(Op::Else);
         self.facts = before.clone();
         if let Some((x, op, y)) = &guard_fact {
             self.facts.condition(x, op, y, false)
         }
         let n = self.block(no, &mut no_env, ret)? && nt;
         self.facts = before;
-        self.out += "}\n";
+        self.out.push(Op::End);
         for (name, (_, v)) in env {
             if y {
                 *v = yes_env[name].1.clone()
@@ -919,6 +1004,7 @@ impl<'a> Resolve<'a> {
         self.statements(b, env, ret)?;
         match &b.exit {
             Exit::Return(e) => {
+                self.out.push(Op::At(e.site().offset));
                 let mut v = self.expr(e, env)?;
                 self.expect(&mut v, ret.text, e.site())?;
                 if self.types.contains_key(ret.text) {
@@ -927,26 +1013,26 @@ impl<'a> Resolve<'a> {
                             return;
                         }
                         let ty = if x.possible.is_empty() {
-                            quoted(x.ty)
+                            x.ty.into()
                         } else {
-                            format!("{}tag{}", self.prefix, self.types[x.ty].name.offset)
+                            Ty::Tag(self.types[x.ty].name.offset)
                         };
                         let name = self.id();
-                        self.out += &format!("bind {name}:{ty} to {}\n", x.term)
+                        self.out.push(Op::Publish(name, ty, x.term.clone()))
                     });
-                    self.out += "return\n"
+                    self.out.push(Op::Return(None))
                 } else {
-                    self.out += &format!("return {}\n", v.scalar(ret)?)
+                    self.out.push(Op::Return(Some(v.scalar(ret)?.clone())))
                 }
             }
             Exit::ReturnUnit(t) => {
                 if ret.text != "unit" {
                     return Err(t.error("missing return value"));
                 }
-                self.out += "return\n"
+                self.out.push(Op::Return(None))
             }
-            Exit::Break { .. } => self.out += "break\n",
-            Exit::Continue { .. } => self.out += "continue\n",
+            Exit::Break { .. } => self.out.push(Op::Break),
+            Exit::Continue { .. } => self.out.push(Op::Continue),
             Exit::Fallthrough(_) => return Ok(true),
             Exit::Unreachable(_) => (),
             other => return self.branch(other, env, ret, true),
@@ -954,11 +1040,9 @@ impl<'a> Resolve<'a> {
         Ok(false)
     }
 
-    fn resolve(mut self) -> Result<String> {
+    fn resolve(mut self) -> Result<Vec<Op>> {
         let p = self.program;
-        for module in &p.imports {
-            self.out += &format!("import {}\n", quoted(module.text))
-        }
+
         if p.composites
             .iter()
             .flat_map(|d| {
@@ -968,24 +1052,20 @@ impl<'a> Resolve<'a> {
             })
             .any(|(_, t)| t.text == "unit")
         {
-            self.out += &format!("function {}unit()->unit{{return}}\n", self.prefix)
+            self.out.push(Op::Unit)
         }
         for r in &p.types {
+            self.out.push(Op::Refinement(
+                r.name.offset,
+                r.base.text.into(),
+                r.conditions
+                    .iter()
+                    .map(|(op, n)| (op.text.into(), n.to_string()))
+                    .collect(),
+            ));
             if let Some(n) = crate::council::interval::domain(r).and_then(|d| d.representative()) {
                 self.inactive.insert(r.name.text, n);
             }
-            self.out += &format!(
-                "type {} = {} where ",
-                quoted(r.name.text),
-                quoted(r.base.text)
-            );
-            for (i, (op, n)) in r.conditions.iter().enumerate() {
-                if i != 0 {
-                    self.out += " && "
-                }
-                self.out += &format!("itself {} {n}", op.text)
-            }
-            self.out += "\n";
         }
         for d in &p.composites {
             if reserved(d.name.text)
@@ -1004,10 +1084,11 @@ impl<'a> Resolve<'a> {
         if p.composites.iter().any(|d| d.contract.is_some()) {
             for family in ["natural", "integer"] {
                 for (suffix, op) in [("Eq", "=="), ("Gt", ">"), ("Ge", ">=")] {
-                    self.out += &format!(
-                        "type {}{family}{suffix} = {family} where itself {op} 0 && itself <= 18446744073709551615\n",
-                        self.prefix
-                    );
+                    self.out.push(Op::Contract(
+                        Ty::Relation(family.into(), suffix.into()),
+                        family.into(),
+                        vec![(op.into(), "0".into()), ("<=".into(), u64::MAX.to_string())],
+                    ));
                 }
             }
         }
@@ -1015,17 +1096,16 @@ impl<'a> Resolve<'a> {
             let shape = self.shape(d.name, 0)?;
             if let Some(e) = &d.contract {
                 predicate(e)?;
-                let pos = self.out.len();
+                let pos = self.out.ops.len();
                 self.contract(&shape)?;
-                self.out.truncate(pos);
+                self.out.ops.truncate(pos);
             }
             if !d.variants.is_empty() {
-                self.out += &format!(
-                    "type {}tag{} = natural where itself <= {}\n",
-                    self.prefix,
-                    d.name.offset,
-                    d.variants.len() - 1
-                )
+                self.out.push(Op::Contract(
+                    Ty::Tag(d.name.offset),
+                    "natural".into(),
+                    vec![("<=".into(), (d.variants.len() - 1).to_string())],
+                ))
             }
         }
 
@@ -1053,10 +1133,7 @@ impl<'a> Resolve<'a> {
                     .name
                     .error("unsupported export of a nominal composite interface"));
             }
-            // Opaque scalar signatures for the proof language. A bottom body
-            // provides no sample value or equation. C7 maps each use to the
-            // preceding invocation's result, never to an executable function.
-            let symbol = quoted(f.name.text);
+
             let result = if product {
                 let mut index = 0;
                 shape.visit(&mut |leaf| {
@@ -1064,25 +1141,23 @@ impl<'a> Resolve<'a> {
                         return;
                     }
                     let ty = if leaf.possible.is_empty() {
-                        quoted(leaf.ty)
+                        leaf.ty.into()
                     } else {
-                        format!("{}tag{}", self.prefix, self.types[leaf.ty].name.offset)
+                        Ty::Tag(self.types[leaf.ty].name.offset)
                     };
-                    self.out += &format!(
-                        "function {}slot{}_{index}()->{ty}{{while true{{}}}}\n",
-                        self.prefix, f.name.offset
-                    );
+                    self.out.push(Op::Slot(f.name.offset, index, ty));
                     index += 1;
                 });
                 "unit".into()
             } else {
-                quoted(ret.text)
+                ret.text.into()
             };
             {
                 self.charge(ret)?;
                 self.facts = Context::default();
                 self.assumptions.clear();
-                let mut args = vec![];
+                self.out
+                    .push(Op::Function(f.name.offset, f.public, result, product));
                 let mut env = Scope::new();
                 for &(n, ty) in &f.parameters {
                     if ty.borrow.is_some() || ty.inner.is_some() {
@@ -1104,36 +1179,33 @@ impl<'a> Resolve<'a> {
                             }
                         }
                         let ty = if x.possible.is_empty() {
-                            quoted(x.ty)
+                            x.ty.into()
                         } else {
-                            format!("{}tag{}", self.prefix, self.types[x.ty].name.offset)
+                            Ty::Tag(self.types[x.ty].name.offset)
                         };
-                        args.push(format!("{}:{ty}", x.term))
+                        self.out.push(Op::Input(x.term.clone(), ty))
                     });
                     self.assume_contracts(&v);
                     if self.types.contains_key(n.text) || env.insert(n.text, (false, v)).is_some() {
                         return Err(n.error("duplicate or ambiguous parameter"));
                     }
                 }
-                if f.public {
-                    self.out += "export "
-                }
-                self.out += &format!("function {symbol}({}) -> {result} {{\n", args.join(","));
+
                 self.block(&f.body, &mut env, ret)?;
-                self.out += "}\n";
+                self.out.push(Op::End);
             }
         }
         for declaration in self.predicates.values() {
-            self.out += declaration
+            self.out.push(declaration.clone())
         }
-        if self.out.len() > crate::budget::SOURCE_BYTES {
-            return Err(Diagnostic(
-                0,
-                1,
-                "expanded structural program too large".into(),
+        if self.out.exhausted {
+            return Err(p.composites[0].name.property(
+                "F1502",
+                "resource-limit",
+                "structural operation capacity exhausted",
             ));
         }
-        Ok(self.out)
+        Ok(self.out.ops)
     }
 }
 
@@ -1150,10 +1222,9 @@ fn predicate(e: &E) -> Result<()> {
 }
 
 pub(crate) struct Expansion {
-    pub products: Vec<(String, Vec<String>)>,
-    pub core: String,
-    pub structure: String,
-    pub sites: Map<usize, usize>,
+    pub ops: Vec<Op>,
+    pub symbols: Symbols,
+    pub active: bool,
 }
 pub(crate) fn expand(
     source: &str,
@@ -1201,9 +1272,8 @@ pub(crate) fn expand(
         })
         .collect();
     starts.push(tokens.len());
-    let mut selected = vec![];
-    let mut ordinary = String::new();
-    let mut erased = source.to_owned();
+    let mut selected = Set::new();
+    let mut ordinary = vec![];
     let active = starts.windows(2).any(|pair| {
         let part = &tokens[pair[0]..pair[1]];
         matches!(part[0].text, "export" | "function")
@@ -1213,71 +1283,36 @@ pub(crate) fn expand(
     });
     for pair in starts.windows(2) {
         let part = &tokens[pair[0]..pair[1]];
-        let start = part[0].offset;
-        let end = tokens.get(pair[1]).map_or(source.len(), |t| t.offset);
+
         let used = matches!(part[0].text, "export" | "function")
             && part
                 .iter()
                 .any(|t| t.kind == "identifier" && nominal.contains(t.text));
-        if matches!(part[0].text, "bundle" | "either") {
-            erased.replace_range(start..end, &" ".repeat(end - start));
-        }
-        if (!mixed && active) || used || matches!(part[0].text, "type" | "bundle" | "either") {
-            selected.extend_from_slice(part);
-        } else {
-            ordinary.push_str(&source[start..end]);
-            ordinary.push('\n');
+        if (!mixed && active) || used {
+            selected.extend(part.iter().map(|t| t.offset));
+        } else if matches!(part[0].text, "function" | "export") {
+            ordinary.extend_from_slice(part);
         }
     }
-    let structure = selected
-        .iter()
-        .map(|t| {
-            if t.kind == "identifier" {
-                quoted(t.text)
-            } else {
-                t.text.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    // Reparse canonical lexemes so declaration offsets do not depend on trivia.
-    let canonical = lexer::lex(&structure)?;
-    let origins: Map<_, _> = canonical
-        .iter()
-        .zip(&selected)
-        .map(|(a, b)| (a.offset, b.offset))
-        .collect();
-    let p = parser::parse(canonical, structure.len())?;
-    let names: Set<_> = selected
-        .iter()
-        .filter_map(|t| t.text.split_once('_').map(|(head, _)| head))
-        .collect();
-    let prefix = (0usize..)
-        .map(|i| format!("C{i}"))
-        .find(|s| !names.contains(s.as_str()))
-        .unwrap()
-        + "_";
+    let mut p = original;
+    p.functions.retain(|f| selected.contains(&f.name.offset));
+    p.resources.clear();
     let bases = p.types.iter().map(|r| (r.name.text, r.base.text)).collect();
-    let core = Resolve {
+    let ops = Resolve {
         imported,
         program: &p,
         types: Map::new(),
         bases,
         inactive: Map::new(),
-        out: String::new(),
+        out: Tape::default(),
         fresh: 0,
         fuel: crate::budget::TOKENS,
 
         predicates: Map::new(),
         facts: Context::default(),
         assumptions: Set::new(),
-        prefix: prefix.clone(),
     }
-    .resolve()
-    .map_err(|mut e| {
-        e.0 = origins.get(&e.0).copied().unwrap_or_default();
-        e
-    })?;
+    .resolve()?;
     if mixed && active {
         // Never expose internal flattened signatures or generated names to
         // an ordinary caller. In particular it cannot forge preconditions.
@@ -1295,10 +1330,9 @@ pub(crate) fn expand(
         if p.functions
             .iter()
             .any(|f| f.public && interfaces.contains(f.name.text))
-            || lexer::lex(&ordinary)?.iter().any(|t| {
-                t.kind == "identifier"
-                    && (interfaces.contains(t.text) || t.text.starts_with(&prefix))
-            })
+            || ordinary
+                .iter()
+                .any(|t| t.kind == "identifier" && interfaces.contains(t.text))
         {
             return Err(Diagnostic(
                 0,
@@ -1307,34 +1341,61 @@ pub(crate) fn expand(
             ));
         }
     }
-    let products = crate::council::correspondence::check(&structure, &core, imported)
+    crate::council::correspondence::check(&p, &ops, imported)
         .map_err(|why| Diagnostic(0, 1, format!("Council structural replay: {why}").into()))?;
+    let mut ops = ops;
     if !active {
-        return Ok(Some(Expansion {
-            products: vec![],
-            core: erased,
-            structure: String::new(),
-            sites: Map::new(),
-        }));
+        ops.insert(0, Op::DeclarationsOnly);
     }
-    let mut sites = Map::new();
-    for f in &p.functions {
-        if let Some(at) = core.find(&format!("function '{}'(", f.name.text)) {
-            sites.insert(at, origins[&f.name.offset]);
-        }
-    }
-    let structure = format!("{structure}\n{core}");
     Ok(Some(Expansion {
-        products,
-        core: core + &ordinary,
-        structure,
-        sites,
+        symbols: Symbols::new(&ops),
+        ops,
+        active,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn structural_assignments_are_checked_against_original_paths() {
+        let src="bundle Pair{x:natural y:natural} either Item{None Some{value:Pair}}
+        function round(v:Item)->Item{return v}
+        function main()->natural{start p at Pair{y:2 x:1} bind old to p
+        set p.x to old.y set p to Pair{x:p.y y:p.x}
+        bind result to round(Item.Some{value:p}) if result==Item.Some{return result.value.x} return 0}";
+        let p = parser::parse(lexer::lex(src).unwrap(), src.len()).unwrap();
+        let plan = expand(src, &Map::new()).unwrap().unwrap();
+        let check = |ops: &[Op]| crate::council::correspondence::check(&p, ops, &Map::new());
+        check(&plan.ops).unwrap();
+        let mut covered = Set::new();
+        for i in 0..plan.ops.len() {
+            let mut bad = plan.ops.clone();
+            bad.remove(i);
+            assert!(check(&bad).is_err(), "missing operation {i}");
+            let mut bad = plan.ops.clone();
+            let (category, key) = match &mut bad[i] {
+                Op::Init(_, k) => ("initializer", k),
+                Op::Project(_, k) => ("projection", k),
+                Op::Variant(_, k) => ("variant", k),
+                Op::Path(_, ids) if !ids.is_empty() => ("path", &mut ids[0]),
+                Op::Function(k, ..) => ("declaration", k),
+                Op::Input(Term::Local(k), _) => ("input", k),
+                Op::Bind(_, _, _, Term::Local(k)) => ("snapshot", k),
+                Op::Bind(_, _, _, Term::Call(k, _)) => ("callee", k),
+                Op::Bind(_, _, _, Term::Read(_, k)) => ("read", k),
+                Op::Publish(_, _, Term::Local(k)) => ("publication", k),
+                Op::Set(Term::Local(k), _) => ("assignment", k),
+                Op::Slot(_, k, _) => ("slot", k),
+                _ => continue,
+            };
+            *key += 1;
+            assert!(check(&bad).is_err(), "{category} at {i}");
+            covered.insert(category);
+        }
+        assert_eq!(covered.len(), 12, "{covered:?}");
+    }
+
     #[test]
     fn valid_scalar_witness_for_another_program_is_rejected() {
         let p = "type N=natural where itself<=20 bundle P{x:N y:N} ";
@@ -1365,10 +1426,10 @@ mod tests {
         for (a, b) in pairs {
             let left = expand(&a, &Map::new()).unwrap().unwrap();
             let right = expand(&b, &Map::new()).unwrap().unwrap();
-            let original = left.structure.split_once('\n').unwrap().0;
-            assert_ne!(left.core, right.core);
+            let original = parser::parse(lexer::lex(&a).unwrap(), a.len()).unwrap();
+            assert_ne!(left.ops, right.ops);
             assert!(
-                crate::council::correspondence::check(original, &right.core, &Map::new()).is_err(),
+                crate::council::correspondence::check(&original, &right.ops, &Map::new()).is_err(),
                 "{b}"
             );
         }
@@ -1382,7 +1443,7 @@ mod tests {
         let mut outcome = Value::leaf("Choice", "1".into());
         outcome.pending.insert(site.offset);
         outcome.possible.insert(1);
-        let mut wrapper = Value::leaf("Container", String::new());
+        let mut wrapper = Value::leaf("Container", Term::Empty);
         wrapper.fields.push((0, "site", transfer(outcome)));
         let mut returned = transfer(wrapper);
         let index = returned.index(site).unwrap();
@@ -1393,7 +1454,11 @@ mod tests {
         let mut dropped = unchanged;
         dropped.fields[index].2.pending.clear();
         assert!(returned.join(&dropped, site).is_err());
-        assert!(returned.store(&dropped, &mut String::new(), site).is_err());
-        assert!(dropped.store(&returned, &mut String::new(), site).is_err());
+        assert!(returned
+            .store(&dropped, &mut Tape::default(), site)
+            .is_err());
+        assert!(dropped
+            .store(&returned, &mut Tape::default(), site)
+            .is_err());
     }
 }

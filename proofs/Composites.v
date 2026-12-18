@@ -204,3 +204,57 @@ Proof.
 Qed.
 End CallerSlots.
 
+(* A checked instance fixes the owner, path and logical version before
+   publication. The cell assignment need only be injective on live keys. *)
+Section StructuralWitness.
+Record coordinate := coord {
+  owner : nat;
+  fields : list nat;
+  version : nat
+}.
+Variable live : coordinate -> Prop.
+Variable cell : coordinate -> nat.
+Hypothesis distinct : forall p q, live p -> live q -> cell p = cell q -> p = q.
+Variable V : Type.
+Variable source : coordinate -> V.
+Variable snapshot : nat -> V.
+Hypothesis captured : forall p, live p -> snapshot (cell p) = source p.
+
+Definition publishes (paths : list coordinate) (slots : list nat) :=
+  Forall2 (fun p i => live p /\ cell p = i) paths slots.
+
+Theorem publication_in_order : forall paths slots,
+  publishes paths slots -> map snapshot slots = map source paths.
+Proof.
+  intros paths slots H. induction H as [|p i ps is [L E] H IH].
+  - reflexivity.
+  - simpl. rewrite <- E, captured by assumption. rewrite IH. reflexivity.
+Qed.
+
+Theorem publication_identity : forall paths slots,
+  publishes paths slots -> forall other, publishes other slots -> paths = other.
+Proof.
+  intros paths slots H. induction H as [|p i ps is [L E] H IH].
+  - intros other K. inversion K. reflexivity.
+  - intros other K. inversion K as [|q j qs js F R]; subst.
+    destruct F as [M A]. f_equal.
+    + eapply distinct; eauto.
+    + apply IH. exact R.
+Qed.
+
+(* Each consumed structural operation must simulate one source transition.
+   The checker must independently establish this premise for its rules. *)
+Variables Op S T : Type.
+Variable relates : S -> T -> Prop.
+Variable step : S -> Op -> S.
+Variable replay : T -> Op -> T.
+Variable admissible : Op -> Prop.
+Hypothesis checked : forall op s t, admissible op -> relates s t ->
+  relates (step s op) (replay t op).
+Theorem ordered_operations : forall ops, Forall admissible ops ->
+  forall s t, relates s t -> relates (fold_left step ops s) (fold_left replay ops t).
+Proof.
+  intros ops H. induction H; intros; simpl; auto.
+Qed.
+End StructuralWitness.
+

@@ -123,7 +123,7 @@ pub enum Exit<'a> {
 
 impl<'a> Exit<'a> {
     // A one-pass region cannot absorb an edge to the eliminated header.
-    fn transfers_to(&self, site: Token<'a>, include_continue: bool) -> bool {
+    pub(crate) fn transfers_to(&self, site: Token<'a>, include_continue: bool) -> bool {
         match self {
             Self::Break { header, .. } => *header == site,
             Self::Continue { header, .. } => include_continue && *header==site,
@@ -176,7 +176,7 @@ pub struct Composite<'a> {
 type Fields<'a> = Vec<(Token<'a>, Token<'a>)>;
 #[derive(Debug, Default)]
 pub struct Program<'a> {
-    pub products: Vec<(String, Vec<String>)>,
+    pub products: Vec<(usize, Vec<usize>)>,
     pub composites: Vec<Composite<'a>>,
     pub structure: Option<String>,
     pub imports: Vec<Token<'a>>,
@@ -645,34 +645,7 @@ impl<'a> Parser<'a, '_> {
                     exit: Exit::Fallthrough(site),
                 })
             };
-            if let Expression::Binary(op, lhs, rhs) = &condition {
-                if let Expression::Atom(name) = &**lhs {
-                    if op.comparison() && name.kind == "identifier" {
-                        let bound = match &**rhs {
-                            Expression::Atom(b) if b.kind == "number" => Some(b.integer()?),
-                            Expression::Negate(_, inner) => match &**inner {
-                                Expression::Atom(b) if b.kind == "number" => Some(
-                                    b.integer()?
-                                        .checked_neg()
-                                        .ok_or_else(|| b.error("guard literal out of range"))?,
-                                ),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(bound) = bound {
-                            return Ok(Exit::If {
-                                name: *name,
-                                op: *op,
-                                bound,
-                                yes,
-                                no,
-                            });
-                        }
-                    }
-                }
-            }
-            Ok(Exit::When { condition, yes, no })
+            conditional(condition, yes, no)
         }
     }
 
@@ -954,4 +927,39 @@ pub(crate) fn parse_module(
         }
     }
     Ok((program, p.templates.unwrap_or_default()))
+}
+
+pub(crate) fn conditional<'a>(
+    condition: Expression<'a>,
+    yes: Box<Block<'a>>,
+    no: Box<Block<'a>>,
+) -> Result<Exit<'a>, Diagnostic> {
+    if let Expression::Binary(op, lhs, rhs) = &condition {
+        if let Expression::Atom(name) = &**lhs {
+            if op.comparison() && name.kind == "identifier" {
+                let bound = match &**rhs {
+                    Expression::Atom(b) if b.kind == "number" => Some(b.integer()?),
+                    Expression::Negate(_, inner) => match &**inner {
+                        Expression::Atom(b) if b.kind == "number" => Some(
+                            b.integer()?
+                                .checked_neg()
+                                .ok_or_else(|| b.error("guard literal out of range"))?,
+                        ),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(bound) = bound {
+                    return Ok(Exit::If {
+                        name: *name,
+                        op: *op,
+                        bound,
+                        yes,
+                        no,
+                    });
+                }
+            }
+        }
+    }
+    Ok(Exit::When { condition, yes, no })
 }
