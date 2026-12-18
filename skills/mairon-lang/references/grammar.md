@@ -1,5 +1,7 @@
 # Grammar accepted by the prototype
 
+In generic numerical calls, a typed operand can determine the family of a nested literal expression in either order. For an `integer` binding `n`, both `identity((1 + 2) + n)` and `identity(n + (1 + 2))` infer `integer`. Already typed `natural` and `integer` operands cannot mix. Verified result bounds can differ across calls to the same function.
+
 For local pure scalar generics, write `function identity<T>(value: T) -> T { return value }` and call `identity(42)`. Type parameters use ordinary identifiers, separated by commas. Generic modules currently require a concrete use of every template and cannot mix in imports, exports, composites or effects. Generic bundle and Either applications have syntax and declaration support only.
 
 ```ebnf

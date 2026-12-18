@@ -67,6 +67,25 @@ Proof.
   destruct (H x y X E) as [r [R Y]]. eapply U; eauto.
 Qed.
 
+(* Admission needs one row. Every matching row constrains a returned
+   value, even when the admitted products overlap. The storage interval
+   only has to contain the individual summaries. *)
+Theorem contextual_returns : forall rows (summary : row -> interval)
+    (returns : list Z -> Z -> Prop) storage,
+  (forall r, In r rows -> forall xs v,
+    Forall2 inside xs r -> returns xs v -> inside v (summary r)) ->
+  (forall r, In r rows -> contains storage (summary r)) ->
+  forall xs v, accepts rows xs -> returns xs v ->
+    inside v storage /\
+    (forall r, In r rows -> Forall2 inside xs r -> inside v (summary r)).
+Proof.
+  intros rows summary returns storage sound fits xs v [r [member inputs]] run.
+  split.
+  - specialize (sound r member xs v inputs run).
+    specialize (fits r member). unfold contains, inside in *. lia.
+  - intros other present matches. eapply sound; eauto.
+Qed.
+
 Example paired_calls : forall a b,
   accepts [[(10,10);(5,5)];[(100,100);(90,90)]] [a;b] ->
   0 <= a - b <= 10.

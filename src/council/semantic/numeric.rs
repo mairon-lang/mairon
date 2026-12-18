@@ -31,6 +31,8 @@ pub(crate) struct Coverage {
     #[serde(skip)]
     pub(crate) inputs: Inputs,
     #[serde(skip)]
+    pub(crate) summaries: HashMap<usize, Returns>,
+    #[serde(skip)]
     pub(crate) evidence: crate::check::native::Evidence,
     #[serde(skip)]
     pub(crate) loops: HashMap<(usize, usize), crate::council::interval::LoopDomain>,
@@ -242,6 +244,34 @@ impl Word {
 // A row is a product of ranges in signature order, restricted to inferred
 // coordinates. Different rows form a union, never a Cartesian product.
 pub(crate) type Inputs = std::collections::BTreeMap<usize, Vec<Vec<Range>>>;
+pub(crate) type Returns = std::collections::BTreeMap<Vec<Range>, Range>;
+
+const MAX_ROWS: usize = 1024;
+#[derive(Default)]
+struct InputBudget {
+    edges: usize,
+    processed: usize,
+    stored: usize,
+}
+
+impl InputBudget {
+    fn record(&mut self, rows: &mut Vec<Vec<Range>>, row: Vec<Range>) -> bool {
+        self.edges += 1;
+        self.processed += row.len();
+        if self.edges > crate::budget::TOKENS || self.processed > crate::budget::TOKENS {
+            return false;
+        }
+        if rows.contains(&row) {
+            return true;
+        }
+        if rows.len() >= MAX_ROWS || self.stored + row.len() > crate::budget::TOKENS {
+            return false;
+        }
+        self.stored += row.len();
+        rows.push(row);
+        true
+    }
+}
 
 pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
     let mut inputs = Inputs::new();
@@ -269,7 +299,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
     }
     let mut replay = Replay {
         exhausted: false,
-        coordinates: 0,
+        budget: InputBudget::default(),
         fields: HashMap::new(),
         ir,
         domains,
@@ -307,7 +337,8 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
         }
         let fallback_before = replay.coverage.forge_checked.len();
         let trusted_before = replay.coverage.trusted_returns.len();
-        let mut ret_range = None;
+        let mut ret_range: Option<Range> = None;
+        let mut summaries = Returns::new();
         for row in rows {
             let mut values = row.iter();
             let mut locals = Locals::default();
@@ -332,7 +363,14 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
                     }
                 }
             }
-            replay.block(&f.body, c, &mut locals, &mut ret_range);
+            let mut result = None;
+            replay.block(&f.body, c, &mut locals, &mut result);
+            if let Some(r) = result {
+                ret_range = Some(ret_range.map_or(r, |prior| prior.join(r)));
+                if inferred {
+                    summaries.insert(row.clone(), r);
+                }
+            }
             let work = 1
                 + c.parameters.len()
                 + replay.coverage.proved.len()
@@ -360,6 +398,11 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
             && replay.coverage.trusted_returns.len() == trusted_before
         {
             replay.established_returns.insert(c.name.offset);
+            // Publish only after every row has passed, including every return
+            // path. A partial relation must never rule out a caller's inputs.
+            if inferred && summaries.len() == rows.len() {
+                replay.coverage.summaries.insert(c.name.offset, summaries);
+            }
             if let Some(outputs) = ir.outputs.get(&c.name.offset) {
                 for &slot in outputs {
                     replay.established_returns.insert(slot);
@@ -389,7 +432,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
 }
 
 struct Replay<'a, 'r> {
-    coordinates: usize,
+    budget: InputBudget,
     exhausted: bool,
     fields: HashMap<usize, Option<Range>>,
     ir: &'r TypedProject<'a>,
@@ -544,31 +587,38 @@ impl Replay<'_, '_> {
                     }
                     covered &= self.contract(c, arg.site, "argument", parameter.ty, word);
                 }
-                if complete && !row.is_empty() {
-                    self.coordinates += row.len();
-                    if self.coordinates > crate::budget::TOKENS {
-                        self.exhausted = true
-                    } else {
-                        let rows = self.coverage.inputs.entry(callee.name.offset).or_default();
-                        if rows.len() >= 1024 {
-                            self.exhausted = true
-                        } else if !rows.contains(&row) {
-                            rows.push(row);
-                        }
-                    }
-                }
+                // During discovery a changed request may have no summary
+                // yet. Never reuse a result proved for a different input.
+                let id = callee.name.offset;
+                let contextual = complete && !row.is_empty();
+                let returned = if contextual {
+                    let r = self
+                        .coverage
+                        .summaries
+                        .get(&id)
+                        .and_then(|m| m.get(&row))
+                        .copied();
+                    self.exhausted |= !self
+                        .budget
+                        .record(self.coverage.inputs.entry(id).or_default(), row);
+                    r
+                } else {
+                    self.inferred_returns.get(&id).copied()
+                };
                 match callee.result {
                     Type::Num(family, Some(ty))
                         if covered && self.established_returns.contains(&callee.name.offset) =>
                     {
-                        self.refined_word(family, ty.name.offset)
+                        let mut word = self.refined_word(family, ty.name.offset)?;
+                        if let Some(r) = returned.filter(|_| contextual) {
+                            word.range = r;
+                        }
+                        Some(word)
                     }
                     Type::Num(family, None)
                         if covered && self.established_returns.contains(&callee.name.offset) =>
                     {
-                        self.inferred_returns
-                            .get(&callee.name.offset)
-                            .map(|&r| Word::ranged(family, r))
+                        returned.map(|r| Word::ranged(family, r))
                     }
                     _ => None,
                 }
@@ -899,6 +949,34 @@ impl Replay<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_domain_limit_charges_only_insertions() {
+        let mut budget = InputBudget::default();
+        let mut rows = vec![];
+        for i in 0..MAX_ROWS {
+            assert!(budget.record(&mut rows, vec![Range::literal(i as i128)]));
+        }
+        assert!(budget.record(&mut rows, vec![Range::literal(0)]));
+        assert_eq!(budget.stored, MAX_ROWS);
+        assert_eq!(budget.processed, MAX_ROWS + 1);
+        assert!(!budget.record(&mut rows, vec![Range::literal(MAX_ROWS as i128)]));
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert_eq!(budget.stored, MAX_ROWS);
+        assert_eq!(budget.edges, MAX_ROWS + 2);
+    }
+
+    #[test]
+    fn duplicates_still_charge_coordinate_work() {
+        let mut budget = InputBudget::default();
+        let row = vec![Range::literal(1); 2];
+        let mut rows = vec![];
+        for _ in 0..crate::budget::TOKENS / 2 {
+            assert!(budget.record(&mut rows, row.clone()));
+        }
+        assert!(!budget.record(&mut rows, row));
+        assert_eq!(budget.stored, 2);
+    }
 
     fn replay(text: &str) -> Coverage {
         let parsed = [crate::parser::parse(crate::lexer::lex(text).unwrap(), text.len()).unwrap()];

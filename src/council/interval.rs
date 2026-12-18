@@ -10,7 +10,7 @@ use std::{
     ops::RangeInclusive,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Range(pub(crate) i128, pub(crate) i128);
 
 pub(super) type Equation = ((usize, Option<usize>), Range, i128);

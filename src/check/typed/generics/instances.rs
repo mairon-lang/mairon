@@ -7,6 +7,33 @@ use crate::{
     parser::{self, Block, Exit, Expression as E, Statement as S},
 };
 type Locals<'a> = Map<&'a str, Id>;
+
+// Keep a literal-only subtree open until both siblings and the enclosing
+// signature have contributed constraints. Arithmetic produces a family,
+// whereas a bare literal may take a named refinement.
+#[derive(Clone, Copy, Default)]
+struct Hint {
+    fixed: Option<Id>,
+    numeric: bool,
+    signed: bool,
+    computed: bool,
+}
+impl Hint {
+    fn known(id: Id) -> Self {
+        Self {
+            fixed: Some(id),
+            ..Self::default()
+        }
+    }
+    fn combine(self, other: Self) -> Self {
+        Self {
+            fixed: self.fixed.or(other.fixed),
+            numeric: self.numeric || other.numeric,
+            signed: self.signed || other.signed,
+            computed: self.computed || other.computed,
+        }
+    }
+}
 struct Planner<'a, 'p> {
     p: &'p Program<'a>,
     s: &'p Templates<'a>,
@@ -77,6 +104,83 @@ impl<'a> Planner<'a, '_> {
         }
         id
     }
+    fn choose(&mut self, h: Hint, expected: Option<Id>) -> Option<Id> {
+        if h.fixed.is_some() {
+            return h.fixed;
+        }
+        if let Some(id) = expected {
+            return Some(if h.computed { self.family(id) } else { id });
+        }
+        h.numeric.then(|| {
+            self.table.intern(Type::Builtin(
+                if h.signed { "integer" } else { "natural" },
+                None,
+            ))
+        })
+    }
+
+    fn operands(&mut self, t: Token, left: Hint, right: Hint) -> Result<Hint> {
+        let a = left.fixed.map(|x| self.family(x));
+        let b = right.fixed.map(|x| self.family(x));
+        if let (Some(x), Some(y)) = (a, b) {
+            if x != y {
+                return Err(t.error("cannot mix numerical families in a generic expression"));
+            }
+        }
+        Ok(Hint {
+            fixed: a.or(b),
+            computed: true,
+            ..left.combine(right)
+        })
+    }
+
+    fn hint(&mut self, e: &E<'a>, env: &Locals<'a>) -> Result<Hint> {
+        let boolean = self.table.intern(Type::Builtin("bool", None));
+        Ok(match e {
+            E::Atom(t) if t.kind == "number" => Hint {
+                numeric: true,
+                ..Hint::default()
+            },
+            E::Atom(t) if t.boolean() => Hint::known(boolean),
+            E::Atom(t) => Hint::known(
+                *env.get(t.text)
+                    .ok_or_else(|| t.error("unknown value in generic inference"))?,
+            ),
+            E::Negate(_, x) if matches!(&**x,E::Atom(t) if t.kind=="number") => Hint {
+                numeric: true,
+                signed: true,
+                ..Hint::default()
+            },
+            E::Negate(..) => Hint::known(self.table.intern(Type::Builtin("integer", None))),
+            E::Binary(op, ..) if op.comparison() => Hint::known(boolean),
+            E::Binary(op, a, b) => {
+                let left = self.hint(a, env)?;
+                let right = self.hint(b, env)?;
+                self.operands(*op, left, right)?
+            }
+            E::Call(None, t, xs) => {
+                let &i = self
+                    .functions
+                    .get(t.text)
+                    .ok_or_else(|| t.error("unknown function in generic inference"))?;
+                let f = &self.p.functions[i];
+                let result = self.table.uses[&f.result.name.offset];
+                if matches!(self.table.nodes[result.0], Type::Variable(_)) {
+                    let mut h = Hint::default();
+                    for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
+                        if self.table.uses[&ty.name.offset] == result {
+                            h = h.combine(self.hint(x, env)?)
+                        }
+                    }
+                    h
+                } else {
+                    Hint::known(result)
+                }
+            }
+            _ => Hint::default(),
+        })
+    }
+
     fn expr(&mut self, e: &E<'a>, env: &Locals<'a>, expected: Option<Id>) -> Result<Id> {
         let boolean = self.table.intern(Type::Builtin("bool", None));
         let natural = self.table.intern(Type::Builtin("natural", None));
@@ -93,20 +197,20 @@ impl<'a> Planner<'a, '_> {
                 Ok(integer)
             }
             E::Binary(op, x, y) => {
-                let hint = if op.comparison() {
-                    None
-                } else {
-                    expected.map(|i| self.family(i))
-                };
+                let left = self.hint(x, env)?;
+                let right = self.hint(y, env)?;
+                let h = self.operands(*op, left, right)?;
+                let hint = self.choose(h, expected.filter(|_| !op.comparison()));
                 let a = self.expr(x, env, hint)?;
                 let b = self.expr(y, env, hint)?;
-                if op.comparison() {
-                    Ok(boolean)
-                } else if matches!(&**x,E::Atom(t) if t.kind=="number") {
-                    Ok(self.family(b))
-                } else {
-                    Ok(self.family(a))
+                if self.family(a) != self.family(b) {
+                    return Err(op.error("incompatible operand families"));
                 }
+                Ok(if op.comparison() {
+                    boolean
+                } else {
+                    self.family(a)
+                })
             }
             E::Call(None, t, xs) => {
                 let &i = self
@@ -120,21 +224,14 @@ impl<'a> Planner<'a, '_> {
                 }
                 let arity = self.table.arity.get(&owner).copied().unwrap_or(0);
                 self.table.charge(*t, arity + xs.len() + 1)?;
-                let mut subst = vec![None; arity];
-                let mut literals = Vec::new();
+                let mut hints = vec![Hint::default(); arity];
                 for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
                     let formal = self.table.uses[&ty.name.offset];
                     if let Type::Variable(Parameter::Type { index, .. }) =
                         self.table.nodes[formal.0]
                     {
-                        if matches!(x,E::Atom(a) if a.kind=="number")
-                            || matches!(x,E::Negate(_,a) if matches!(&**a,E::Atom(n) if n.kind=="number"))
-                        {
-                            literals.push((index, x));
-                            continue;
-                        }
-                        let actual = self.expr(x, env, None)?;
-                        if let Some(prior) = subst[index].replace(actual) {
+                        let h = self.hint(x, env)?;
+                        if let (Some(prior), Some(actual)) = (hints[index].fixed, h.fixed) {
                             if prior != actual {
                                 return Err(t.error(format!(
                                     "conflicting types for '{}' in '{}': {} and {}",
@@ -145,39 +242,45 @@ impl<'a> Planner<'a, '_> {
                                 )));
                             }
                         }
+                        hints[index] = hints[index].combine(h);
+                    }
+                }
+                let result = self.table.uses[&f.result.name.offset];
+                let output = match self.table.nodes[result.0] {
+                    Type::Variable(Parameter::Type { index, .. }) => Some(index),
+                    _ => None,
+                };
+                let args = hints
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        self.choose(x, expected.filter(|_| output == Some(i)))
+                            .ok_or_else(|| {
+                                t.error(format!(
+                                    "cannot infer '{}' without argument or result type",
+                                    self.s.parameters[&owner][i].text
+                                ))
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
+                    let formal = self.table.uses[&ty.name.offset];
+                    if let Type::Variable(Parameter::Type { index, .. }) =
+                        self.table.nodes[formal.0]
+                    {
+                        let actual = self.expr(x, env, Some(args[index]))?;
+                        if actual != args[index]
+                            && !matches!(x,E::Negate(_,a) if matches!(&**a,E::Atom(n) if n.kind=="number"))
+                        {
+                            return Err(t.error("generic operand identity mismatch"));
+                        }
                     } else {
                         self.expr(x, env, Some(formal))?;
                     }
                 }
-                let result = self.table.uses[&f.result.name.offset];
-                if let Type::Variable(Parameter::Type { index, .. }) = self.table.nodes[result.0] {
-                    if subst[index].is_none() {
-                        subst[index] = expected
-                    }
-                }
-                for &(index, x) in &literals {
-                    if matches!(x, E::Negate(..)) {
-                        subst[index].get_or_insert(integer);
-                    }
-                }
-                for (index, _) in literals {
-                    subst[index].get_or_insert(natural);
-                }
                 if arity == 0 {
                     return Ok(result);
                 }
-                let args = subst
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, x)| {
-                        x.ok_or_else(|| {
-                            t.error(format!(
-                                "cannot infer '{}' without argument or result type",
-                                self.s.parameters[&owner][i].text
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
                 let ret = self.table.apply(*t, result, owner, &args, 0)?;
                 let target = self.request(i, args)?;
                 self.replacements.insert(t.offset, target);

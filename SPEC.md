@@ -188,6 +188,10 @@ The [Coq composite model](proofs/Composites.v) covers nominal schemas, projectio
 
 ### 3.8 Generic functions and interprocedural numerical bounds
 
+Numerical inference collects established operand identities on both sides of each arithmetic expression before assigning a family to literal-only subexpressions. A generic call whose result parameter also occurs in the arguments propagates these constraints through nested calls. An enclosing expected type can supply a missing family. Unary negation requires integer. Arithmetic produces a numerical family and cannot manufacture a named refinement. Council traces nested substitutions back to the original operand and result constraints.
+
+For each inferred input tuple, Forge retains a separate verified numerical return interval. It proves input containment before applying the corresponding return facts. When tuples overlap, each applicable bound holds. The combined interval still determines storage for the single compiled function. A repeated tuple consumes processing and coordinate work without consuming another distinct row. The 1,024-row limit applies to distinct tuples per function.
+
 The [substitution model](proofs/GenericSubstitution.v) establishes substitution composition, preservation of nominal heads and independence of parameters belonging to other declarations. Its transitive requirement theorem assumes all applicable obligations have been collected. It does not establish completeness of requirement discovery.
 
 In modules declaring generic functions, bundles or Either types, `forge parse` records ordered type parameters and nested type arguments alongside the syntax tree. A declaration uses a nonempty comma-separated list after the name, as in `bundle Box<T> { value: T }`. Construction uses explicit arguments such as `Box<bool> { value: true }`. Function calls use ordinary parentheses.

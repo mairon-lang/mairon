@@ -8,6 +8,36 @@ use crate::{
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 type Result<T> = std::result::Result<T, String>;
 
+#[cfg(test)]
+#[test]
+fn nested_claims_cannot_justify_each_other() {
+    use super::interface::Instance;
+    let source =
+        "function wrap<T>(x:T)->T{return x} function main()->integer{return wrap(wrap(1+2))}";
+    let mut evidence = GenericEvidence {
+        source: source.to_string(),
+        instances: vec![
+            Instance {
+                declaration: source.find("main").unwrap(),
+                arguments: vec![],
+                name: "main".into(),
+            },
+            Instance {
+                declaration: source.find("wrap").unwrap(),
+                arguments: vec!["integer".into()],
+                name: "inner".into(),
+            },
+        ],
+    };
+    let scalar="function main()->integer{return inner(inner(1+2))} function inner(x:integer)->integer{return x}";
+    check(&evidence, scalar).unwrap();
+    evidence.instances[1].arguments[0] = "natural".into();
+    let altered = scalar.replace("inner(x:integer)->integer", "inner(x:natural)->natural");
+    assert!(check(&evidence, &altered)
+        .unwrap_err()
+        .contains("unjustified"));
+}
+
 pub(crate) fn check(g: &GenericEvidence, scalar: &str) -> Result<()> {
     let source = lexer::lex(&g.source).map_err(|e| e.2.text)?;
     let tokens = lexer::lex(scalar).map_err(|e| e.2.text)?;
@@ -205,6 +235,71 @@ struct Calls<'a, 'p> {
     used: Set<&'a str>,
 }
 impl<'a> Calls<'a, '_> {
+    // Trace an equality class back to independent evidence. In particular a
+    // projected generic result cannot justify its own choice of family.
+    fn justified(
+        &self,
+        mut pending: Vec<(&E<'a>, bool)>,
+        env: &Env<'a>,
+        expected: Option<&'a str>,
+    ) -> Result<&'a str> {
+        let family = |n: &'a str| self.families.get(n).copied().unwrap_or(n);
+        let mut anchors = Set::new();
+        let mut default = None;
+        let mut computed = false;
+        while let Some((e, arithmetic)) = pending.pop() {
+            computed |= arithmetic;
+            let ty = match e {
+                E::Atom(t) if t.kind == "number" => {
+                    default.get_or_insert("natural");
+                    continue;
+                }
+                E::Atom(t) if t.boolean() => "bool",
+                E::Atom(t) => *env.get(t.text).ok_or("unknown specialization operand")?,
+                E::Negate(_, x) if matches!(&**x,E::Atom(t) if t.kind=="number") => {
+                    default = Some("integer");
+                    continue;
+                }
+                E::Negate(..) => "integer",
+                E::Binary(op, ..) if op.comparison() => "bool",
+                E::Binary(_, a, b) => {
+                    pending.push((a, true));
+                    pending.push((b, true));
+                    continue;
+                }
+                E::Call(None, t, args) => {
+                    if let Some(output) = self
+                        .strict
+                        .get(t.text)
+                        .and_then(|params| params.iter().find(|p| p.output))
+                    {
+                        for &i in &output.inputs {
+                            pending
+                                .push((args.get(i).ok_or("missing generic argument")?, arithmetic));
+                        }
+                        continue;
+                    }
+                    self.functions
+                        .get(t.text)
+                        .ok_or("unknown call target")?
+                        .result
+                        .name
+                        .text
+                }
+                _ => return Err("unsupported generic operand".into()),
+            };
+            anchors.insert(if arithmetic { family(ty) } else { ty });
+        }
+        if anchors.len() > 1 {
+            return Err("generic operand identity mismatch".into());
+        }
+        anchors
+            .first()
+            .copied()
+            .or_else(|| expected.map(|n| if computed { family(n) } else { n }))
+            .or(default)
+            .ok_or("unjustified generic parameter".into())
+    }
     fn expr(&mut self, e: &E<'a>, env: &Env<'a>, expected: Option<&'a str>) -> Result<&'a str> {
         match e {
             E::Atom(t) if t.kind == "number" => Ok("natural"),
@@ -218,21 +313,14 @@ impl<'a> Calls<'a, '_> {
                 Ok("integer")
             }
             E::Binary(op, x, y) => {
-                let context = expected
-                    .filter(|_| !op.comparison())
-                    .map(|n| self.families.get(n).copied().unwrap_or(n));
-                let a = self.expr(x, env, context)?;
-                let b = self.expr(y, env, context)?;
-                Ok(if op.comparison() {
-                    "bool"
-                } else if [a, b]
-                    .iter()
-                    .any(|n| self.families.get(n).unwrap_or(n) == &"integer")
-                {
-                    "integer"
-                } else {
-                    "natural"
-                })
+                let ty = self.justified(
+                    vec![(&**x, true), (&**y, true)],
+                    env,
+                    expected.filter(|_| !op.comparison()),
+                )?;
+                self.expr(x, env, Some(ty))?;
+                self.expr(y, env, Some(ty))?;
+                Ok(if op.comparison() { "bool" } else { ty })
             }
             E::Call(None, t, args) => {
                 let &f = self
@@ -243,39 +331,24 @@ impl<'a> Calls<'a, '_> {
                     return Err("missing specialized operands".into());
                 }
                 self.used.insert(t.text);
-                let mut actuals = Vec::new();
-                let mut generic = Set::new();
-                if let Some(params) = self.strict.get(t.text) {
-                    for p in params {
-                        generic.extend(p.inputs.iter().copied())
+                let mut exact = vec![false; args.len()];
+                for p in self.strict.get(t.text).into_iter().flatten() {
+                    for &i in &p.inputs {
+                        exact[i] = true;
                     }
-                }
-                for (i, arg) in args.iter().enumerate() {
-                    actuals.push(self.expr(
-                        arg,
-                        env,
-                        (!generic.contains(&i)).then_some(f.parameters[i].1.name.text),
-                    )?);
-                }
-                for param in self.strict.get(t.text).into_iter().flatten() {
-                    let mut fixed = false;
-                    let mut literal = None;
-                    for &i in &param.inputs {
-                        match &args[i] {
-                            E::Atom(n) if n.kind == "number" => {
-                                literal.get_or_insert("natural");
-                            }
-                            E::Negate(_, x) if matches!(&**x,E::Atom(t) if t.kind=="number") => {
-                                literal = Some("integer")
-                            }
-                            _ if actuals[i] == param.claimed => fixed = true,
-                            _ => return Err("generic operand identity mismatch".into()),
-                        }
-                    }
-                    if !fixed
-                        && expected.filter(|_| param.output).or(literal) != Some(param.claimed)
-                    {
+                    let roots = p.inputs.iter().map(|&i| (&args[i], false)).collect();
+                    if self.justified(roots, env, expected.filter(|_| p.output))? != p.claimed {
                         return Err("unjustified contextual substitution".into());
+                    }
+                }
+                for (i, (arg, (_, ty))) in args.iter().zip(&f.parameters).enumerate() {
+                    let actual = self.expr(arg, env, Some(ty.name.text))?;
+                    if exact[i]
+                        && actual != ty.name.text
+                        && !matches!(arg,E::Atom(t) if t.kind=="number")
+                        && !matches!(arg,E::Negate(_,x) if matches!(&**x,E::Atom(t) if t.kind=="number"))
+                    {
+                        return Err("generic operand identity mismatch".into());
                     }
                 }
                 Ok(f.result.name.text)

@@ -4666,6 +4666,82 @@ mod aggregate_returns {
     }
 
     #[test]
+    fn contextual_returns_survive_transitive_calls() {
+        let dir = fixture("return-context");
+        build(
+            &dir,
+            &[(
+                "main.mai",
+                "type Span=natural where itself<=100
+            function pass(x:natural)->natural{return x}
+            function via(x:Span)->natural{return pass(x)}
+            function main()->natural{bind sampled to via(50) return pass(10)-pass(5)}",
+            )],
+            5,
+        );
+        for (parameters, ty) in [("", "natural"), ("<Item>", "Item")] {
+            let declarations = format!(
+                "function identity{parameters}(value:{ty})->{ty}{{return value}}
+                function subtract{parameters}(first:{ty},second:{ty})->{ty}{{return first-second}}"
+            );
+            let simple=format!("{declarations} function main()->natural{{bind a to identity(10) bind b to identity(5) return subtract(a,b)}}");
+            let bytes = build(&dir, &[("main.mai", &simple)], 5);
+            // Three native functions, independent of the two identity rows.
+            let end = bytes.len() - 64;
+            let proof = (u32::from_le_bytes(bytes[end + 24..end + 28].try_into().unwrap())
+                as usize)
+                .next_multiple_of(4096);
+            let size =
+                u32::from_le_bytes(bytes[proof + 64..proof + 68].try_into().unwrap()) as usize;
+            let layouts: serde_json::Value =
+                serde_json::from_slice(&bytes[proof + 68..proof + 68 + size]).unwrap();
+            assert_eq!(layouts.as_array().unwrap().len(), 3);
+            let nested=format!("{declarations}
+                function relay{parameters}(x:{ty})->{ty}{{return identity(identity(x))}}
+                function main()->natural{{bind a to relay(70000) bind b to relay(17) return subtract(a,b)}}");
+            build(&dir, &[("main.mai", &nested)], 69983);
+            forge(
+                "check",
+                &simple.replace("subtract(a,b)", "subtract(b,a)"),
+                Some("below zero"),
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_numerical_arrangements() {
+        let dir = fixture("arrangements");
+        for (i, term) in [
+            "(1+2)",
+            "carry(1+2)",
+            "(carry(1)+2)",
+            "carry(carry(3))",
+            "(-(-3))",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for expr in [format!("{term}+amount"), format!("amount+{term}")] {
+                let value = 4 + i;
+                let src=format!("function carry<Element>(v:Element)->Element{{return v}}
+                    function main()->integer{{bind amount:integer to -{value} return carry({expr})}}");
+                build(&dir, &[("main.mai", &src)], 3 - value as i128);
+            }
+        }
+        for src in [
+            "function id<T>(v:T)->T{return v} function main()->integer{return id(id(2+3))-7}",
+            "function id<T>(v:T)->T{return v} function main()->integer{bind amount:integer to -5 bind x to id(id(1+2)+amount) return x}",
+            "type Delta=integer where itself>=-10 && itself<=10 function id<T>(v:T)->T{return v} function main()->integer{bind d:Delta to -5 return id((1+2)+d)}",
+        ]{build(&dir,&[("main.mai",src)],-2);}
+        for expr in ["u+s", "s+u", "id(u)+(1+s)", "(s+1)+id(u)"] {
+            let src=format!("function id<T>(v:T)->T{{return v}} function main()->integer{{bind s:integer to -1 bind u:natural to 1 return id({expr})}}");
+            forge("check", &src, Some("cannot mix numerical families"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cl05_reject_invalid_domains() {
         for (src,why) in [
             ("type Age=natural where itself<=150 function doubleAge(x:Age)->Age{return x*2} function main()->natural{return doubleAge(1)}","counterexample"),

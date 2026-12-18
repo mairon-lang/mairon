@@ -5,6 +5,8 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
+Let Forge infer numerical families across nested arithmetic and generic calls. A typed operand on either side can supply the family for a literal expression. Bounds from different calls stay separate when checking their results.
+
 Use ordinary calls for local pure scalar generic functions. Forge infers type arguments and checks the operations required for each concrete instance. Use the same named type for established arguments sharing a parameter. Numerical literals can adapt to that type. Keep generic modules free of imports, exports, composites, resources and effects for now. Generic bundles and Either declarations support preliminary analysis only.
 
 Public numerical parameters can obtain finite bounds from all verified calls, including ordinary calls across modules. Declare a refinement when the application requires it. Forge checks its full domain. An unrefined parameter without a complete finite calling domain fails verification.

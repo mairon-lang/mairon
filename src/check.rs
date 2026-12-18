@@ -225,6 +225,7 @@ pub fn check<'a>(
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
     let checker = Checker {
         inputs: &numeric.inputs,
+        summaries: &numeric.summaries,
         typed: &typed,
         inferred_returns: numeric.inferred_returns(),
         loops: &numeric.loops,
@@ -278,9 +279,12 @@ pub fn check<'a>(
             state.bind(declaration, value)?;
         }
         if let Some(rows) = rows {
-            state
-                .facts
-                .assume(input_formula(function.contract.name, rows, &variables)?);
+            state.facts.assume(domain_formula(
+                function.contract.name,
+                rows,
+                &variables,
+                None,
+            )?);
         }
         if checker
             .block(&function.contract, &function.body, state)?
@@ -1125,15 +1129,21 @@ impl<'a> Module<'a> {
             .ok_or_else(|| t.error(format!("unknown or unsupported type '{}'", t.text)))
     }
 }
-fn input_formula(
+fn domain_formula(
     site: Token,
     rows: &[Vec<crate::council::interval::Range>],
     names: &[String],
+    result: Option<(&crate::council::semantic::numeric::Returns, &str)>,
 ) -> Result<String, Diagnostic> {
-    let mut formula = String::from("(or");
+    // Admission needs at least one covering row. After admission, every
+    // matching row gives a valid bound, even if the rows overlap.
+    let mut formula = String::from(if result.is_some() { "(and" } else { "(or" });
     for row in rows {
         if names.len() != row.len() || row.is_empty() {
             return Err(site.error("incomplete input domain"));
+        }
+        if result.is_some() {
+            formula.push_str(" (=>");
         }
         formula.push_str(" (and");
         for (r, n) in row.iter().zip(names) {
@@ -1151,12 +1161,23 @@ fn input_formula(
             }
         }
         formula.push(')');
+        if let Some((summaries, symbol)) = result {
+            let r = summaries
+                .get(row)
+                .ok_or_else(|| site.error("incomplete return relation"))?;
+            formula.push_str(&format!(
+                " (<= {} {symbol} {}))",
+                solver::smt_int(r.0),
+                solver::smt_int(r.1)
+            ));
+        }
     }
     formula.push(')');
     Ok(formula)
 }
 
 struct Checker<'a, 'r> {
+    summaries: &'r HashMap<usize, crate::council::semantic::numeric::Returns>,
     inputs: &'r crate::council::semantic::numeric::Inputs,
     typed: &'r typed::TypedProject<'a>,
     inferred_returns: &'r HashMap<usize, native::Bounds>,
@@ -1686,7 +1707,7 @@ help: use a callee whose effects fit the caller's contract",
                         definitions.push_str(&format!("(define-fun {name} () Int {term})\n"));
                         names.push(name);
                     }
-                    let required = input_formula(site, rows, &names)?;
+                    let required = domain_formula(site, rows, &names, None)?;
                     let query = crate::budget::smt(format_args!(
                         "{}{definitions}(assert (not {required}))",
                         state.facts
@@ -1707,7 +1728,17 @@ help: use a callee whose effects fit the caller's contract",
                     }
                 }
                 let inferred = self.inferred_returns.get(&callee.name.offset).copied();
-                Ok(state.fresh(site, callee.result, inferred))
+                let result = state.fresh(site, callee.result, inferred);
+                // Containment was proved above without using the result.
+                // Keep each input product paired with its own postcondition.
+                if let (Value::Num(_, symbol), Some(summaries)) =
+                    (&result, self.summaries.get(&callee.name.offset))
+                {
+                    let rows = &self.inputs[&callee.name.offset];
+                    let formula = domain_formula(site, rows, &actuals, Some((summaries, symbol)))?;
+                    state.facts.assume(formula);
+                }
+                Ok(result)
             }
             TermKind::Compare(comparison, left, right) => {
                 let lhs = self.eval(function, left, state)?;
