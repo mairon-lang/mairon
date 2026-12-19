@@ -2,27 +2,31 @@
 
 In generic numerical calls, a typed operand can determine the family of a nested literal expression in either order. For an `integer` binding `n`, both `identity((1 + 2) + n)` and `identity(n + (1 + 2))` infer `integer`. Already typed `natural` and `integer` operands cannot mix. Verified result bounds can differ across calls to the same function.
 
-For local pure scalar generics, write `function identity<T>(value: T) -> T { return value }` and call `identity(42)`. Type parameters use ordinary identifiers, separated by commas. Generic modules currently require a concrete use of every template and cannot mix in imports, exports, composites or effects. Generic bundle and Either applications have syntax and declaration support only.
+For local pure generics, write `function identity<T>(value: T) -> T { return value }` and call `identity(42)`. Type parameters use ordinary identifiers, separated by commas. Generic modules currently require a concrete use of every template and cannot mix in imports, exports, resources, protected operations or effects.
+
+Write `bundle Pair<A,B> { left: A right: B }` and construct it with `Pair<natural,bool> { left: 42 right: true }`. A function parameter of type `Pair<T,T>` requires two identical type arguments. This includes the names of numerical refinements. Ordinary and generic functions can accept and return nested instances. For `either Choice<T> { Empty Value { item: T } }`, use `Choice<Pair<natural,bool>>.Value` with its payload and the same qualified alternative in a guard.
 
 ```ebnf
 file        = { "import" name | refinement | resource | function | composite } ;
-composite   = "bundle" name fields [ "where" relation { "&&" relation } ]
-            | "either" name "{" alternative { alternative } "}" ;
-fields      = "{" { name ":" name } "}" ;
+parameters  = "<" name { "," name } ">" ;
+application = name [ "<" application { "," application } ">" ] ;
+composite   = "bundle" name [ parameters ] fields [ "where" relation { "&&" relation } ]
+            | "either" name [ parameters ] "{" alternative { alternative } "}" ;
+fields      = "{" { name ":" application } "}" ;
 alternative = name [ fields ] ;
 relation    = field_sum relop field_sum ;
 field_sum   = (* arithmetic using itself.field paths and whole numbers *) ;
-constructor = name "{" "}" | name [ "." name ] "{" name ":" expr { name ":" expr } "}" ;
+constructor = application "." name | application "{" "}" | application [ "." name ] "{" name ":" expr { name ":" expr } "}" ;
 resource    = "linear" "resource" name ;
 refinement  = "type" name "=" ( "natural" | "integer" ) "where" comparison { "&&" comparison } ;
 comparison  = "itself" relop signed_num ;
 signed_num  = [ "-" ] number ;
-function    = [ "export" ] "function" name [ "<" name { "," name } ">" ] "(" [ parameter { "," parameter } ] ")"
+function    = [ "export" ] "function" name [ parameters ] "(" [ parameter { "," parameter } ] ")"
               "->" type_name [ "!" "{" [ name { "," name } ] "}" ]
               block ;
 block       = "{" { statement } [ "break" | "continue" | "return" [ expr ] | "shadow" "{" "return" expr "}" ] "}" ;
-statement   = "bind" name [ ":" scalar_type ] "to" expr
-            | "start" name [ ":" scalar_type ] "at" expr
+statement   = "bind" name [ ":" application ] "to" expr
+            | "start" name [ ":" application ] "at" expr
             | "set" name { "." name } "to" expr | "Disk" "." "close" "(" name ")"
             | conditional | "while" expr block ;
 conditional = "if" expr { "&&" expr } block [ "else" (block | conditional) ]
@@ -35,8 +39,7 @@ unary       = "-" unary | (primary | constructor) { "." name } ;
 primary     = "true" | "false" | number | name | [ name "." ] name "(" [ expr { "," expr } ] ")"
               | "(" expr ")" | ( "show" | "lend" ) name ;
 parameter   = name ":" [ "show" | "lend" ] type_name ;
-type_name   = name | "Unseen" "<" type_name ">" | "UnseenSource" "<" name ">" ;
-scalar_type = "natural" | "integer" | "bool" | name ;
+type_name   = application | "Unseen" "<" type_name ">" | "UnseenSource" "<" name ">" ;
 ```
 
 Binding annotations can name local composites. Use public numbers, Booleans, unit or finite nested composites. Declare one or more alternatives. Write `Light.Red` for a payloadless value. In `x == T.A`, the right side designates the alternative, including when it requires fields. Compare two values of the same declaration for full equality. A returning arm can exclude a variant from a later continuation. In composite functions `else if` and short-circuit `&&` are available in conditionals.

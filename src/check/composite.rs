@@ -1226,6 +1226,35 @@ pub(crate) struct Expansion {
     pub symbols: Symbols,
     pub active: bool,
 }
+pub(crate) fn specialized(p: &parser::Program) -> Result<Expansion> {
+    let imported = crate::council::interface::Imports::new();
+    let ops = lower(p, &imported)?;
+    crate::council::correspondence::check(p, &ops, &imported)
+        .map_err(|why| Diagnostic(0, 1, format!("Council structural replay: {why}").into()))?;
+    Ok(Expansion {
+        symbols: Symbols::new(&ops),
+        ops,
+        active: true,
+    })
+}
+fn lower(p: &parser::Program, imported: &crate::council::interface::Imports) -> Result<Vec<Op>> {
+    let bases = p.types.iter().map(|r| (r.name.text, r.base.text)).collect();
+    Resolve {
+        imported,
+        program: p,
+        types: Map::new(),
+        bases,
+        inactive: Map::new(),
+        out: Tape::default(),
+        fresh: 0,
+        fuel: crate::budget::TOKENS,
+
+        predicates: Map::new(),
+        facts: Context::default(),
+        assumptions: Set::new(),
+    }
+    .resolve()
+}
 pub(crate) fn expand(
     source: &str,
     imported: &crate::council::interface::Imports,
@@ -1297,22 +1326,7 @@ pub(crate) fn expand(
     let mut p = original;
     p.functions.retain(|f| selected.contains(&f.name.offset));
     p.resources.clear();
-    let bases = p.types.iter().map(|r| (r.name.text, r.base.text)).collect();
-    let ops = Resolve {
-        imported,
-        program: &p,
-        types: Map::new(),
-        bases,
-        inactive: Map::new(),
-        out: Tape::default(),
-        fresh: 0,
-        fuel: crate::budget::TOKENS,
-
-        predicates: Map::new(),
-        facts: Context::default(),
-        assumptions: Set::new(),
-    }
-    .resolve()?;
+    let ops = lower(&p, imported)?;
     if mixed && active {
         // Never expose internal flattened signatures or generated names to
         // an ordinary caller. In particular it cannot forge preconditions.

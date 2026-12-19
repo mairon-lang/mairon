@@ -156,7 +156,7 @@ impl Symbols {
                 _ => continue,
             };
             let n = map.len();
-            map.insert(key, format!("@{n}"));
+            map.entry(key).or_insert_with(|| format!("@{n}"));
         }
         Self(map)
     }
@@ -399,13 +399,26 @@ pub(crate) fn materialize<'a>(
     }
     let mut tokens = lexer::lex(source).map_err(|e| e.2.text)?;
     let count = tokens.len();
-    let mut remaining = budget::TOKENS
-        .checked_sub(count)
-        .ok_or("structural syntax capacity exceeded")?;
     for t in &mut tokens {
         t.offset += start;
     }
-    let mut program = parser::parse(tokens, start + source.len()).map_err(|e| e.2.text)?;
+    let program = parser::parse(tokens, start + source.len()).map_err(|e| e.2.text)?;
+    adapt(program, source.len(), count, ops, symbols, start)
+}
+pub(crate) fn adapt<'a>(
+    mut program: parser::Program<'a>,
+    span: usize,
+    count: usize,
+    ops: &'a [Op],
+    symbols: &'a Symbols,
+    start: usize,
+) -> Result<View<'a>> {
+    if span > budget::SOURCE_BYTES || start > budget::SOURCE_BYTES || ops.len() > budget::TOKENS {
+        return Err("structural capacity exceeded".into());
+    }
+    let mut remaining = budget::TOKENS
+        .checked_sub(count)
+        .ok_or("structural syntax capacity exceeded")?;
     program.composites.clear();
     if matches!(ops.first(), Some(Op::DeclarationsOnly)) {
         return Ok(View {
@@ -424,7 +437,7 @@ pub(crate) fn materialize<'a>(
         ops,
         names,
         start,
-        next: source.len(),
+        next: span,
         origin: 0,
         origins: Map::new(),
         remaining: &mut remaining,
@@ -550,6 +563,31 @@ pub(crate) fn materialize<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_keys_never_alias_the_next_private_symbol() {
+        let slot = Op::Slot(7, 0, "natural".into());
+        let local = Op::Input(Term::Local(7), "natural".into());
+        let first = Symbols::new(std::slice::from_ref(&slot));
+        let all = Symbols::new(&[
+            slot.clone(),
+            slot,
+            local.clone(),
+            local,
+            Op::Unit,
+            Op::Unit,
+            Op::Slot(7, 1, "natural".into()),
+        ]);
+        assert_eq!(all.slot(7, 0), first.slot(7, 0));
+        assert_eq!(all.0.len(), 4);
+        assert_eq!(
+            all.0
+                .values()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            4
+        );
+    }
+
     #[test]
     fn structural_limits_are_sticky_and_independent() {
         let mut tape = Tape::default();

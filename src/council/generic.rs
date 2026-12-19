@@ -1,6 +1,6 @@
 //! Validate typed assignments against original declarations without invoking
 //! Forge's type inference, planner or specialization work list.
-use crate::instance::{Concrete, GenericEvidence};
+use crate::instance::{Concrete, ConcreteType, GenericEvidence};
 use crate::{
     budget, lexer,
     parser::{self, Block, Exit, Expression as E, Statement as S},
@@ -8,7 +8,66 @@ use crate::{
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 type Result<T> = std::result::Result<T, String>;
 
-pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
+// Follow the original type tree and the claimed concrete DAG in lockstep.
+// Parameter leaves refer to the current declaration only.
+struct Replay<'a, 'p> {
+    syntax: &'p parser::Templates<'a>,
+    g: &'a GenericEvidence,
+    names: Map<&'a str, usize>,
+    types: &'p Map<usize, &'a str>,
+    used: Set<usize>,
+}
+impl Replay<'_, '_> {
+    fn verify(
+        &mut self,
+        t: lexer::Token,
+        actual: ConcreteType,
+        subst: &Map<&str, ConcreteType>,
+        limit: usize,
+    ) -> Result<()> {
+        let xs = self
+            .syntax
+            .arguments
+            .get(&t.offset)
+            .map_or(&[][..], Vec::as_slice);
+        if let ConcreteType::Composite(i) = actual {
+            if i >= limit {
+                return Err("invalid nominal dependency".into());
+            }
+            self.used.insert(i);
+        }
+        if let Some(&v) = subst.get(t.text) {
+            if xs.is_empty() && actual == v {
+                return Ok(());
+            }
+        } else if let ConcreteType::Composite(i) = actual {
+            let n = &self.g.nominals[i];
+            if self.names.get(t.text) == Some(&n.declaration) && xs.len() == n.arguments.len() {
+                for (&arg, &value) in xs.iter().zip(&n.arguments) {
+                    self.verify(arg, value, subst, limit)?;
+                }
+                return Ok(());
+            }
+        } else if xs.is_empty() && actual.name(self.types, &self.g.nominals)? == t.text {
+            return Ok(());
+        }
+        Err("invalid type substitution".into())
+    }
+    fn contains(&self, t: lexer::Token, p: &str) -> bool {
+        t.text == p
+            || self
+                .syntax
+                .arguments
+                .get(&t.offset)
+                .is_some_and(|args| args.iter().any(|&a| self.contains(a, p)))
+    }
+}
+
+pub(crate) fn check<'a>(
+    g: &'a GenericEvidence,
+    start: usize,
+    ops: &[crate::structural::Op],
+) -> Result<Concrete<'a>> {
     if g.source.len() > budget::SOURCE_BYTES {
         return Err("oversized template".into());
     }
@@ -18,11 +77,7 @@ pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
     }
     let (original, syntax) =
         parser::parse_module(source.clone(), g.source.len(), true).map_err(|e| e.2.text)?;
-    if !original.imports.is_empty()
-        || !original.resources.is_empty()
-        || !original.composites.is_empty()
-        || !syntax.arguments.is_empty()
-    {
+    if !original.imports.is_empty() || !original.resources.is_empty() {
         return Err("unsupported generic evidence".into());
     }
     let concrete = g.instantiate(&original, &syntax, &source, start)?;
@@ -52,6 +107,61 @@ pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
     for (owner, t) in &syntax.uses {
         uses.entry(owner.offset).or_default().push(*t);
     }
+    let mut replay = Replay {
+        syntax: &syntax,
+        g,
+        names: Map::new(),
+        types: &types,
+        used: Set::new(),
+    };
+    for d in &original.composites {
+        if !names.insert(d.name.text) {
+            return Err("duplicate nominal declaration".into());
+        }
+        replay.names.insert(d.name.text, d.name.offset);
+    }
+    let mut identities = Set::new();
+    for (i, n) in g.nominals.iter().enumerate() {
+        let d = n.declaration;
+        let params = syntax.parameters.get(&d).map_or(&[][..], Vec::as_slice);
+        let subst: Map<_, _> = params
+            .iter()
+            .map(|t| t.text)
+            .zip(n.arguments.iter().copied())
+            .collect();
+        let fields = uses.get(&d).map_or(&[][..], Vec::as_slice);
+        if params.len() != n.arguments.len()
+            || subst.len() != params.len()
+            || !identities.insert((d, &n.arguments))
+            || fields.len() != n.types.len()
+            || (params.is_empty() && replay.names.get(n.symbol.as_str()) != Some(&d))
+            || (!params.is_empty() && n.symbol != format!("#T{i}"))
+        {
+            return Err("invalid nominal instance".into());
+        }
+        for &arg in &n.arguments {
+            arg.name(&types, &g.nominals)?;
+            if let ConcreteType::Composite(j) = arg {
+                if j >= i {
+                    return Err("cyclic nominal argument".into());
+                }
+                replay.used.insert(j);
+            }
+        }
+        for (&t, &(site, ty)) in fields.iter().zip(&n.types) {
+            if site != t.offset {
+                return Err("wrong nominal field site".into());
+            }
+            replay.verify(t, ty, &subst, i)?;
+        }
+    }
+    if original
+        .composites
+        .iter()
+        .any(|c| !g.nominals.iter().any(|n| n.declaration == c.name.offset))
+    {
+        return Err("missing composite instance".into());
+    }
     let mut seen = Set::new();
     for f in &original.functions {
         if f.public
@@ -78,7 +188,13 @@ pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
         if params.len() != instance.arguments.len()
             || params.iter().map(|t| t.text).collect::<Set<_>>().len() != params.len()
             || !keys.insert((d, &instance.arguments))
-            || (!params.is_empty() && f.name.text != format!("@{idx}"))
+            || (!params.is_empty()
+                && f.name.text
+                    != if original.composites.is_empty() {
+                        format!("@{idx}")
+                    } else {
+                        format!("#F{idx}")
+                    })
             || (params.is_empty() && src.name.text != f.name.text)
             || (!params.is_empty() && (seen.contains(f.name.text) || src.name.text == "main"))
         {
@@ -86,7 +202,7 @@ pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
         }
         let mut substitutions = Map::new();
         for (p, a) in params.iter().zip(&instance.arguments) {
-            substitutions.insert(p.text, a.name(&types)?);
+            substitutions.insert(p.text, *a);
         }
         let expected = uses.get(&d).map_or(&[][..], Vec::as_slice);
         if expected.len() != instance.types.len()
@@ -100,11 +216,7 @@ pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
                 .types
                 .binary_search_by_key(&t.offset, |p| p.0)
                 .map_err(|_| "missing type site")?;
-            if instance.types[i].1.name(&types)?
-                != substitutions.get(t.text).copied().unwrap_or(t.text)
-            {
-                return Err("invalid type substitution".into());
-            }
+            replay.verify(*t, instance.types[i].1, &substitutions, g.nominals.len())?;
         }
         for &(site, index) in &instance.calls {
             let target = instances.get(index).ok_or("missing instance target")?;
@@ -124,14 +236,30 @@ pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
                 .enumerate()
                 .filter_map(|(i, (_, ty))| (ty.name.text == p.text).then_some(i))
                 .collect();
+            let nested_input = src
+                .parameters
+                .iter()
+                .any(|(_, ty)| ty.name.text != p.text && replay.contains(ty.name, p.text));
+            let nested_output =
+                src.result.name.text != p.text && replay.contains(src.result.name, p.text);
             let output = src.result.name.text == p.text;
+            if nested_input || nested_output {
+                positions.push(Parameter {
+                    inputs,
+                    output,
+                    claimed: claimed.name(&types, &g.nominals)?,
+                    nested: Some(nested_input),
+                });
+                continue;
+            }
             if inputs.is_empty() && !output {
                 return Err("uninferable parameter".into());
             }
             positions.push(Parameter {
                 inputs,
                 output,
-                claimed: claimed.name(&types)?,
+                claimed: claimed.name(&types, &g.nominals)?,
+                nested: None,
             });
         }
         if !params.is_empty() {
@@ -141,7 +269,37 @@ pub(crate) fn check(g: &GenericEvidence, start: usize) -> Result<Concrete<'_>> {
     if covered.len() != defs.len() {
         return Err("missing generic declaration".into());
     }
+    if g.nominals
+        .iter()
+        .enumerate()
+        .any(|(i, n)| !n.arguments.is_empty() && !replay.used.contains(&i))
+    {
+        return Err("unused nominal instance".into());
+    }
+    // Structural correspondence checks each of these sites against the
+    // selected variant and its original field before admission.
+    let mut projections = Map::new();
+    let mut paths = Map::new();
+    for op in ops {
+        match op {
+            crate::structural::Op::Project(site, id) => {
+                projections.insert(*site, *id);
+            }
+            crate::structural::Op::Path(site, ids) => {
+                paths.insert(*site, ids.as_slice());
+            }
+            _ => (),
+        }
+    }
     let mut calls = Calls {
+        start,
+        projections,
+        paths,
+        composites: concrete_program
+            .composites
+            .iter()
+            .map(|d| (d.name.text, d))
+            .collect(),
         result: "unit",
         families: concrete_program
             .types
@@ -176,15 +334,75 @@ struct Parameter<'a> {
     inputs: Vec<usize>,
     output: bool,
     claimed: &'a str,
+    nested: Option<bool>,
 }
 struct Calls<'a, 'p> {
+    start: usize,
+    projections: Map<usize, usize>,
+    paths: Map<usize, &'p [usize]>,
     result: &'a str,
     families: Env<'a>,
+    composites: Map<&'a str, &'p parser::Composite<'a>>,
     functions: Map<&'a str, &'p parser::Function<'a>>,
     strict: Map<&'a str, Vec<Parameter<'a>>>,
     used: Set<&'a str>,
 }
 impl<'a> Calls<'a, '_> {
+    fn field(
+        &self,
+        name: &str,
+        tag: Option<&str>,
+        key: lexer::Token,
+        selected: Option<usize>,
+    ) -> Result<&'a str> {
+        let d = self.composites.get(name).ok_or("unknown composite")?;
+        let mut ty = None;
+        for (k, t) in d.fields.iter().chain(
+            d.variants
+                .iter()
+                .filter(|(v, _)| tag.is_none_or(|s| s == v.text))
+                .flat_map(|(_, fs)| fs),
+        ) {
+            if k.text == key.text
+                && selected.is_none_or(|id| k.offset - self.start == id)
+                && ty.replace(t.text).is_some_and(|prior| prior != t.text)
+            {
+                return Err("ambiguous field".into());
+            }
+        }
+        ty.ok_or("unknown field".into())
+    }
+    fn projected(&self, e: &E<'a>, env: &Env<'a>) -> Result<&'a str> {
+        match e {
+            E::Atom(n) if self.composites.contains_key(n.text) => Ok(n.text),
+            E::Atom(n) => env
+                .get(n.text)
+                .copied()
+                .ok_or("unknown projection root".into()),
+            E::Call(None, f, _) => Ok(self
+                .functions
+                .get(f.text)
+                .ok_or("missing function")?
+                .result
+                .name
+                .text),
+            E::Construct(base, _) => self.projected(base, env),
+            E::Field(base, k) => {
+                if let E::Atom(n) = &**base {
+                    if self.composites.contains_key(n.text) {
+                        return Ok(n.text);
+                    }
+                }
+                self.field(
+                    self.projected(base, env)?,
+                    None,
+                    *k,
+                    self.projections.get(&(k.offset - self.start)).copied(),
+                )
+            }
+            _ => Err("invalid projection".into()),
+        }
+    }
     // Trace an equality class back to independent evidence. In particular a
     // concrete_program generic result cannot justify its own choice of family.
     fn justified(
@@ -200,6 +418,7 @@ impl<'a> Calls<'a, '_> {
         while let Some((e, arithmetic)) = pending.pop() {
             computed |= arithmetic;
             let ty = match e {
+                E::Construct(..) | E::Field(..) => self.projected(e, env)?,
                 E::Atom(t) if t.kind == "number" => {
                     default.get_or_insert("natural");
                     continue;
@@ -221,7 +440,7 @@ impl<'a> Calls<'a, '_> {
                     if let Some(output) = self
                         .strict
                         .get(t.text)
-                        .and_then(|params| params.iter().find(|p| p.output))
+                        .and_then(|params| params.iter().find(|p| p.output && p.nested.is_none()))
                     {
                         for &i in &output.inputs {
                             pending
@@ -252,6 +471,33 @@ impl<'a> Calls<'a, '_> {
     }
     fn expr(&mut self, e: &E<'a>, env: &Env<'a>, expected: Option<&'a str>) -> Result<&'a str> {
         match e {
+            E::Construct(base, fields) => {
+                let name = self.projected(base, env)?;
+                let tag = if let E::Field(_, k) = &**base {
+                    Some(k.text)
+                } else {
+                    None
+                };
+                for (k, x) in fields {
+                    let ty = self.field(name, tag, *k, None)?;
+                    self.expr(x, env, Some(ty))?;
+                }
+                Ok(name)
+            }
+            E::Field(base, k) => {
+                if let E::Atom(n) = &**base {
+                    if self.composites.contains_key(n.text) {
+                        return Ok(n.text);
+                    }
+                }
+                let name = self.expr(base, env, None)?;
+                self.field(
+                    name,
+                    None,
+                    *k,
+                    self.projections.get(&(k.offset - self.start)).copied(),
+                )
+            }
             E::Atom(t) if t.kind == "number" => Ok("natural"),
             E::Atom(t) if t.boolean() => Ok("bool"),
             E::Atom(t) => env
@@ -286,6 +532,14 @@ impl<'a> Calls<'a, '_> {
                     for &i in &p.inputs {
                         exact[i] = true;
                     }
+                    if let Some(from_input) = p.nested {
+                        if from_input || expected == Some(f.result.name.text) {
+                            continue;
+                        }
+                        if p.inputs.is_empty() {
+                            return Err("unjustified nested result".into());
+                        }
+                    }
                     let roots = p.inputs.iter().map(|&i| (&args[i], false)).collect();
                     if self.justified(roots, env, expected.filter(|_| p.output))? != p.claimed {
                         return Err("unjustified contextual substitution".into());
@@ -293,7 +547,7 @@ impl<'a> Calls<'a, '_> {
                 }
                 for (i, (arg, (_, ty))) in args.iter().zip(&f.parameters).enumerate() {
                     let actual = self.expr(arg, env, Some(ty.name.text))?;
-                    if exact[i]
+                    if (exact[i] || self.composites.contains_key(ty.name.text))
                         && actual != ty.name.text
                         && !matches!(arg,E::Atom(t) if t.kind=="number")
                         && !matches!(arg,E::Negate(_,x) if matches!(&**x,E::Atom(t) if t.kind=="number"))
@@ -338,6 +592,20 @@ impl<'a> Calls<'a, '_> {
                     let actual = self.expr(value, &env, annotation.map(|ty| ty.name.text))?;
                     env.insert(name.text, annotation.map_or(actual, |ty| ty.name.text));
                 }
+                S::FieldSet(name, path, value) => {
+                    let mut ty = *env.get(name.text).ok_or("unknown mutable root")?;
+                    let ids = self
+                        .paths
+                        .get(&(name.offset - self.start))
+                        .ok_or("missing field path")?;
+                    if path.len() != ids.len() {
+                        return Err("invalid field path".into());
+                    }
+                    for (k, &id) in path.iter().zip(*ids) {
+                        ty = self.field(ty, None, *k, Some(id))?;
+                    }
+                    self.expr(value, &env, Some(ty))?;
+                }
                 S::Set { value, name } => {
                     self.expr(value, &env, env.get(name.text).copied())?;
                 }
@@ -367,7 +635,7 @@ mod tests {
     fn each_instance_retains_original_sites_and_nominal_arguments() {
         let src="type Age=natural where itself<=150 function id<T>(v:T)->T{bind copy:T to v return copy} function main()->natural{bind age:Age to 35 if id(true){return id(age)} return 0}";
         let g = plan(src);
-        let view = check(&g, 120).unwrap();
+        let view = check(&g, 120, &[]).unwrap();
         let [_, a, b] = &view.program.functions[..] else {
             panic!()
         };
@@ -389,7 +657,7 @@ mod tests {
         assert_eq!(b.result.name.text, "Age");
         assert_eq!(
             g.typed_instances[2].arguments,
-            [crate::instance::Scalar::Refinement(
+            [crate::instance::ConcreteType::Refinement(
                 src.find("Age").unwrap()
             )]
         );
@@ -398,13 +666,13 @@ mod tests {
     #[test]
     fn reject_misdirected_or_incomplete_typed_assignments() {
         let g=plan("function left<T>(x:T)->T{return x} function right<T>(x:T)->T{return x} function main()->natural{return left(1)+right(2)}");
-        check(&g, 0).unwrap();
+        check(&g, 0, &[]).unwrap();
         for mutate in [
             |g: &mut GenericEvidence| g.typed_instances[0].calls.swap(0, 1),
             |g: &mut GenericEvidence| g.typed_instances[0].calls[0].1 = 2,
             |g: &mut GenericEvidence| g.typed_instances[0].calls.clear(),
             |g: &mut GenericEvidence| {
-                g.typed_instances[1].types[0].1 = crate::instance::Scalar::Integer
+                g.typed_instances[1].types[0].1 = crate::instance::ConcreteType::Integer
             },
             |g: &mut GenericEvidence| g.typed_instances[1].types.clear(),
             |g: &mut GenericEvidence| g.typed_instances[1].symbol = "main".into(),
@@ -412,7 +680,35 @@ mod tests {
         ] {
             let mut altered = g.clone();
             mutate(&mut altered);
-            assert!(check(&altered, 0).is_err());
+            assert!(check(&altered, 0, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn nominal_dag_is_exact_and_preserves_field_origins() {
+        let src="type A=natural where itself<=99 type B=natural where itself<=99 bundle P<X,Y>{first:X last:Y} function main()->natural{bind p to P<A,B>{first:1 last:2} bind q to P<B,A>{first:3 last:4} bind r to P<A,B>{first:5 last:6} return p.first}";
+        let g = plan(src);
+        assert_eq!(g.nominals.len(), 2);
+        let view = check(&g, 120, &[]).unwrap();
+        let ds = &view.program.composites;
+        assert_ne!(ds[0].fields[0].0.offset, ds[1].fields[0].0.offset);
+        for d in ds {
+            assert_eq!(
+                view.sites[&(d.fields[0].0.offset - 120)],
+                src.find("first:X").unwrap()
+            );
+        }
+        for mutate in [
+            |g: &mut GenericEvidence| g.nominals[0].types.swap(0, 1),
+            |g: &mut GenericEvidence| g.nominals[1].arguments.swap(0, 1),
+            |g: &mut GenericEvidence| g.nominals[0].arguments[0] = ConcreteType::Composite(0),
+            |g: &mut GenericEvidence| g.nominals[0].declaration = usize::MAX,
+            |g: &mut GenericEvidence| g.nominals[0].types[0].1 = g.nominals[1].types[0].1,
+            |g: &mut GenericEvidence| g.nominals.push(g.nominals[0].clone()),
+        ] {
+            let mut altered = g.clone();
+            mutate(&mut altered);
+            assert!(check(&altered, 0, &[]).is_err());
         }
     }
 
@@ -421,12 +717,15 @@ mod tests {
         let mut evidence = plan(
             "function wrap<T>(x:T)->T{return x} function main()->integer{return wrap(wrap(1+2))}",
         );
-        check(&evidence, 0).unwrap();
+        check(&evidence, 0, &[]).unwrap();
         let inner = &mut evidence.typed_instances[1];
-        inner.arguments[0] = crate::instance::Scalar::Natural;
+        inner.arguments[0] = crate::instance::ConcreteType::Natural;
         for (_, ty) in &mut inner.types {
-            *ty = crate::instance::Scalar::Natural;
+            *ty = crate::instance::ConcreteType::Natural;
         }
-        assert!(check(&evidence, 0).err().unwrap().contains("unjustified"));
+        assert!(check(&evidence, 0, &[])
+            .err()
+            .unwrap()
+            .contains("unjustified"));
     }
 }

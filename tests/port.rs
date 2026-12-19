@@ -4753,6 +4753,81 @@ function main() -> natural {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn concrete_generic_composites() {
+        let dir = fixture("generic-products");
+        let src="type Age=natural where itself<=99 type Count=natural where itself<=99
+            bundle Pair<A,B>{left:A right:B}
+            either Choice<T>{Empty Value{item:T} Failed{code:integer}}
+            bundle Wrap<T>{value:Choice<T> done:unit}
+            function finish()->unit{return}
+            function swap<A,B>(p:Pair<A,B>)->Pair<B,A>{return Pair<B,A>{left:p.right right:p.left}}
+            function choose<T>(x:T)->Wrap<T>{return Wrap<T>{value:Choice<T>.Value{item:x} done:finish()}}
+            function pass<T>(x:T)->T{return x}
+            function read(w:Wrap<Pair<bool,Age>>)->natural{
+                if w.value==Choice<Pair<bool,Age>>.Value{
+                    if w.value.item.left{return w.value.item.right}
+                }
+                return 0
+            }
+            function main()->natural{
+                start p at Pair<Age,bool>{left:40 right:true}
+                bind saved to pass(p)
+                set p.left to 2
+                bind q to pass(Pair<Count,bool>{left:1 right:false})
+                bind delta to Pair<integer,natural>{left:-1 right:0}
+                if delta.left<0{return read(choose(swap(saved)))+p.left}
+                return q.left
+            }";
+        let bytes = build(&dir, &[("main.mai", src)], 42);
+        for (old, new) in [
+            ("nominal_instances_v1", "nominal_instances_v2"),
+            ("#T0", "#T1"),
+            ("\"composite\":0", "\"composite\":1"),
+            ("\"Project\"", "\"Invalid\""),
+            ("Pair<B,A>", "Pair<A,B>"),
+            ("item:T", "item:B"),
+        ] {
+            reject(&dir, &change(&bytes, old, new));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_composite_flow_and_contracts() {
+        let dir = fixture("generic-flow");
+        let src = "bundle Bounds<T>{lo:T hi:T} where itself.lo<=itself.hi
+            bundle Box<T>{value:T}
+            either E<T,U>{First{item:T} Second{item:U}}
+            function low<T>(b:Bounds<T>)->T{return b.lo}
+            function run<T>(b:Box<T>)->Box<T>{return b}
+            function main()->natural{
+                start b at Box<Box<natural>>{value:Box<natural>{value:0}}
+                while b.value.value<3{set b.value.value to b.value.value+1}
+                bind old to run(b)
+                start e at E<natural,bool>.Second{item:true}
+                if e==E<natural,bool>.Second{
+                    if e.item{set e to E<natural,bool>.First{item:old.value.value}}
+                }
+                if e==E<natural,bool>.First{return low(Bounds<natural>{lo:1 hi:3})+e.item}
+                return 0
+            }";
+        build(&dir, &[("main.mai", src)], 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_composite_rejections() {
+        for (src,msg) in [
+            ("bundle Pair<A,B>{a:A b:B} function same<T>(p:Pair<T,T>)->T{return p.a} function main()->natural{return same(Pair<natural,bool>{a:1 b:true})}","conflicting nested"),
+            ("bundle A<T>{item:T} bundle B<T>{item:T} function main()->natural{bind p:A<bool> to B<bool>{item:true} return 0}","nominal"),
+            ("type A=natural where itself<=99 type B=natural where itself<=99 bundle P<T>{v:T} function main()->natural{bind x:P<A> to P<B>{v:1} return x.v}","nominal"),
+            ("bundle A<T>{v:T} function main()->natural{return A<natural>{v:1}.x}","unknown field"),
+            ("either A<T>{Nil Some{v:T}} function main()->natural{bind a to A<natural>.Bad return 0}","unknown alternative"),
+            ("either A<T>{Nil Some{v:T}} function main()->natural{bind a to A<natural>.Nil return a.v}","inactive"),
+            ("bundle A<T>{x:T y:T}where itself.x<=itself.y function main()->natural{return A<natural>{x:5 y:1}.x}","below zero"),
+        ]{forge("check",src,Some(msg));}
+    }
+    #[test]
     fn typed_instances_are_the_only_generic_witness() {
         let dir = fixture("typed-instances");
         let src = "type Age=natural where itself<=150

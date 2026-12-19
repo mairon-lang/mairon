@@ -63,3 +63,21 @@ Proof.
   rewrite E. reflexivity.
 Qed.
 End Contracts.
+
+(* A key carries a module, a declaration and the complete ordered argument
+   list. No property of Rust interning, parser sites or ABI layout is assumed. *)
+Definition key (m d : nat) (xs : list ty) := (m, d, xs).
+Theorem concrete_key_exact : forall m d xs n e ys s r,
+  key m d (map (subst s) xs) = key n e (map (subst r) ys) <->
+  m = n /\ d = e /\ Forall2 (fun x y => subst s x = subst r y) xs ys.
+Proof.
+  intros. assert (E : map (subst s) xs = map (subst r) ys <->
+    Forall2 (fun x y => subst s x = subst r y) xs ys).
+  { split.
+    - revert ys. induction xs; intros ys H; destruct ys; simpl in H;
+        try discriminate; constructor; inversion H; auto.
+    - intro H. induction H; simpl; congruence. }
+  rewrite <- E. unfold key. split.
+  - intro H. inversion H. auto.
+  - intros [-> [-> ->]]. reflexivity.
+Qed.

@@ -1,4 +1,4 @@
-//! Concrete scalar instances. Declaration and use sites refer to the original
+//! Concrete semantic instances. Declaration and use sites refer to the original
 //! module. A call target is an index into the instance table, never a spelling.
 use crate::{
     budget,
@@ -12,20 +12,21 @@ pub(crate) const MAX_SPECIALIZATIONS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Scalar {
+pub(crate) enum ConcreteType {
     Natural,
     Integer,
     Bool,
     Unit,
     Refinement(usize),
+    Composite(usize),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Instance {
     pub declaration: usize,
-    pub arguments: Vec<Scalar>,
-    pub types: Vec<(usize, Scalar)>,
+    pub arguments: Vec<ConcreteType>,
+    pub types: Vec<(usize, ConcreteType)>,
     pub calls: Vec<(usize, usize)>,
     // Private symbol for the existing scalar resolver. Never lexed or used
     // as a substitution key. Council checks it against the instance index.
@@ -36,6 +37,12 @@ pub(crate) struct Instance {
 #[serde(deny_unknown_fields)]
 pub(crate) struct GenericEvidence {
     pub source: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "nominal_instances_v1"
+    )]
+    pub nominals: Vec<Instance>,
     #[serde(rename = "typed_instances_v1")]
     pub typed_instances: Vec<Instance>,
 }
@@ -47,13 +54,18 @@ pub(crate) struct Concrete<'a> {
     pub span: usize,
 }
 
-impl Scalar {
-    pub fn name<'a>(self, types: &Map<usize, &'a str>) -> Result<&'a str> {
+impl ConcreteType {
+    pub fn name<'a>(
+        self,
+        types: &Map<usize, &'a str>,
+        nominals: &'a [Instance],
+    ) -> Result<&'a str> {
         Ok(match self {
             Self::Natural => "natural",
             Self::Integer => "integer",
             Self::Unit => "unit",
             Self::Bool => "bool",
+            Self::Composite(i) => &nominals.get(i).ok_or("unknown composite identity")?.symbol,
             Self::Refinement(id) => *types.get(&id).ok_or("unknown refinement identity")?,
         })
     }
@@ -80,7 +92,9 @@ impl GenericEvidence {
         let mut cursor = 0;
         // Charge original syntax and concrete expansion separately. A routine
         // instantiated once should not pay twice for the same body.
-        let mut cost = tokens.len() - syntax.function_tokens.values().sum::<usize>();
+        let mut cost = tokens.len()
+            - syntax.composite_tokens.values().sum::<usize>()
+            - syntax.function_tokens.values().sum::<usize>();
         let mut types = Map::new();
         for r in &original.types {
             types.insert(r.name.offset, r.name.text);
@@ -95,21 +109,38 @@ impl GenericEvidence {
             }
             program.types.push(r);
         }
-        let defs: Map<_, _> = original
+        let functions: Map<_, _> = original
             .functions
             .iter()
             .map(|f| (f.name.offset, f))
             .collect();
+        let composites: Map<_, _> = original
+            .composites
+            .iter()
+            .map(|d| (d.name.offset, d))
+            .collect();
         let mut count = 0;
-        for inst in &self.typed_instances {
-            let src = *defs
-                .get(&inst.declaration)
-                .ok_or("missing instance declaration")?;
+        for (nominal, inst) in self
+            .nominals
+            .iter()
+            .map(|i| (true, i))
+            .chain(self.typed_instances.iter().map(|i| (false, i)))
+        {
             if !inst.arguments.is_empty() {
                 count += 1;
             }
             let first = tokens.partition_point(|t| t.offset < inst.declaration);
-            let part = &tokens[first..first + syntax.function_tokens[&inst.declaration]];
+            let sizes = if nominal {
+                &syntax.composite_tokens
+            } else {
+                &syntax.function_tokens
+            };
+            let size = *sizes
+                .get(&inst.declaration)
+                .ok_or("missing instance declaration")?;
+            let part = tokens
+                .get(first..first + size)
+                .ok_or("invalid instance span")?;
             let mut offsets = Map::new();
             for t in part {
                 cost += 1;
@@ -120,15 +151,41 @@ impl GenericEvidence {
                 offsets.insert(t.offset, start + cursor);
                 cursor += 1;
             }
-            let mut f = src.clone();
+
             let mut binding = Binding {
                 offsets,
                 instances: &self.typed_instances,
+                nominals: &self.nominals,
                 types: &types,
                 inst,
                 used_types: 0,
                 used_calls: 0,
             };
+            if nominal {
+                let mut d = (*composites[&inst.declaration]).clone();
+                binding.site(&mut d.name)?;
+                d.name.text = &inst.symbol;
+                for (tag, _) in &mut d.variants {
+                    binding.site(tag)?;
+                }
+                for (name, ty) in d
+                    .fields
+                    .iter_mut()
+                    .chain(d.variants.iter_mut().flat_map(|(_, fs)| fs))
+                {
+                    binding.site(name)?;
+                    binding.type_token(ty)?;
+                }
+                if let Some(e) = &mut d.contract {
+                    binding.expr(e)?;
+                }
+                if !inst.calls.is_empty() || binding.used_types != inst.types.len() {
+                    return Err("invalid composite assignments".into());
+                }
+                program.composites.push(d);
+                continue;
+            }
+            let mut f = (*functions[&inst.declaration]).clone();
             binding.site(&mut f.name)?;
             f.name.text = &inst.symbol;
             for (p, ty) in &mut f.parameters {
@@ -154,6 +211,7 @@ impl GenericEvidence {
 struct Binding<'a, 'b> {
     offsets: Map<usize, usize>,
     instances: &'a [Instance],
+    nominals: &'a [Instance],
     types: &'b Map<usize, &'a str>,
     inst: &'a Instance,
     used_types: usize,
@@ -171,18 +229,41 @@ impl<'a> Binding<'a, '_> {
         if ty.inner.is_some() || ty.borrow.is_some() {
             return Err("unsupported instance type".into());
         }
+        self.type_token(&mut ty.name)
+    }
+    fn type_token(&mut self, ty: &mut Token<'a>) -> Result<()> {
         let i = self
             .inst
             .types
-            .binary_search_by_key(&ty.name.offset, |p| p.0)
+            .binary_search_by_key(&ty.offset, |p| p.0)
             .map_err(|_| "missing concrete type")?;
         self.used_types += 1;
-        ty.name.text = self.inst.types[i].1.name(self.types)?;
-        self.site(&mut ty.name)
+        ty.text = self.inst.types[i].1.name(self.types, self.nominals)?;
+        self.site(ty)
     }
     fn expr(&mut self, e: &mut E<'a>) -> Result<()> {
         match e {
+            E::Atom(t)
+                if self
+                    .inst
+                    .types
+                    .binary_search_by_key(&t.offset, |p| p.0)
+                    .is_ok() =>
+            {
+                self.type_token(t)?
+            }
             E::Atom(t) => self.site(t)?,
+            E::Field(base, k) => {
+                self.expr(base)?;
+                self.site(k)?;
+            }
+            E::Construct(base, fields) => {
+                self.expr(base)?;
+                for (k, x) in fields {
+                    self.site(k)?;
+                    self.expr(x)?;
+                }
+            }
             E::Negate(op, x) => {
                 self.site(op)?;
                 self.expr(x)?;
@@ -250,6 +331,13 @@ impl<'a> Binding<'a, '_> {
                     self.site(name)?;
                     if let Some(ty) = annotation {
                         self.ty(ty)?;
+                    }
+                    self.expr(value)?;
+                }
+                S::FieldSet(name, path, value) => {
+                    self.site(name)?;
+                    for k in path {
+                        self.site(k)?;
                     }
                     self.expr(value)?;
                 }

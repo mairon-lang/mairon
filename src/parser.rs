@@ -165,7 +165,7 @@ pub enum Expression<'a> {
     Binary(Token<'a>, Box<Expression<'a>>, Box<Expression<'a>>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Composite<'a> {
     pub name: Token<'a>,
     pub fields: Vec<(Token<'a>, Token<'a>)>,
@@ -189,6 +189,7 @@ pub struct Program<'a> {
 /// parameters. Keys are project-relative source sites, including nested uses.
 #[derive(Default, Debug)]
 pub(crate) struct Templates<'a> {
+    pub composite_tokens: std::collections::BTreeMap<usize, usize>,
     pub function_tokens: std::collections::BTreeMap<usize, usize>,
     pub parameters: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
     pub arguments: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
@@ -310,7 +311,9 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn composite(&mut self, sum: bool) -> Result<Composite<'a>, Diagnostic> {
+        let before = self.tokens.len();
         let name = self.declaration()?;
+
         let mut decl = Composite {
             name,
             fields: vec![],
@@ -338,6 +341,10 @@ impl<'a> Parser<'a, '_> {
                 decl.contract = Some(self.expression(0, 0)?);
                 self.predicate = false;
             }
+        }
+        if let Some(s) = &mut self.templates {
+            s.composite_tokens
+                .insert(name.offset, before - self.tokens.len());
         }
         Ok(decl)
     }

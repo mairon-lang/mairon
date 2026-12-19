@@ -1,7 +1,7 @@
 //! Bind typed uses and call edges by original site, independently of storage.
 use super::*;
 use crate::{
-    instance::{GenericEvidence, Instance, Scalar},
+    instance::{ConcreteType, GenericEvidence, Instance},
     lexer,
     parser::{self, Block, Exit, Expression as E, Statement as S},
 };
@@ -45,6 +45,12 @@ struct Planner<'a, 'p> {
     owner: usize,
     args: Vec<Id>,
     result: Id,
+    // Only inference hints. The structural checker establishes facts at
+    // projections and Council checks the exact selected field declaration.
+    tags: Map<Vec<&'a str>, Token<'a>>,
+    results: Map<Site, Id>,
+    nominal_keys: Map<Id, usize>,
+    nominals: Vec<Instance>,
 }
 
 impl<'a> Planner<'a, '_> {
@@ -61,6 +67,9 @@ impl<'a> Planner<'a, '_> {
             Type::Builtin(n, None) if matches!(*n, "unit" | "bool" | "natural" | "integer") => {
                 Ok(n.to_string())
             }
+            Type::Named(d, _) if self.table.fields.contains_key(d) => {
+                Ok(format!("composite at {d}"))
+            }
             Type::Named(d, xs) if xs.is_empty() => self
                 .p
                 .types
@@ -71,13 +80,63 @@ impl<'a> Planner<'a, '_> {
             _ => Err(site.error("unsupported protected or structural generic argument")),
         }
     }
-    fn scalar(&self, id: Id, site: Token) -> Result<Scalar> {
+    fn concrete_type(&mut self, id: Id, site: Token) -> Result<ConcreteType> {
+        self.record(id, site, 0)
+    }
+    fn record(&mut self, id: Id, site: Token, depth: usize) -> Result<ConcreteType> {
+        if depth >= 64 {
+            return Err(capacity(site));
+        }
+        if let Some(&i) = self.nominal_keys.get(&id) {
+            return Ok(ConcreteType::Composite(i));
+        }
+        if let Type::Named(d, xs) = &self.table.nodes[id.0] {
+            let d = *d;
+            if self.table.fields.contains_key(&d) {
+                let xs = xs.clone();
+                let decl = self
+                    .p
+                    .composites
+                    .iter()
+                    .find(|c| c.name.offset == d)
+                    .unwrap();
+                self.table
+                    .charge(site, self.s.composite_tokens[&d] + xs.len())?;
+                let arguments = xs
+                    .iter()
+                    .map(|&x| self.record(x, site, depth + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut types = vec![];
+                for &(_, t) in self.s.uses.iter().filter(|(owner, _)| owner.offset == d) {
+                    let field = self.table.apply(t, self.table.uses[&t.offset], d, &xs, 0)?;
+                    types.push((t.offset, self.record(field, t, depth + 1)?));
+                }
+                let i = self.nominals.len();
+                if i >= crate::instance::MAX_SPECIALIZATIONS {
+                    return Err(capacity(site));
+                }
+                let symbol = if xs.is_empty() {
+                    decl.name.text.to_owned()
+                } else {
+                    format!("#T{i}")
+                };
+                self.nominals.push(Instance {
+                    declaration: d,
+                    arguments,
+                    types,
+                    calls: vec![],
+                    symbol,
+                });
+                self.nominal_keys.insert(id, i);
+                return Ok(ConcreteType::Composite(i));
+            }
+        }
         Ok(match &self.table.nodes[id.0] {
-            Type::Builtin("natural", None) => Scalar::Natural,
-            Type::Builtin("integer", None) => Scalar::Integer,
-            Type::Builtin("bool", None) => Scalar::Bool,
-            Type::Builtin("unit", None) => Scalar::Unit,
-            Type::Named(d, xs) if xs.is_empty() => Scalar::Refinement(*d),
+            Type::Builtin("natural", None) => ConcreteType::Natural,
+            Type::Builtin("integer", None) => ConcreteType::Integer,
+            Type::Builtin("bool", None) => ConcreteType::Bool,
+            Type::Builtin("unit", None) => ConcreteType::Unit,
+            Type::Named(d, xs) if xs.is_empty() => ConcreteType::Refinement(*d),
             _ => return Err(site.error("unsupported protected or structural generic argument")),
         })
     }
@@ -139,9 +198,106 @@ impl<'a> Planner<'a, '_> {
         })
     }
 
+    fn path(e: &E<'a>) -> Option<Vec<&'a str>> {
+        match e {
+            E::Atom(n) => Some(vec![n.text]),
+            E::Field(x, k) => {
+                let mut p = Self::path(x)?;
+                p.push(k.text);
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+    fn guard(&mut self, e: &E<'a>, truth: bool) {
+        if let E::Binary(op, x, y) = e {
+            if op.text == "&&" && truth {
+                self.guard(x, true);
+                self.guard(y, true);
+            }
+            if op.text == if truth { "==" } else { "!=" } {
+                if let (Some(path), E::Field(_, tag)) = (Self::path(x), &**y) {
+                    self.tags.insert(path, *tag);
+                }
+            }
+        }
+    }
+    fn remember(&mut self, path: Vec<&'a str>, value: &E<'a>) {
+        let snapshot = Self::path(value).and_then(|p| self.tags.get(&p).copied());
+        self.tags.retain(|p, _| !p.starts_with(&path));
+        if let E::Construct(base, _) = value {
+            if let E::Field(_, tag) = &**base {
+                self.tags.insert(path, *tag);
+            }
+        } else if let Some(tag) = snapshot {
+            self.tags.insert(path, tag);
+        }
+    }
+    fn constructor(&mut self, e: &E<'a>) -> Result<Option<Id>> {
+        let E::Atom(n) = e else { return Ok(None) };
+        if self.table.uses.contains_key(&n.offset) {
+            return self.concrete(*n).map(Some);
+        }
+        let Some(d) = self.p.composites.iter().find(|d| d.name.text == n.text) else {
+            return Ok(None);
+        };
+        if self.table.arity[&d.name.offset] != 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.table.intern(Type::Named(d.name.offset, vec![]))))
+    }
+    fn field(&mut self, id: Id, tag: Option<Token>, k: Token) -> Result<Id> {
+        let Type::Named(owner, args) = self.table.nodes[id.0].clone() else {
+            return Err(k.error("expected a composite"));
+        };
+        let d = self
+            .p
+            .composites
+            .iter()
+            .find(|d| d.name.offset == owner)
+            .ok_or_else(|| k.error("unknown composite"))?;
+        let mut found = None;
+        for (n, t) in d.fields.iter().chain(
+            d.variants
+                .iter()
+                .filter(|(v, _)| tag.is_none_or(|t| t.text == v.text))
+                .flat_map(|(_, fs)| fs),
+        ) {
+            if n.text == k.text {
+                let ty = self
+                    .table
+                    .apply(k, self.table.uses[&t.offset], owner, &args, 0)?;
+                if found.replace(ty).is_some_and(|prev| prev != ty) {
+                    return Err(k.error("ambiguous alternative field type"));
+                }
+            }
+        }
+        found.ok_or_else(|| k.error("unknown field"))
+    }
+    fn unify(&mut self, site: Token, formal: Id, actual: Id, hints: &mut [Hint]) -> Result<()> {
+        self.table.charge(site, 1)?;
+        match (&self.table.nodes[formal.0], &self.table.nodes[actual.0]) {
+            (Type::Variable(Parameter::Type { index, .. }), _) => {
+                let h = &mut hints[*index];
+                if h.fixed.replace(actual).is_some_and(|old| old != actual) {
+                    return Err(site.error("conflicting nested type arguments"));
+                }
+            }
+            (Type::Named(d, x), Type::Named(e, y)) if d == e && x.len() == y.len() => {
+                for (a, b) in x.clone().into_iter().zip(y.clone()) {
+                    self.unify(site, a, b, hints)?;
+                }
+            }
+            _ if formal == actual => (),
+            _ => return Err(site.error("nominal type argument mismatch")),
+        }
+        Ok(())
+    }
     fn hint(&mut self, e: &E<'a>, env: &Locals<'a>) -> Result<Hint> {
         let boolean = self.table.intern(Type::Builtin("bool", None));
+        self.table.charge(e.site(), 1)?;
         Ok(match e {
+            E::Field(..) | E::Construct(..) => Hint::known(self.expr(e, env, None)?),
             E::Atom(t) if t.kind == "number" => Hint {
                 numeric: true,
                 ..Hint::default()
@@ -170,6 +326,14 @@ impl<'a> Planner<'a, '_> {
                     .ok_or_else(|| t.error("unknown function in generic inference"))?;
                 let f = &self.p.functions[i];
                 let result = self.table.uses[&f.result.name.offset];
+                if matches!(&self.table.nodes[result.0],Type::Named(_,xs) if !xs.is_empty())
+                    || (matches!(self.table.nodes[result.0], Type::Variable(_))
+                        && f.parameters
+                            .iter()
+                            .any(|(_, ty)| self.s.arguments.contains_key(&ty.name.offset)))
+                {
+                    return self.expr(e, env, None).map(Hint::known);
+                }
                 if matches!(self.table.nodes[result.0], Type::Variable(_)) {
                     let mut h = Hint::default();
                     for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
@@ -190,7 +354,30 @@ impl<'a> Planner<'a, '_> {
         let boolean = self.table.intern(Type::Builtin("bool", None));
         let natural = self.table.intern(Type::Builtin("natural", None));
         let integer = self.table.intern(Type::Builtin("integer", None));
+        self.table.charge(e.site(), 1)?;
         match e {
+            E::Field(base, k) => {
+                if let Some(id) = self.constructor(base)? {
+                    return Ok(id);
+                }
+                let id = self.expr(base, env, None)?;
+                let tag = Self::path(base).and_then(|p| self.tags.get(&p).copied());
+                self.field(id, tag, *k)
+            }
+            E::Construct(base, fields) => {
+                let (root, tag) = match &**base {
+                    E::Field(x, k) => (&**x, Some(*k)),
+                    other => (other, None),
+                };
+                let id = self
+                    .constructor(root)?
+                    .ok_or_else(|| root.site().error("unknown constructor"))?;
+                for (k, x) in fields {
+                    let ty = self.field(id, tag, *k)?;
+                    self.expr(x, env, Some(ty))?;
+                }
+                Ok(id)
+            }
             E::Atom(t) if t.boolean() => Ok(boolean),
             E::Atom(t) if t.kind == "number" => Ok(expected.unwrap_or(natural)),
             E::Atom(t) => env
@@ -203,11 +390,20 @@ impl<'a> Planner<'a, '_> {
             }
             E::Binary(op, x, y) => {
                 let left = self.hint(x, env)?;
+                let saved = self.tags.clone();
+                if op.text == "&&" {
+                    self.guard(x, true);
+                }
                 let right = self.hint(y, env)?;
                 let h = self.operands(*op, left, right)?;
                 let hint = self.choose(h, expected.filter(|_| !op.comparison()));
+                self.tags.clone_from(&saved);
                 let a = self.expr(x, env, hint)?;
+                if op.text == "&&" {
+                    self.guard(x, true);
+                }
                 let b = self.expr(y, env, hint)?;
+                self.tags = saved;
                 if self.family(a) != self.family(b) {
                     return Err(op.error("incompatible operand families"));
                 }
@@ -223,6 +419,9 @@ impl<'a> Planner<'a, '_> {
                     .get(t.text)
                     .ok_or_else(|| t.error("unknown function in generic inference"))?;
                 let f = &self.p.functions[i];
+                if let Some(&result) = self.results.get(&t.offset) {
+                    return Ok(result);
+                }
                 let owner = f.name.offset;
                 if f.parameters.len() != xs.len() {
                     return Err(t.error("wrong argument count"));
@@ -248,6 +447,9 @@ impl<'a> Planner<'a, '_> {
                             }
                         }
                         hints[index] = hints[index].combine(h);
+                    } else if self.s.arguments.contains_key(&ty.name.offset) {
+                        let actual = self.expr(x, env, None)?;
+                        self.unify(*t, formal, actual, &mut hints)?;
                     }
                 }
                 let result = self.table.uses[&f.result.name.offset];
@@ -255,6 +457,11 @@ impl<'a> Planner<'a, '_> {
                     Type::Variable(Parameter::Type { index, .. }) => Some(index),
                     _ => None,
                 };
+                if let Some(id) =
+                    expected.filter(|_| self.s.arguments.contains_key(&f.result.name.offset))
+                {
+                    self.unify(*t, result, id, &mut hints)?;
+                }
                 let args = hints
                     .into_iter()
                     .enumerate()
@@ -280,7 +487,12 @@ impl<'a> Planner<'a, '_> {
                             return Err(t.error("generic operand identity mismatch"));
                         }
                     } else {
-                        self.expr(x, env, Some(formal))?;
+                        let ty = if arity == 0 {
+                            formal
+                        } else {
+                            self.table.apply(*t, formal, owner, &args, 0)?
+                        };
+                        self.expr(x, env, Some(ty))?;
                     }
                 }
 
@@ -293,14 +505,12 @@ impl<'a> Planner<'a, '_> {
                 };
                 let target = self.request(i, args)?;
                 self.calls.insert(t.offset, target);
+                self.results.insert(t.offset, ret);
                 Ok(ret)
             }
-            E::Call(_, t, _) | E::Borrow(t, _) | E::Acquire(t, _) | E::Field(_, t) => {
+            E::Call(_, t, _) | E::Borrow(t, _) | E::Acquire(t, _) => {
                 Err(t.error("unsupported operation during generic inference"))
             }
-            E::Construct(..) => Err(self.p.functions[0]
-                .name
-                .error("generic construction requires structural specialization")),
         }
     }
     fn exit(&mut self, end: &Exit<'a>, env: &Locals<'a>) -> Result<()> {
@@ -318,8 +528,13 @@ impl<'a> Planner<'a, '_> {
             _ => {}
         }
         if let Some(arms) = end.arms() {
-            for arm in arms {
-                self.block(arm, env.clone())?
+            let saved = self.tags.clone();
+            for (i, arm) in arms.into_iter().enumerate() {
+                if let Exit::When { condition, .. } = end {
+                    self.guard(condition, i == 0);
+                }
+                self.block(arm, env.clone())?;
+                self.tags.clone_from(&saved);
             }
         }
         Ok(())
@@ -335,10 +550,12 @@ impl<'a> Planner<'a, '_> {
                 } => {
                     let hint = annotation.map(|t| self.concrete(t.name)).transpose()?;
                     let actual = self.expr(value, &env, hint)?;
+                    self.remember(vec![name.text], value);
                     env.insert(name.text, hint.unwrap_or(actual));
                 }
                 S::Set { name, value } => {
                     self.expr(value, &env, env.get(name.text).copied())?;
+                    self.remember(vec![name.text], value);
                 }
                 S::Branch { branch, .. } => self.exit(branch, &env)?,
                 S::While {
@@ -346,11 +563,22 @@ impl<'a> Planner<'a, '_> {
                 } => {
                     let b = self.table.intern(Type::Builtin("bool", None));
                     self.expr(condition, &env, Some(b))?;
+                    let saved = self.tags.clone();
+                    self.guard(condition, true);
                     self.block(body, env.clone())?;
+                    self.tags = saved;
                 }
-                S::FieldSet(t, ..) | S::Close(t, _) => {
-                    return Err(t.error("unsupported generic mutation"))
+                S::FieldSet(t, path, value) => {
+                    let mut id = *env.get(t.text).ok_or_else(|| t.error("unknown binding"))?;
+                    let mut keys = vec![t.text];
+                    for k in path {
+                        id = self.field(id, self.tags.get(&keys).copied(), *k)?;
+                        keys.push(k.text);
+                    }
+                    self.expr(value, &env, Some(id))?;
+                    self.remember(keys, value);
                 }
+                S::Close(t, _) => return Err(t.error("unsupported generic mutation")),
             }
         }
         self.exit(&b.exit, &env)
@@ -367,13 +595,10 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
     }
     let (p, s) = parser::parse_module(tokens.clone(), source.len(), true)?;
     let mut table = resolve(&p, &s)?;
-    if !p.composites.is_empty()
-        || !p.resources.is_empty()
-        || !p.imports.is_empty()
-        || !s.arguments.is_empty()
-    {
-        return Err(tokens[0]
-            .error("generic specialization currently requires a local public scalar module"));
+    if !p.resources.is_empty() || !p.imports.is_empty() {
+        return Err(
+            tokens[0].error("generic specialization currently requires a local public module")
+        );
     }
     let mut work = vec![];
     for (i, f) in p.functions.iter().enumerate() {
@@ -413,10 +638,21 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         owner: 0,
         args: vec![],
         result,
+        tags: Map::new(),
+        results: Map::new(),
+        nominal_keys: Map::new(),
+        nominals: vec![],
     };
+    for c in &p.composites {
+        if !s.parameters.contains_key(&c.name.offset) {
+            let id = plan.table.intern(Type::Named(c.name.offset, vec![]));
+            plan.concrete_type(id, c.name)?;
+        }
+    }
     let mut evidence = GenericEvidence {
         source: lexer::public_spelling(source)?,
         typed_instances: vec![],
+        nominals: vec![],
     };
     let mut cursor = 0;
     while let Some((i, args)) = plan.work.get(cursor).cloned() {
@@ -428,18 +664,24 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         let symbol = if args.is_empty() {
             f.name.text.to_owned()
         } else {
-            format!("@{}", cursor - 1)
+            if p.composites.is_empty() {
+                format!("@{}", cursor - 1)
+            } else {
+                format!("#F{}", cursor - 1)
+            }
         };
         let arguments = args
             .iter()
-            .map(|&id| plan.scalar(id, f.name))
+            .map(|&id| plan.concrete_type(id, f.name))
             .collect::<Result<Vec<_>>>()?;
+        plan.tags.clear();
+        plan.results.clear();
         plan.owner = d;
         plan.args = args;
         let mut types = vec![];
         for &(_, t) in s.uses.iter().filter(|(owner, _)| owner.offset == d) {
             let id = plan.concrete(t)?;
-            types.push((t.offset, plan.scalar(id, t)?));
+            types.push((t.offset, plan.concrete_type(id, t)?));
         }
         types.sort_unstable();
         let mut env = Locals::new();
@@ -467,5 +709,13 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
                 .error("cannot establish generic body requirements without a concrete instance"));
         }
     }
+    for d in &p.composites {
+        if !plan.nominals.iter().any(|n| n.declaration == d.name.offset) {
+            return Err(d.name.error(
+                "cannot establish generic composite requirements without a concrete instance",
+            ));
+        }
+    }
+    evidence.nominals = plan.nominals;
     Ok(Some(evidence))
 }

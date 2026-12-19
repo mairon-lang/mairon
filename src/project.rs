@@ -190,6 +190,18 @@ impl Source {
             let (original, syntax) = parser::parse_module(tokens.clone(), self.text.len(), true)
                 .map_err(|e| render(&self.path.to_string_lossy(), &self.text, e))?;
             let mut concrete = g.instantiate(&original, &syntax, &tokens, self.start)?;
+            if let Some(e) = &self.expansion {
+                let view = crate::structural::adapt(
+                    concrete.program,
+                    concrete.span,
+                    concrete.cost,
+                    &e.ops,
+                    &e.symbols,
+                    self.start,
+                )?;
+                concrete.program = view.program;
+                concrete.cost = view.cost;
+            }
             *remaining = remaining
                 .checked_sub(concrete.cost)
                 .ok_or("project instance budget exhausted")?;
@@ -276,7 +288,24 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
         source.generic = check::typed::generics::specialize(&source.text)
             .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
         if let Some(g) = &source.generic {
-            source.origins = crate::council::generic::check(g, 0)?.sites;
+            let input = lexer::lex(&source.text).map_err(|e| source.render(e))?;
+            let (original, syntax) = parser::parse_module(input.clone(), source.text.len(), true)
+                .map_err(|e| source.render(e))?;
+            let concrete = g.instantiate(&original, &syntax, &input, 0)?;
+            source.origins = concrete.sites;
+            if !concrete.program.composites.is_empty() {
+                source.expansion = Some(
+                    check::composite::specialized(&concrete.program)
+                        .map_err(|e| source.render(e))?,
+                );
+            }
+        }
+        if let Some(g) = source
+            .generic
+            .as_ref()
+            .filter(|_| source.expansion.is_none())
+        {
+            crate::council::generic::check(g, 0, &[])?;
         }
         let mut aliases = HashMap::new();
         let mut discovered = Vec::new();
@@ -343,12 +372,27 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
             work = work
                 .checked_sub(e.ops.len())
                 .ok_or("structural operation capacity exceeded")?;
-            let view = crate::structural::materialize(&s.text, &e.ops, &e.symbols, base)?;
+            let (view, span) = if let Some(g) = &s.generic {
+                let c = crate::council::generic::check(g, base, &e.ops)?;
+                (
+                    crate::structural::adapt(c.program, c.span, c.cost, &e.ops, &e.symbols, base)?,
+                    c.span,
+                )
+            } else {
+                (
+                    crate::structural::materialize(&s.text, &e.ops, &e.symbols, base)?,
+                    s.text.len(),
+                )
+            };
             remaining = remaining
                 .checked_sub(view.cost)
                 .ok_or("structural project budget exhausted")?;
-            s.origins = view.origins;
-            s.text.len() + s.origins.len()
+            let len = span + view.origins.len();
+            for (key, value) in view.origins {
+                let original = s.origins.get(&value).copied().unwrap_or(value);
+                s.origins.insert(key, original);
+            }
+            len
         } else {
             s.parse_counted(&mut remaining)?;
             s.text.len().max(s.origins.len())
@@ -371,6 +415,7 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
             let nominal = source
                 .expansion
                 .as_ref()
+                .filter(|_| source.generic.is_none())
                 .map(|_| lexer::public_spelling(&source.text))
                 .transpose()
                 .map_err(|e| e.2.text)?;

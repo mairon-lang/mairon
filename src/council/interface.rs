@@ -45,7 +45,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
                 .checked_sub(ops.len())
                 .ok_or("structural operation capacity exceeded")?;
         }
-        if m.nominal.is_some() != m.structural_v1.is_some()
+        if m.generic.is_none() && m.nominal.is_some() != m.structural_v1.is_some()
             || (m.nominal.is_some() && !m.scalar.is_empty())
         {
             return Err("invalid structural representation".into());
@@ -72,7 +72,18 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
             return Err("invalid module discovery order or overlapping declarations".into());
         }
         let (p, span, cost) = if let Some(g) = &m.generic {
-            let concrete = super::generic::check(g, m.start)?;
+            let concrete = super::generic::check(
+                g,
+                if m.structural_v1.is_some() {
+                    0
+                } else {
+                    m.start
+                },
+                m.structural_v1.as_deref().unwrap_or_default(),
+            )?;
+            if m.structural_v1.is_some() == concrete.program.composites.is_empty() {
+                return Err("missing or extraneous generic structure".into());
+            }
             (concrete.program, concrete.span, concrete.cost)
         } else if let Some(source) = &m.nominal {
             if source.len() > budget::SOURCE_BYTES {
@@ -116,7 +127,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
             .checked_sub(cost)
             .ok_or("composite project token budget exceeded")?;
         let mut declared = HashSet::new();
-        if (m.nominal.is_none() && !p.composites.is_empty())
+        if (m.structural_v1.is_none() && !p.composites.is_empty())
             || p.functions.iter().any(|f| !declared.insert(f.name.text))
         {
             return Err("invalid scalar function identities".into());
@@ -148,7 +159,9 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
         .map(|m| crate::structural::Symbols::new(m.structural_v1.as_deref().unwrap_or_default()))
         .collect();
     for (i, (m, edges)) in modules.iter().zip(&graph).enumerate() {
-        let Some(original) = &m.nominal else { continue };
+        if m.structural_v1.is_none() {
+            continue;
+        }
         let mut visible = Imports::new();
         for (alias, &target) in edges {
             let p = &programs[target];
@@ -180,6 +193,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
             let p = &mut programs[i];
             let nominal: HashSet<_> = p.composites.iter().map(|d| d.name.text).collect();
             let mut in_function = false;
+            let original = m.nominal.as_ref().ok_or("inactive generic structure")?;
             for t in lexer::lex(original).map_err(|e| e.2.text)? {
                 if t.kind == "keyword" {
                     match t.text {
@@ -197,12 +211,24 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
         } else {
             super::correspondence::check(&programs[i], ops, &visible)?;
         }
-        let view = crate::structural::materialize(original, ops, &symbols[i], m.start)?;
+        let (view, span) = if let Some(g) = &m.generic {
+            let c = super::generic::check(g, m.start, ops)?;
+            (
+                crate::structural::adapt(c.program, c.span, c.cost, ops, &symbols[i], m.start)?,
+                c.span,
+            )
+        } else {
+            let original = m.nominal.as_ref().ok_or("missing nominal module")?;
+            (
+                crate::structural::materialize(original, ops, &symbols[i], m.start)?,
+                original.len(),
+            )
+        };
         let n = view.origins.len();
         let limit = modules
             .get(i + 1)
             .map_or(budget::SOURCE_BYTES + 1, |next| next.start);
-        if m.start + original.len() + n >= limit {
+        if m.start + span + n >= limit {
             return Err("overlapping structural identities".into());
         }
         remaining = remaining
