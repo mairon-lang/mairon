@@ -85,18 +85,37 @@ struct Binding {
 }
 type Scope<'a> = Map<&'a str, Binding>;
 
-// Keep an immutable binding's declared type for substitution and its exact
-// value for arithmetic and refinement checks.
-fn known(e: &E, ty: Ty, env: &Scope) -> Option<i128> {
-    match (ty, e) {
-        (Ty::Literal(n, _), _) => Some(n),
-        (Ty::Number(..), E::Atom(n)) => env.get(n.text)?.constant,
-        _ => None,
+// Substitution uses the declared type. Arithmetic can independently use a
+// proven value, even before a formal parameter's numerical family is known.
+#[derive(Clone, Copy)]
+struct Value {
+    ty: Ty,
+    constant: Option<i128>,
+}
+impl From<Ty> for Value {
+    fn from(ty: Ty) -> Self {
+        let constant = match ty {
+            Ty::Literal(n, _) => Some(n),
+            _ => None,
+        };
+        Self { ty, constant }
+    }
+}
+impl Value {
+    // Folding a typed operand supplies a value, not a polymorphic literal.
+    // In particular a caller's input must never enter a substitution key.
+    fn folded(ty: Ty, literal: Ty) -> Self {
+        let mut result = Self::from(literal);
+        if !matches!(ty, Ty::Literal(..)) {
+            result.ty = ty;
+        }
+        result
     }
 }
 struct Context<'a> {
     owner: Token<'a>,
     args: Vec<Ty>,
+    inputs: Vec<Option<i128>>,
     trace: Vec<Token<'a>>,
 }
 struct Kernel<'a, 'p> {
@@ -110,7 +129,7 @@ struct Kernel<'a, 'p> {
     keys: Map<Vec<Ty>, usize>,
     queue: VecDeque<Context<'a>>,
     active: Vec<Token<'a>>,
-    visited: Set<(Site, usize)>,
+    visited: Set<(Site, usize, Vec<Option<i128>>)>,
     restrictions: Map<Site, u8>,
     representatives: Map<Site, Site>,
     depths: Vec<usize>,
@@ -119,6 +138,7 @@ struct Kernel<'a, 'p> {
 struct Proof<'a, 'p, 'k> {
     db: &'k mut Kernel<'a, 'p>,
     context: Context<'a>,
+    entry_path: bool,
     rest: &'p [(Site, R)],
     result: Ty,
     paths: Map<Site, Vec<Site>>,
@@ -204,7 +224,7 @@ impl<'a, 'p> Kernel<'a, 'p> {
         let key = self.intern(t, xs.clone())?;
         // A type use imports the field and predicate requirements even if
         // its enclosing function has no executable application.
-        if !self.active.is_empty() && !xs.is_empty() && !self.visited.contains(&(d, key)) {
+        if !self.active.is_empty() && !xs.is_empty() && !self.visited.contains(&(d, key, vec![])) {
             let chain = self.active.clone();
             self.enqueue(self.composites[&d].name, xs, &chain)?;
         }
@@ -287,6 +307,16 @@ impl<'a, 'p> Kernel<'a, 'p> {
         Ok(())
     }
     fn enqueue(&mut self, owner: Token<'a>, args: Vec<Ty>, trace: &[Token<'a>]) -> Result<()> {
+        self.enqueue_call(owner, args, trace, &[])
+    }
+
+    fn enqueue_call(
+        &mut self,
+        owner: Token<'a>,
+        args: Vec<Ty>,
+        trace: &[Token<'a>],
+        values: &[Value],
+    ) -> Result<()> {
         if trace.len() >= 64 {
             return Err(limit(owner));
         }
@@ -296,10 +326,28 @@ impl<'a, 'p> Kernel<'a, 'p> {
             return Err(owner.error("recursive generic call graph"));
         }
         let key = self.intern(owner, args.clone())?;
-        if self.visited.insert((owner.offset, key)) {
+        let established = values.iter().any(|v| v.constant.is_some());
+        if established {
+            self.charge(owner, values.len() + args.len())?;
+        }
+        // Always replay the unrestricted substitution. A call with established
+        // arguments adds obligations, never a new type or native instance.
+        let mut schedule = |inputs: Vec<Option<i128>>| {
+            if !self.visited.insert((owner.offset, key, inputs.clone())) {
+                return;
+            }
             let mut trace = trace.to_vec();
             trace.push(owner);
-            self.queue.push_back(Context { owner, args, trace });
+            self.queue.push_back(Context {
+                owner,
+                args: args.clone(),
+                inputs,
+                trace,
+            });
+        };
+        schedule(vec![]);
+        if established {
+            schedule(values.iter().map(|v| v.constant).collect());
         }
         Ok(())
     }
@@ -586,19 +634,12 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
         Ok(())
     }
-    fn check_value(
-        &mut self,
-        t: Token,
-        e: &E,
-        env: &Scope,
-        actual: Ty,
-        expected: Ty,
-    ) -> Result<()> {
-        self.db.compatible(t, actual, expected)?;
-        if matches!((actual, expected), (Ty::Number(..), Ty::Number(_, Some(_)))) {
-            if let Some(n) = known(e, actual, env) {
+    fn check_value(&mut self, t: Token, actual: Value, expected: Ty) -> Result<()> {
+        self.db.compatible(t, actual.ty, expected)?;
+        if !matches!(actual.ty, Ty::Literal(..)) && matches!(expected, Ty::Number(_, Some(_))) {
+            if let Some(n) = actual.constant {
                 self.db
-                    .compatible(t, Ty::Literal(n, actual.class()), expected)?;
+                    .compatible(t, Ty::Literal(n, actual.ty.class() & NUM), expected)?;
             }
         }
         Ok(())
@@ -622,8 +663,8 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         let mut values = vec![];
         for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
             let actual = self.expr(x, env)?;
-            self.match_formal(t, d, ty.name, actual, &mut args)?;
-            values.push((x, actual));
+            self.match_formal(t, d, ty.name, actual.ty, &mut args)?;
+            values.push(actual);
         }
         let args: Vec<_> = args
             .into_iter()
@@ -632,34 +673,49 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 None => Ty::Dependent,
             })
             .collect();
-        for ((x, value), (_, ty)) in values.into_iter().zip(&f.parameters) {
+        for (&value, (_, ty)) in values.iter().zip(&f.parameters) {
             let formal = self.db.ty(ty.name, d, &args)?;
-            self.check_value(t, x, env, value, formal)?;
+            self.check_value(t, value, formal)?;
         }
         let out = self.db.ty(f.result.name, d, &args)?;
         if !args.is_empty() {
-            self.db.enqueue(f.name, args, &self.context.trace)?;
+            let inputs = if self.entry_path {
+                values.as_slice()
+            } else {
+                &[]
+            };
+            self.db
+                .enqueue_call(f.name, args, &self.context.trace, inputs)?;
         }
         Ok(out)
     }
-    fn expr(&mut self, e: &E<'a>, env: &Scope<'a>) -> Result<Ty> {
+    fn expr(&mut self, e: &E<'a>, env: &Scope<'a>) -> Result<Value> {
         let t = e.site();
         match e {
             E::Atom(n) if n.boolean() || n.kind == "number" => {
                 self.eat(t, R::Literal)?;
                 if n.boolean() {
-                    Ok(Ty::Bool)
+                    Ok(Ty::Bool.into())
                 } else {
-                    Ty::constant(t, Some(n.integer()?), NUM)
+                    Ty::constant(t, Some(n.integer()?), NUM).map(Value::from)
                 }
             }
             E::Atom(n) => {
                 let x = self.lookup(*n, env)?;
                 self.eat(t, R::Copy(x.site))?;
                 self.paths.insert(t.offset, vec![x.site]);
-                Ok(x.ty)
+                // A guard may exclude this caller. Leave path-sensitive
+                // caller facts to concrete verification after a split.
+                if self.entry_path || self.context.inputs.is_empty() {
+                    Ok(Value {
+                        ty: x.ty,
+                        constant: x.constant,
+                    })
+                } else {
+                    Ok(x.ty.into())
+                }
             }
-            E::Call(None, _, xs) => self.invoke(t, xs, env),
+            E::Call(None, _, xs) => self.invoke(t, xs, env).map(Value::from),
             E::Construct(base, fields) => {
                 self.eat(
                     t,
@@ -684,10 +740,10 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     }
                     let (expected, field) = self.field(ty, *k, tag)?;
                     let actual = self.expr(x, env)?;
-                    self.check_value(*k, x, env, actual, expected)?;
+                    self.check_value(*k, actual, expected)?;
                     self.copy(x, &[t.offset, field])?;
                 }
-                Ok(ty)
+                Ok(ty.into())
             }
             E::Field(base, k) => {
                 if matches!(&**base,E::Atom(n) if !env.contains_key(n.text)&&self.db.names.contains_key(n.text))
@@ -700,27 +756,33 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         self.qualifiers.insert(t.offset, (d, v));
                         self.facts.insert(vec![t.offset], Set::from([v]));
                     }
-                    return Ok(ty);
+                    return Ok(ty.into());
                 }
                 self.eat(*k, R::Select(base.site().offset))?;
-                let ty = self.expr(base, env)?;
+                let ty = self.expr(base, env)?.ty;
                 let mut path = self.path(base);
                 let result = self.project(ty, *k, &mut path)?;
                 self.paths.insert(k.offset, path);
-                Ok(result)
+                Ok(result.into())
             }
             E::Negate(_, x) => {
                 self.eat(t, R::Negate(x.site().offset))?;
-                let a = self.expr(x, env)?;
+                let Value { ty: a, constant } = self.expr(x, env)?;
                 self.db.require(t, a, INT, "negation")?;
                 if matches!(a, Ty::Number(false, _)) {
                     return Err(t.error("negation requires integer"));
                 }
-                Ok(if let Some(n) = known(x, a, env) {
-                    Ty::constant(t, eval_negate(n), INT)?
+                if let Some(n) = constant {
+                    let folded = Ty::constant(t, eval_negate(n), INT)?;
+                    let ty = if matches!(a, Ty::Literal(..)) {
+                        folded
+                    } else {
+                        Ty::Number(true, None)
+                    };
+                    Ok(Value::folded(ty, folded))
                 } else {
-                    Ty::Number(true, None)
-                })
+                    Ok(Ty::Number(true, None).into())
+                }
             }
             E::Binary(op, x, y) => {
                 let (l, r) = (x.site().offset, y.site().offset);
@@ -738,17 +800,24 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     R::Arithmetic(op.text.into(), l, r)
                 };
                 self.eat(t, rule)?;
-                let a = self.expr(x, env)?;
+                let Value {
+                    ty: a,
+                    constant: left,
+                } = self.expr(x, env)?;
                 if op.text == "&&" {
+                    self.entry_path = false;
                     let saved = self.facts.clone();
                     self.assume(x, true)?;
-                    let b = self.expr(y, env)?;
+                    let b = self.expr(y, env)?.ty;
                     self.facts = saved;
                     self.db.require(t, a, BOOL, "conditional observation")?;
                     self.db.require(t, b, BOOL, "conditional observation")?;
-                    return Ok(Ty::Bool);
+                    return Ok(Ty::Bool.into());
                 }
-                let b = self.expr(y, env)?;
+                let Value {
+                    ty: b,
+                    constant: right,
+                } = self.expr(y, env)?;
                 if !equality {
                     let need = if op.comparison() {
                         "ordering"
@@ -767,30 +836,36 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 };
                 self.db.compatible(t, family(a), family(b))?;
                 if op.comparison() {
-                    return Ok(Ty::Bool);
+                    return Ok(Ty::Bool.into());
                 }
                 let operation = Arithmetic::resolve(*op)?;
                 let division = matches!(operation, Arithmetic::Divide | Arithmetic::Remainder);
-                let right = known(y, b, env);
                 if division && right == Some(0) {
                     return Err(t.error("zero divisor in generic declaration"));
                 }
-                if let (Some(x), Some(y)) = (known(x, a, env), right) {
+                let ty = if matches!(a, Ty::Literal(..)) {
+                    family(b)
+                } else {
+                    family(a)
+                };
+                if let (Some(x), Some(y)) = (left, right) {
                     // Both quotient and remainder can trap on signed IDIV.
                     if division && x == i128::from(i64::MIN) && y == -1 {
                         return Err(t.error("division overflows signed 64-bit representation"));
                     }
-                    return Ty::constant(
+                    let folded = Ty::constant(
                         t,
                         eval_arithmetic(operation, x, y),
-                        a.class() & b.class(),
-                    );
+                        a.class() & b.class() & NUM,
+                    )?;
+                    // A folded result must still constrain the operand family
+                    // and participate in subsequent substitutions.
+                    if let (formal @ Ty::Formal(_), _) | (_, formal @ Ty::Formal(_)) = (a, b) {
+                        self.db.require(t, formal, folded.class(), "arithmetic")?;
+                    }
+                    return Ok(Value::folded(ty, folded));
                 }
-                Ok(if matches!(a, Ty::Literal(..)) {
-                    family(b)
-                } else {
-                    family(a)
-                })
+                Ok(ty.into())
             }
             _ => Err(t.error("unsupported generic operation")),
         }
@@ -810,18 +885,14 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     self.copy(value, &[name.offset])?;
                     let ty = if let Some(ann) = annotation {
                         let expected = self.ty(ann.name)?;
-                        self.check_value(*name, value, &env, actual, expected)?;
+                        self.check_value(*name, actual, expected)?;
                         expected
                     } else if *mutable {
-                        actual.without_value()
+                        actual.ty.without_value()
                     } else {
-                        actual
+                        actual.ty
                     };
-                    let constant = if *mutable {
-                        None
-                    } else {
-                        known(value, actual, &env)
-                    };
+                    let constant = if *mutable { None } else { actual.constant };
                     if env
                         .insert(
                             name.text,
@@ -861,7 +932,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         ty = self.project(ty, *k, &mut dst)?;
                     }
                     let actual = self.expr(value, &env)?;
-                    self.check_value(*name, value, &env, actual, ty)?;
+                    self.check_value(*name, actual, ty)?;
                     self.copy(value, &dst)?;
                 }
                 S::Branch { branch, .. } => {
@@ -877,7 +948,8 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         env.values().filter(|v| v.mutable).map(|v| v.site).collect();
                     self.facts.retain(|p, _| !mutable.contains(&p[0]));
                     let test = self.expr(condition, &env)?;
-                    self.db.require(*site, test, BOOL, "loop observation")?;
+                    self.db.require(*site, test.ty, BOOL, "loop observation")?;
+                    self.entry_path = false;
                     let saved = self.facts.clone();
                     self.assume(condition, true)?;
                     self.block(body, env.clone())?;
@@ -904,7 +976,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             Exit::Return(x) => {
                 self.eat(x.site(), R::Transfer)?;
                 let value = self.expr(x, env)?;
-                self.check_value(x.site(), x, env, value, self.result)?;
+                self.check_value(x.site(), value, self.result)?;
                 return Ok(false);
             }
             Exit::ReturnUnit(t) => {
@@ -932,13 +1004,14 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 self.eat(condition.site(), R::Observe)?;
                 let test = self.expr(condition, env)?;
                 self.db
-                    .require(condition.site(), test, BOOL, "conditional observation")?;
+                    .require(condition.site(), test.ty, BOOL, "conditional observation")?;
                 condition.site()
             }
             Exit::Open { name: t, .. } | Exit::Shadow(t, _) => {
                 return Err(t.error("illegal generic authority"))
             }
         };
+        self.entry_path = false;
         let [yes, no] = e.arms().unwrap();
         let before = self.facts.clone();
         let yt = if let Exit::When { condition, .. } = e {
@@ -1016,12 +1089,12 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     )]),
                 )?;
                 self.db
-                    .require(e.site(), test, BOOL, "composite contract")?;
+                    .require(e.site(), test.ty, BOOL, "composite contract")?;
             }
         } else {
             let f = self.db.functions[owner.text];
             let mut env = Map::new();
-            for (n, t) in &f.parameters {
+            for (i, (n, t)) in f.parameters.iter().enumerate() {
                 let ty = self.ty(t.name)?;
                 if env
                     .insert(
@@ -1029,7 +1102,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         Binding {
                             site: n.offset,
                             ty,
-                            constant: None,
+                            constant: self.context.inputs.get(i).copied().flatten(),
                             mutable: false,
                         },
                     )
@@ -1219,6 +1292,7 @@ pub(crate) fn check<'a>(
         let mut proof = Proof {
             db: &mut db,
             context,
+            entry_path: true,
             rest,
             result: Ty::Unit,
             paths: Map::new(),

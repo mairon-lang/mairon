@@ -4991,6 +4991,84 @@ function main() -> natural {
     }
 
     #[test]
+    fn generic_immutable_constants() {
+        forge(
+            "check",
+            "function divide<T>(value: T) -> T {
+            bind zero: T to 0
+            return value / zero
+        }",
+            Some("zero divisor in generic declaration"),
+        );
+        for op in ["/", "%"] {
+            for bindings in [
+                "bind d:T to 0",
+                "bind zero:T to 0 bind copy to zero bind d:T to copy",
+                "bind a:T to 3 bind b:T to 6 bind d:T to b-a*2",
+                "bind a:T to -7 bind d:T to (a%3)-2",
+                "bind a:T to 1 bind d:T to a+(-a)",
+            ] {
+                forge(
+                    "check",
+                    &format!("function f<T>(x:T)->T{{{bindings} return x{op}d}}"),
+                    Some("zero divisor"),
+                );
+            }
+        }
+        for (src,error) in [
+            ("type Pos=natural where itself>0 function f<T>(x:T)->Pos{bind n:T to 0 return n}", "violates declared refinement"),
+            ("function f<T>(x:T)->natural{bind a:T to -1 return a+2}", "type compatibility"),
+            ("function f<T>(x:T)->T{bind a:T to 18446744073709551615 return (a+1)-1}", "64-bit native"),
+            ("type Big=natural where itself>=10 && itself<=99 function f<T>(x:T)->T{bind d:T to 2 return x/d} function main()->natural{bind b:Big to 84 return f(b)}","violates declared refinement"),
+        ] {
+            forge("check",src,Some(error));
+        }
+        forge(
+            "check",
+            "function f<T>(x:T)->T{start d:T at 0 set d to 2 return x/d}",
+            None,
+        );
+    }
+
+    #[test]
+    fn generic_immutable_constants_replay() {
+        forge(
+            "check",
+            "type Pos=integer where itself>0
+            function f<T>(x:T,d:integer)->Pos{bind n to d+0 if d==0{return 1} return n}
+            function g<T>(x:T)->Pos{return f(x,0)}",
+            None,
+        );
+        let dir = fixture("generic-constants");
+        let src = "function leaf<U>(x:U,d:U)->U{bind copy:U to d return x/copy}
+            function via<V>(x:V,k:V)->V{return leaf(x,k)}
+            function unused<T>(x:T)->T{
+                bind a:T to 3
+                bind first:T to via(x,a)
+                bind b:T to 5
+                return via(first,b-a)
+            }
+            function rem<T>(x:T)->T{bind m:T to 7 return x%m}
+            function run<T>(x:T)->T{bind divisor:T to 2 return via(x,divisor)}
+            function main()->natural{return run(84)}";
+        let bytes = build(&dir, &[("main.mai", src)], 42);
+        for (old, new) in [
+            ("b:T to 5", "b:T to 3"),
+            ("m:T to 7", "m:T to 0"),
+            ("divisor:T to 2", "divisor:T to 0"),
+        ] {
+            forge("check", &src.replace(old, new), Some("zero divisor"));
+            reject(&dir, &change(&bytes, old, new));
+        }
+        forge(
+            "check",
+            "function guarded<T>(x:T,d:T)->T{if d==0{return x} return x/d}
+            function wrapper<T>(x:T)->T{bind z:T to 0 return guarded(x,z)}",
+            None,
+        );
+    }
+
+    #[test]
     fn generic_explicit_completion() {
         for source in [
             "function f<T>(x:T)->unit{}",

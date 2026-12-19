@@ -6,6 +6,8 @@ For local pure generics, write `function identity<T>(value: T) -> T { return val
 
 An indefinite loop can prevent fallthrough. A literal `if true` can also establish that a return is reached. Both arms still undergo declaration checks. In constant expressions, `-7 / 3` is `-3` and `-7 % 3` is `2`. Check intermediate values and divisors even in unused templates.
 
+For example, after `bind zero: T to 0` and `bind copy to zero`, both `value / copy` and `value % copy` fail declaration checking. The same applies when a straight-line generic helper receives the known zero as its divisor.
+
 Write `bundle Pair<A,B> { left: A right: B }` and construct it with `Pair<natural,bool> { left: 42 right: true }`. A function parameter of type `Pair<T,T>` requires two identical type arguments. This includes the names of numerical refinements. Ordinary and generic functions can accept and return nested instances. For `either Choice<T> { Empty Value { item: T } }`, use `Choice<Pair<natural,bool>>.Value` with its payload and the same qualified alternative in a guard.
 
 ```ebnf
