@@ -4816,6 +4816,109 @@ function main() -> natural {
     }
 
     #[test]
+    fn generic_variant_comparisons_resolve_the_declaration() {
+        let dir = fixture("generic-variant-equality");
+        let src = "either E<X,Y>{A{item:X} B{item:Y}}
+            bundle Box<T>{A:T}
+            function id<T>(v:T)->T{return v}
+            function main()->natural{
+                bind e to E<natural,bool>.B{item:true}
+                bind p to Box<E<natural,bool>>{A:e}
+                bind q to Box<Box<E<natural,bool>>>{A:p}
+                if e==p.A && id(e.item){return 42}
+                return 0
+            }";
+        for comparison in ["e==p.A", "e==q.A.A", "q.A.A==e", "p.A==e"] {
+            build(
+                &dir,
+                &[("main.mai", &src.replace("e==p.A", comparison))],
+                42,
+            );
+        }
+        let guard = src.replace(
+            "e==p.A && id(e.item)",
+            "p.A==E<natural,bool>.B && id(p.A.item)",
+        );
+        let bytes = build(&dir, &[("main.mai", &guard)], 42);
+        reject(
+            &dir,
+            &change(&bytes, "p.A==E<natural,bool>.B", "p.A==E<natural,bool>.A"),
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_variant_versions_follow_continuing_edges() {
+        let dir = fixture("generic-variant-versions");
+        let src="either E<X,Y>{A{item:X} B{item:Y}}
+            bundle Box<T>{v:T}
+            function id<T>(v:T)->T{return v}
+            function f(flag:bool)->natural{
+                start e at E<natural,bool>.B{item:true}
+                bind saved to e
+                if flag{set e to E<natural,bool>.A{item:1}}
+                else{set e to E<natural,bool>.A{item:2}}
+                bind n to id(e.item)
+                if flag{set e to saved}else{return n}
+                if id(e.item) && id(saved.item){return n+10}
+                return 0
+            }
+            function main()->natural{
+                start p at Box<Box<E<natural,bool>>>{v:Box<E<natural,bool>>{v:E<natural,bool>.B{item:true}}}
+                bind old to p
+                set p.v to Box<E<natural,bool>>{v:E<natural,bool>.A{item:3}}
+                bind n to id(p.v.v.item)
+                set p.v.v to old.v.v
+                if id(p.v.v.item) && id(old.v.v.item){return n+f(true)+f(false)}
+                return 0
+            }";
+        build(&dir, &[("main.mai", src)], 16);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_variant_loop_and_exclusion() {
+        let dir = fixture("generic-variant-loop");
+        let src = "either E<X,Y>{A{item:X} B{item:Y}}
+            function id<T>(v:T)->T{return v}
+            function main()->natural{
+                start e at E<natural,bool>.B{item:true}
+                bind before to e
+                while e==E<natural,bool>.B{
+                    bind active to id(e.item)
+                    set e to E<natural,bool>.A{item:7}
+                }
+                if e==E<natural,bool>.B{return 0}
+                if id(before.item){return id(e.item)}
+                return 0
+            }";
+        build(&dir, &[("main.mai", src)], 7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_variant_unproven_payloads_are_rejected() {
+        for body in [
+            "if flag{set e to E<natural,bool>.A{item:1}} return id(e.item)",
+            "while e==E<natural,bool>.B{set e to E<natural,bool>.A{item:1}} return id(e.item)",
+            "while flag{if id(e.item){set e to E<natural,bool>.A{item:1}}} return 0",
+        ] {
+            let src = format!(
+                "either E<X,Y>{{A{{item:X}} B{{item:Y}}}}
+                function id<T>(v:T)->T{{return v}}
+                function f(flag:bool)->natural{{start e at E<natural,bool>.B{{item:true}} {body}}}
+                function main()->natural{{return f(true)}}"
+            );
+            forge("check", &src, Some("established alternative"));
+        }
+        for rhs in ["e==p.A", "p.A==e", "e!=p.A"] {
+            let src=format!("either E<X,Y>{{A{{item:X}} B{{item:Y}}}} bundle Box<T>{{A:T}}
+                function f(e:E<natural,bool>,p:Box<E<natural,bool>>)->natural{{if {rhs}{{return e.item}} return 0}}");
+            forge("check", &src, Some("established alternative"));
+        }
+    }
+
+    #[test]
     fn generic_composite_rejections() {
         for (src,msg) in [
             ("bundle Pair<A,B>{a:A b:B} function same<T>(p:Pair<T,T>)->T{return p.a} function main()->natural{return same(Pair<natural,bool>{a:1 b:true})}","conflicting nested"),

@@ -11,6 +11,45 @@ fn check(source: &str) -> Result<Table> {
 }
 
 #[test]
+fn generic_variant_transfers_exclude_noncontinuing_versions() {
+    use crate::instance::ConcreteType;
+    for transfer in ["continue", "break", "return 0"] {
+        let src = format!(
+            "either E<X,Y>{{A{{item:X}} B{{item:Y}}}}
+            function id<T>(v:T)->T{{return v}}
+            function f(flag:bool)->natural{{
+                start e at E<natural,bool>.B{{item:true}}
+                while e==E<natural,bool>.B{{
+                    if flag{{{transfer}}}else{{set e to E<natural,bool>.A{{item:7}}}}
+                    bind after to id(e.item)
+                }}
+                return 0
+            }}"
+        );
+        let g = specialize(&src).unwrap().unwrap();
+        assert_eq!(g.typed_instances[1].arguments, [ConcreteType::Natural]);
+    }
+}
+
+#[test]
+fn generic_variant_guard_requires_exact_application() {
+    for rhs in [
+        "Other<natural,bool>.A",
+        "E<bool,natural>.A",
+        "E<natural,bool>.Missing",
+    ] {
+        let src = format!(
+            "either E<X,Y>{{A{{item:X}} B{{item:Y}}}}
+            either Other<X,Y>{{A{{item:X}} B{{item:Y}}}}
+            function f(e:E<natural,bool>,other:Other<natural,bool>)->natural{{
+                if e=={rhs}{{return e.item}} return 0
+            }}"
+        );
+        assert!(specialize(&src).is_err());
+    }
+}
+
+#[test]
 fn simultaneous_substitution_preserves_owner_and_order() {
     let source = "bundle Product<T,U>{ left:T right:U }
         type A = natural where itself <= 8

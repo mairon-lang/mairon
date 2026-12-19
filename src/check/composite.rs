@@ -13,6 +13,36 @@ use crate::council::relations::{Context, Form};
 type Result<T> = std::result::Result<T, Diagnostic>;
 type Scope<'a> = Map<&'a str, (bool, Value<'a>)>;
 
+// Both inference and structural lowering use declaration-local alternative
+// indices. The caller must establish the concrete nominal identity first.
+pub(crate) fn alternative_index(d: &Composite, tag: Token) -> Result<usize> {
+    d.variants
+        .iter()
+        .position(|(k, _)| k.text == tag.text)
+        .ok_or_else(|| tag.error("unknown alternative"))
+}
+
+pub(crate) fn active_index(possible: &Set<usize>, t: Token) -> Result<usize> {
+    if possible.len() > 1 {
+        return Err(t.error("payload access requires an established alternative"));
+    }
+    Ok(possible.first().copied().unwrap_or_default())
+}
+
+pub(crate) fn restrict(possible: &mut Set<usize>, index: usize, keep: bool) -> bool {
+    let mut next = possible.clone();
+    next.retain(|&j| (j == index) == keep);
+    if next.is_empty() {
+        // Type-check even an unreachable positive arm under its hypothesis.
+        if keep {
+            *possible = Set::from([index]);
+        }
+        return false;
+    }
+    *possible = next;
+    true
+}
+
 #[derive(Clone)]
 struct Value<'a> {
     ty: &'a str,
@@ -77,10 +107,7 @@ impl<'a> Value<'a> {
         Ok(&self.term)
     }
     fn index(&self, t: Token) -> Result<usize> {
-        if self.possible.len() > 1 {
-            return Err(t.error("payload access requires an established alternative"));
-        }
-        let active = self.possible.first().copied().unwrap_or_default();
+        let active = active_index(&self.possible, t)?;
         self.fields
             .iter()
             .position(|(i, k, _)| *i == active && *k == t.text)
@@ -256,11 +283,7 @@ impl<'a> Resolve<'a> {
         if let E::Field(base, tag) = e {
             if let E::Atom(n) = **base {
                 if let Some(&d) = self.types.get(n.text) {
-                    let i = d
-                        .variants
-                        .iter()
-                        .position(|(k, _)| k.text == tag.text)
-                        .ok_or_else(|| tag.error("unknown alternative"))?;
+                    let i = alternative_index(d, *tag)?;
                     return Ok(Some((d, i)));
                 }
             }
@@ -839,17 +862,7 @@ impl<'a> Resolve<'a> {
                         return Err(op.error("unrelated alternative"));
                     }
                     let keep = truth == (op.text == "==");
-                    let mut set = v.possible.clone();
-                    set.retain(|&j| (j == i) == keep);
-                    if set.is_empty() {
-                        // Keep the arm well typed under its own hypothesis
-                        // even when this particular input cannot enter it.
-                        if keep {
-                            v.possible = Set::from([i])
-                        }
-                        return Ok(false);
-                    }
-                    v.possible = set;
+                    return Ok(restrict(&mut v.possible, i, keep));
                 }
             }
         }

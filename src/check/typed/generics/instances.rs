@@ -1,11 +1,63 @@
 //! Bind typed uses and call edges by original site, independently of storage.
 use super::*;
+use crate::check::composite;
 use crate::{
     instance::{ConcreteType, GenericEvidence, Instance},
     lexer,
     parser::{self, Block, Exit, Expression as E, Statement as S},
 };
-type Locals<'a> = Map<&'a str, Id>;
+use std::rc::Rc;
+type Locals<'a> = Map<&'a str, Local>;
+#[derive(Clone)]
+struct Local {
+    ty: Id,
+    mutable: bool,
+    version: Version,
+}
+
+// Each write replaces a subtree in the current version. Copies and sibling
+// branches retain their old roots. Absent facts mean all variants are possible.
+// Children use declaration sites in the enclosing concrete type.
+type Version = Rc<Facts>;
+#[derive(Clone, Default)]
+struct Facts {
+    possible: Option<Set<usize>>,
+    fields: Map<Site, Version>,
+}
+impl Facts {
+    fn selected(index: usize) -> Version {
+        Rc::new(Self {
+            possible: Some(Set::from([index])),
+            fields: Map::new(),
+        })
+    }
+    fn unknown(&self) -> bool {
+        self.possible.is_none() && self.fields.is_empty()
+    }
+    fn join(left: &mut Version, right: &Version, table: &mut Table, site: Token) -> Result<()> {
+        if Rc::ptr_eq(left, right) || left.unknown() {
+            return Ok(());
+        }
+        table.charge(
+            site,
+            1 + left.fields.len() + right.possible.as_ref().map_or(0, Set::len),
+        )?;
+        let state = Rc::make_mut(left);
+        if let Some(tags) = &right.possible {
+            if let Some(current) = &mut state.possible {
+                current.extend(tags);
+            }
+        } else {
+            state.possible = None;
+        }
+        state.fields.retain(|key, _| right.fields.contains_key(key));
+        for (key, v) in &mut state.fields {
+            Self::join(v, &right.fields[key], table, site)?;
+        }
+        state.fields.retain(|_, v| !v.unknown());
+        Ok(())
+    }
+}
 
 // Keep a literal-only subtree open until both siblings and the enclosing
 // signature have contributed constraints. Arithmetic produces a family,
@@ -45,9 +97,6 @@ struct Planner<'a, 'p> {
     owner: usize,
     args: Vec<Id>,
     result: Id,
-    // Only inference hints. The structural checker establishes facts at
-    // projections and Council checks the exact selected field declaration.
-    tags: Map<Vec<&'a str>, Token<'a>>,
     results: Map<Site, Id>,
     nominal_keys: Map<Id, usize>,
     nominals: Vec<Instance>,
@@ -198,41 +247,6 @@ impl<'a> Planner<'a, '_> {
         })
     }
 
-    fn path(e: &E<'a>) -> Option<Vec<&'a str>> {
-        match e {
-            E::Atom(n) => Some(vec![n.text]),
-            E::Field(x, k) => {
-                let mut p = Self::path(x)?;
-                p.push(k.text);
-                Some(p)
-            }
-            _ => None,
-        }
-    }
-    fn guard(&mut self, e: &E<'a>, truth: bool) {
-        if let E::Binary(op, x, y) = e {
-            if op.text == "&&" && truth {
-                self.guard(x, true);
-                self.guard(y, true);
-            }
-            if op.text == if truth { "==" } else { "!=" } {
-                if let (Some(path), E::Field(_, tag)) = (Self::path(x), &**y) {
-                    self.tags.insert(path, *tag);
-                }
-            }
-        }
-    }
-    fn remember(&mut self, path: Vec<&'a str>, value: &E<'a>) {
-        let snapshot = Self::path(value).and_then(|p| self.tags.get(&p).copied());
-        self.tags.retain(|p, _| !p.starts_with(&path));
-        if let E::Construct(base, _) = value {
-            if let E::Field(_, tag) = &**base {
-                self.tags.insert(path, *tag);
-            }
-        } else if let Some(tag) = snapshot {
-            self.tags.insert(path, tag);
-        }
-    }
     fn constructor(&mut self, e: &E<'a>) -> Result<Option<Id>> {
         let E::Atom(n) = e else { return Ok(None) };
         if self.table.uses.contains_key(&n.offset) {
@@ -246,33 +260,160 @@ impl<'a> Planner<'a, '_> {
         }
         Ok(Some(self.table.intern(Type::Named(d.name.offset, vec![]))))
     }
-    fn field(&mut self, id: Id, tag: Option<Token>, k: Token) -> Result<Id> {
-        let Type::Named(owner, args) = self.table.nodes[id.0].clone() else {
-            return Err(k.error("expected a composite"));
+    fn declaration(&self, id: Id, site: Token) -> Result<&parser::Composite<'a>> {
+        let Type::Named(owner, _) = self.table.nodes[id.0] else {
+            return Err(site.error("expected a composite"));
         };
-        let d = self
-            .p
+        self.p
             .composites
             .iter()
             .find(|d| d.name.offset == owner)
-            .ok_or_else(|| k.error("unknown composite"))?;
-        let mut found = None;
-        for (n, t) in d.fields.iter().chain(
-            d.variants
-                .iter()
-                .filter(|(v, _)| tag.is_none_or(|t| t.text == v.text))
-                .flat_map(|(_, fs)| fs),
-        ) {
-            if n.text == k.text {
-                let ty = self
-                    .table
-                    .apply(k, self.table.uses[&t.offset], owner, &args, 0)?;
-                if found.replace(ty).is_some_and(|prev| prev != ty) {
-                    return Err(k.error("ambiguous alternative field type"));
+            .ok_or_else(|| site.error("unknown composite"))
+    }
+    fn alternative(&mut self, e: &E<'a>) -> Result<Option<(Id, usize)>> {
+        let E::Field(base, tag) = e else {
+            return Ok(None);
+        };
+        let Some(id) = self.constructor(base)? else {
+            return Ok(None);
+        };
+        let index = composite::alternative_index(self.declaration(id, *tag)?, *tag)?;
+        Ok(Some((id, index)))
+    }
+    fn field(&mut self, id: Id, state: &Facts, k: Token) -> Result<(Site, Id)> {
+        let d = self.declaration(id, k)?;
+        let fields = if d.variants.is_empty() {
+            &d.fields
+        } else {
+            let i = match &state.possible {
+                Some(set) => composite::active_index(set, k)?,
+                None if d.variants.len() == 1 => 0,
+                None => return Err(k.error("payload access requires an established alternative")),
+            };
+            &d.variants
+                .get(i)
+                .ok_or_else(|| k.error("unrelated alternative"))?
+                .1
+        };
+        let &(n, t) = fields
+            .iter()
+            .find(|(n, _)| n.text == k.text)
+            .ok_or_else(|| {
+                k.error(if d.variants.is_empty() {
+                    "unknown field"
+                } else {
+                    "unknown or inactive field"
+                })
+            })?;
+        let Type::Named(owner, args) = self.table.nodes[id.0].clone() else {
+            unreachable!()
+        };
+        Ok((
+            n.offset,
+            self.table
+                .apply(k, self.table.uses[&t.offset], owner, &args, 0)?,
+        ))
+    }
+    fn place<'b>(
+        &mut self,
+        e: &E<'a>,
+        env: &'b mut Locals<'a>,
+    ) -> Result<Option<(Id, &'b mut Version)>> {
+        match e {
+            E::Atom(n) => Ok(env
+                .get_mut(n.text)
+                .map(|local| (local.ty, &mut local.version))),
+            E::Field(base, k) => {
+                let Some((id, v)) = self.place(base, env)? else {
+                    return Ok(None);
+                };
+                let (site, ty) = self.field(id, v, *k)?;
+                Ok(Some((ty, Rc::make_mut(v).fields.entry(site).or_default())))
+            }
+            _ => Ok(None),
+        }
+    }
+    fn guard(&mut self, e: &E<'a>, env: &mut Locals<'a>, truth: bool) -> Result<bool> {
+        if let E::Binary(op, x, y) = e {
+            if op.text == "&&" && truth {
+                return Ok(self.guard(x, env, true)? && self.guard(y, env, true)?);
+            }
+            if matches!(op.text, "==" | "!=") {
+                if let Some((owner, index)) = self.alternative(y)? {
+                    if let Some((id, v)) = self.place(x, env)? {
+                        if id != owner {
+                            return Err(op.error("unrelated alternative"));
+                        }
+                        let count = self.declaration(id, *op)?.variants.len();
+                        self.table.charge(*op, count)?;
+                        let possible = Rc::make_mut(v)
+                            .possible
+                            .get_or_insert_with(|| (0..count).collect());
+                        return Ok(composite::restrict(
+                            possible,
+                            index,
+                            truth == (op.text == "=="),
+                        ));
+                    }
                 }
             }
         }
-        found.ok_or_else(|| k.error("unknown field"))
+        Ok(true)
+    }
+    // Never transport a discriminator between distinct concrete types.
+    // The structural pass checks all scalar conversions and contracts.
+    fn assigned(
+        &mut self,
+        e: &E<'a>,
+        env: &Locals<'a>,
+        expected: Option<Id>,
+    ) -> Result<(Id, Version)> {
+        let (id, version) = self.value(e, env, expected)?;
+        if expected.is_some_and(|ty| ty != id) && !version.unknown() {
+            return Err(e.site().error("nominal composite type mismatch"));
+        }
+        Ok((id, version))
+    }
+    fn value(
+        &mut self,
+        e: &E<'a>,
+        env: &Locals<'a>,
+        expected: Option<Id>,
+    ) -> Result<(Id, Version)> {
+        self.table.charge(e.site(), 1)?;
+        match e {
+            E::Atom(n) if env.contains_key(n.text) => {
+                let local = &env[n.text];
+                Ok((local.ty, local.version.clone()))
+            }
+            E::Field(base, k) => {
+                if let Some((id, index)) = self.alternative(e)? {
+                    return Ok((id, Facts::selected(index)));
+                }
+                let (id, v) = self.value(base, env, None)?;
+                let (site, ty) = self.field(id, &v, *k)?;
+                Ok((ty, v.fields.get(&site).cloned().unwrap_or_default()))
+            }
+            E::Construct(base, fields) => {
+                let (id, mut state) = if let Some((id, index)) = self.alternative(base)? {
+                    (id, Facts::selected(index))
+                } else {
+                    let id = self
+                        .constructor(base)?
+                        .ok_or_else(|| base.site().error("unknown constructor"))?;
+                    (id, Version::default())
+                };
+                for (k, x) in fields {
+                    let (site, ty) = self.field(id, &state, *k)?;
+                    let (_, child) = self.assigned(x, env, Some(ty))?;
+                    if !child.unknown() {
+                        Rc::make_mut(&mut state).fields.insert(site, child);
+                    }
+                }
+                Ok((id, state))
+            }
+            _ => Ok((self.expr(e, env, expected)?, Version::default())),
+        }
     }
     fn unify(&mut self, site: Token, formal: Id, actual: Id, hints: &mut [Hint]) -> Result<()> {
         self.table.charge(site, 1)?;
@@ -304,8 +445,9 @@ impl<'a> Planner<'a, '_> {
             },
             E::Atom(t) if t.boolean() => Hint::known(boolean),
             E::Atom(t) => Hint::known(
-                *env.get(t.text)
-                    .ok_or_else(|| t.error("unknown value in generic inference"))?,
+                env.get(t.text)
+                    .ok_or_else(|| t.error("unknown value in generic inference"))?
+                    .ty,
             ),
             E::Negate(_, x) if matches!(&**x,E::Atom(t) if t.kind=="number") => Hint {
                 numeric: true,
@@ -356,33 +498,12 @@ impl<'a> Planner<'a, '_> {
         let integer = self.table.intern(Type::Builtin("integer", None));
         self.table.charge(e.site(), 1)?;
         match e {
-            E::Field(base, k) => {
-                if let Some(id) = self.constructor(base)? {
-                    return Ok(id);
-                }
-                let id = self.expr(base, env, None)?;
-                let tag = Self::path(base).and_then(|p| self.tags.get(&p).copied());
-                self.field(id, tag, *k)
-            }
-            E::Construct(base, fields) => {
-                let (root, tag) = match &**base {
-                    E::Field(x, k) => (&**x, Some(*k)),
-                    other => (other, None),
-                };
-                let id = self
-                    .constructor(root)?
-                    .ok_or_else(|| root.site().error("unknown constructor"))?;
-                for (k, x) in fields {
-                    let ty = self.field(id, tag, *k)?;
-                    self.expr(x, env, Some(ty))?;
-                }
-                Ok(id)
-            }
+            E::Field(..) | E::Construct(..) => Ok(self.value(e, env, expected)?.0),
             E::Atom(t) if t.boolean() => Ok(boolean),
             E::Atom(t) if t.kind == "number" => Ok(expected.unwrap_or(natural)),
             E::Atom(t) => env
                 .get(t.text)
-                .copied()
+                .map(|v| v.ty)
                 .ok_or_else(|| t.error("unknown value in generic inference")),
             E::Negate(_, x) => {
                 self.expr(x, env, Some(integer))?;
@@ -390,20 +511,19 @@ impl<'a> Planner<'a, '_> {
             }
             E::Binary(op, x, y) => {
                 let left = self.hint(x, env)?;
-                let saved = self.tags.clone();
-                if op.text == "&&" {
-                    self.guard(x, true);
-                }
-                let right = self.hint(y, env)?;
+                let mut edge;
+                let rhs = if op.text == "&&" {
+                    edge = env.clone();
+                    self.guard(x, &mut edge, true)?;
+                    &edge
+                } else {
+                    env
+                };
+                let right = self.hint(y, rhs)?;
                 let h = self.operands(*op, left, right)?;
                 let hint = self.choose(h, expected.filter(|_| !op.comparison()));
-                self.tags.clone_from(&saved);
                 let a = self.expr(x, env, hint)?;
-                if op.text == "&&" {
-                    self.guard(x, true);
-                }
-                let b = self.expr(y, env, hint)?;
-                self.tags = saved;
+                let b = self.expr(y, rhs, hint)?;
                 if self.family(a) != self.family(b) {
                     return Err(op.error("incompatible operand families"));
                 }
@@ -513,75 +633,114 @@ impl<'a> Planner<'a, '_> {
             }
         }
     }
-    fn exit(&mut self, end: &Exit<'a>, env: &Locals<'a>) -> Result<()> {
-        match end {
+    fn exit(&mut self, end: &Exit<'a>, env: &mut Locals<'a>) -> Result<bool> {
+        let site = match end {
+            Exit::Fallthrough(_) => return Ok(true),
             Exit::Return(x) => {
                 self.expr(x, env, Some(self.result))?;
+                return Ok(false);
             }
             Exit::When { condition, .. } => {
                 let b = self.table.intern(Type::Builtin("bool", None));
                 self.expr(condition, env, Some(b))?;
+                condition.site()
             }
+            Exit::If { name, .. } => *name,
             Exit::Shadow(t, _) | Exit::Open { name: t, .. } => {
                 return Err(t.error("unsupported authority in generic module"))
             }
-            _ => {}
-        }
-        if let Some(arms) = end.arms() {
-            let saved = self.tags.clone();
-            for (i, arm) in arms.into_iter().enumerate() {
-                if let Exit::When { condition, .. } = end {
-                    self.guard(condition, i == 0);
-                }
-                self.block(arm, env.clone())?;
-                self.tags.clone_from(&saved);
+            Exit::Break { .. }
+            | Exit::Continue { .. }
+            | Exit::Unreachable(_)
+            | Exit::ReturnUnit(_) => return Ok(false),
+        };
+        let mut live = vec![];
+        for (i, arm) in end.arms().unwrap().into_iter().enumerate() {
+            let mut edge = env.clone();
+            let reachable = if let Exit::When { condition, .. } = end {
+                self.guard(condition, &mut edge, i == 0)?
+            } else {
+                true
+            };
+            if self.block(arm, &mut edge)? && reachable {
+                live.push(edge);
             }
         }
-        Ok(())
+        // Only bindings visible before the split survive the join.
+        for (name, local) in env {
+            if let Some(first) = live.first() {
+                local.version = first[name].version.clone();
+            }
+            if let Some(second) = live.get(1) {
+                Facts::join(
+                    &mut local.version,
+                    &second[name].version,
+                    &mut self.table,
+                    site,
+                )?;
+            }
+        }
+        Ok(!live.is_empty())
     }
-    fn block(&mut self, b: &Block<'a>, mut env: Locals<'a>) -> Result<()> {
+    fn block(&mut self, b: &Block<'a>, env: &mut Locals<'a>) -> Result<bool> {
         for stmt in &b.statements {
             match stmt {
                 S::Bind {
                     name,
                     annotation,
                     value,
-                    ..
+                    mutable,
                 } => {
                     let hint = annotation.map(|t| self.concrete(t.name)).transpose()?;
-                    let actual = self.expr(value, &env, hint)?;
-                    self.remember(vec![name.text], value);
-                    env.insert(name.text, hint.unwrap_or(actual));
+                    let (actual, version) = self.assigned(value, env, hint)?;
+                    env.insert(
+                        name.text,
+                        Local {
+                            ty: hint.unwrap_or(actual),
+                            mutable: *mutable,
+                            version,
+                        },
+                    );
                 }
-                S::Set { name, value } => {
-                    self.expr(value, &env, env.get(name.text).copied())?;
-                    self.remember(vec![name.text], value);
+                S::Set { name, value } | S::FieldSet(name, _, value) => {
+                    let mut next = env
+                        .get(name.text)
+                        .ok_or_else(|| name.error("unknown binding"))?
+                        .clone();
+                    let mut ty = next.ty;
+                    let mut dest = &mut next.version;
+                    if let S::FieldSet(_, path, _) = stmt {
+                        for &k in path {
+                            let (site, field) = self.field(ty, dest, k)?;
+                            ty = field;
+                            dest = Rc::make_mut(dest).fields.entry(site).or_default();
+                        }
+                    }
+                    // RHS reads the old version even for overlapping paths.
+                    *dest = self.assigned(value, env, Some(ty))?.1;
+                    env.insert(name.text, next);
                 }
-                S::Branch { branch, .. } => self.exit(branch, &env)?,
+                S::Branch { branch, .. } => {
+                    self.exit(branch, env)?;
+                }
                 S::While {
                     condition, body, ..
                 } => {
-                    let b = self.table.intern(Type::Builtin("bool", None));
-                    self.expr(condition, &env, Some(b))?;
-                    let saved = self.tags.clone();
-                    self.guard(condition, true);
-                    self.block(body, env.clone())?;
-                    self.tags = saved;
-                }
-                S::FieldSet(t, path, value) => {
-                    let mut id = *env.get(t.text).ok_or_else(|| t.error("unknown binding"))?;
-                    let mut keys = vec![t.text];
-                    for k in path {
-                        id = self.field(id, self.tags.get(&keys).copied(), *k)?;
-                        keys.push(k.text);
+                    // Match structural loop admission. A mutable tag is not
+                    // invariant across a back edge, continue or break.
+                    for local in env.values_mut().filter(|v| v.mutable) {
+                        local.version = Version::default();
                     }
-                    self.expr(value, &env, Some(id))?;
-                    self.remember(keys, value);
+                    let b = self.table.intern(Type::Builtin("bool", None));
+                    self.expr(condition, env, Some(b))?;
+                    let mut iteration = env.clone();
+                    self.guard(condition, &mut iteration, true)?;
+                    self.block(body, &mut iteration)?;
                 }
                 S::Close(t, _) => return Err(t.error("unsupported generic mutation")),
             }
         }
-        self.exit(&b.exit, &env)
+        self.exit(&b.exit, env)
     }
 }
 
@@ -638,7 +797,6 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         owner: 0,
         args: vec![],
         result,
-        tags: Map::new(),
         results: Map::new(),
         nominal_keys: Map::new(),
         nominals: vec![],
@@ -674,7 +832,6 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
             .iter()
             .map(|&id| plan.concrete_type(id, f.name))
             .collect::<Result<Vec<_>>>()?;
-        plan.tags.clear();
         plan.results.clear();
         plan.owner = d;
         plan.args = args;
@@ -686,10 +843,17 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         types.sort_unstable();
         let mut env = Locals::new();
         for (t, ty) in &f.parameters {
-            env.insert(t.text, plan.concrete(ty.name)?);
+            env.insert(
+                t.text,
+                Local {
+                    ty: plan.concrete(ty.name)?,
+                    mutable: false,
+                    version: Version::default(),
+                },
+            );
         }
         plan.result = plan.concrete(f.result.name)?;
-        plan.block(&f.body, env)?;
+        plan.block(&f.body, &mut env)?;
         evidence.typed_instances.push(Instance {
             declaration: d,
             arguments,
