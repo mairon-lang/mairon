@@ -64,6 +64,33 @@ Proof.
 Qed.
 End Contracts.
 
+(* A call edge supplies an ordered argument substitution and a state
+   transition. A guard may restrict when a callee obligation is needed.
+   The graph, substitutions and transitions are premises of the model. *)
+Section Edges.
+Variable S : Type.
+Definition context := (list ty * S)%type.
+Definition obligation := context -> Prop.
+Definition edge := context -> context.
+Definition lift (enabled : context -> Prop) (next : edge)
+                (r : obligation) : obligation :=
+  fun c => enabled c -> r (next c).
+
+Theorem nested_edge : forall g h f k r c,
+  lift g f (lift h k r) c <->
+  lift (fun x => g x /\ h (f x)) (fun x => k (f x)) r c.
+Proof. unfold lift. firstorder. Qed.
+
+Theorem inherited_coverage : forall g f local called c,
+  Forall (fun r : obligation => r c) (local ++ map (lift g f) called) <->
+  Forall (fun r => r c) local /\
+  (g c -> Forall (fun r => r (f c)) called).
+Proof.
+  intros. rewrite Forall_app. apply and_iff_compat_l.
+  rewrite Forall_map. repeat rewrite Forall_forall. unfold lift. firstorder.
+Qed.
+End Edges.
+
 (* A key carries a module, a declaration and the complete ordered argument
    list. No property of Rust interning, parser sites or ABI layout is assumed. *)
 Definition key (m d : nat) (xs : list ty) := (m, d, xs).

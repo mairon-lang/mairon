@@ -1,0 +1,29 @@
+bundle Pair<T> {
+    left: T
+    right: T
+}
+
+either Reading<T> {
+    Missing
+    Present { value: T }
+}
+
+function larger<T>(pair: Pair<T>) -> T {
+    if pair.left > pair.right {
+        return pair.left
+    }
+    return pair.right
+}
+
+function peak<T>(reading: Reading<Pair<T>>, fallback: T) -> T {
+    if reading == Reading<Pair<T>>.Present {
+        return larger(reading.value)
+    }
+    return fallback
+}
+
+function main() -> natural {
+    bind pair to Pair<natural> { left: 17 right: 42 }
+    bind sample to Reading<Pair<natural>>.Present { value: pair }
+    return peak(sample, 0)
+}

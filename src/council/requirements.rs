@@ -1,0 +1,1155 @@
+//! Declaration proof checker. Rebind the original tree and consume each
+//! scoped obligation exactly once per context. This code has no access to
+//! Forge's type table, work list, resolver or generated instance names.
+use crate::{
+    budget,
+    instance::{ConcreteType, GenericEvidence, Requirements, Rule as R},
+    lexer::Token,
+    parser::{
+        Block, Composite, Exit, Expression as E, Function, Program, Statement as S, Templates,
+    },
+    Diagnostic,
+};
+use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+type Site = usize;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Ty {
+    Formal(Site),
+    Number(bool, Option<Site>),
+    Literal(i128),
+    Numeric,
+    Bool,
+    Unit,
+    // Original declaration and interned vector of ordered arguments.
+    App(Site, usize),
+    // A dependent projection needs a concrete shape. It remains mandatory
+    // in the operation stream and the concrete correspondence pass.
+    Dependent,
+}
+const NAT: u8 = 1;
+const INT: u8 = 16;
+const NUM: u8 = NAT | INT;
+const BOOL: u8 = 2;
+const UNIT: u8 = 4;
+const PRODUCT: u8 = 8;
+impl Ty {
+    fn class(self) -> u8 {
+        match self {
+            Self::Number(false, _) => NAT,
+            Self::Number(true, _) => INT,
+            Self::Literal(n) if n < 0 => INT,
+            Self::Literal(_) | Self::Numeric => NUM,
+            Self::Bool => BOOL,
+            Self::Unit => UNIT,
+            Self::App(..) => PRODUCT,
+            Self::Formal(_) | Self::Dependent => NUM | BOOL | UNIT | PRODUCT,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Binding {
+    site: Site,
+    ty: Ty,
+    mutable: bool,
+}
+type Scope<'a> = Map<&'a str, Binding>;
+struct Context<'a> {
+    owner: Token<'a>,
+    args: Vec<Ty>,
+    trace: Vec<Token<'a>>,
+}
+struct Kernel<'a, 'p> {
+    syntax: &'p Templates<'a>,
+    functions: Map<&'a str, &'p Function<'a>>,
+    composites: Map<Site, &'p Composite<'a>>,
+    names: Map<&'a str, Site>,
+    refinements: Map<Site, &'p crate::parser::Refinement<'a>>,
+    records: Map<Site, &'p Requirements>,
+    vectors: Vec<Vec<Ty>>,
+    keys: Map<Vec<Ty>, usize>,
+    queue: VecDeque<Context<'a>>,
+    active: Vec<Token<'a>>,
+    visited: Set<(Site, usize)>,
+    restrictions: Map<Site, u8>,
+    representatives: Map<Site, Site>,
+    depths: Vec<usize>,
+    remaining: usize,
+}
+struct Proof<'a, 'p, 'k> {
+    db: &'k mut Kernel<'a, 'p>,
+    context: Context<'a>,
+    rest: &'p [(Site, R)],
+    result: Ty,
+    paths: Map<Site, Vec<Site>>,
+    facts: Map<Vec<Site>, Set<Site>>,
+    qualifiers: Map<Site, (Site, Site)>,
+    tests: Set<Site>,
+}
+fn limit(t: Token) -> Diagnostic {
+    t.property(
+        "F1502",
+        "resource-limit",
+        "generic requirement replay capacity exhausted",
+    )
+}
+impl<'a, 'p> Kernel<'a, 'p> {
+    fn charge(&mut self, t: Token, n: usize) -> Result<()> {
+        self.remaining = self.remaining.checked_sub(n).ok_or_else(|| limit(t))?;
+        Ok(())
+    }
+    fn intern(&mut self, t: Token, xs: Vec<Ty>) -> Result<usize> {
+        self.charge(t, 1 + xs.len())?;
+        let depth = xs
+            .iter()
+            .filter_map(|ty| {
+                if let Ty::App(_, i) = ty {
+                    Some(self.depths[*i] + 1)
+                } else {
+                    None
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        if depth >= 64 {
+            return Err(limit(t));
+        }
+        Ok(*self.keys.entry(xs.clone()).or_insert_with(|| {
+            self.depths.push(depth);
+            let i = self.vectors.len();
+            self.vectors.push(xs);
+            i
+        }))
+    }
+    fn params(&self, d: Site) -> &'p [Token<'a>] {
+        self.syntax.parameters.get(&d).map_or(&[], Vec::as_slice)
+    }
+    fn children(&self, t: Token) -> &'p [Token<'a>] {
+        self.syntax
+            .arguments
+            .get(&t.offset)
+            .map_or(&[], Vec::as_slice)
+    }
+    fn ty(&mut self, t: Token, owner: Site, subst: &[Ty]) -> Result<Ty> {
+        self.charge(t, 1)?;
+        let children = self.children(t);
+        if children.is_empty() {
+            if let Some(i) = self.params(owner).iter().position(|p| p.text == t.text) {
+                return subst
+                    .get(i)
+                    .copied()
+                    .ok_or_else(|| t.error("missing type substitution"));
+            }
+            match t.text {
+                "bool" => return Ok(Ty::Bool),
+                "unit" => return Ok(Ty::Unit),
+                "natural" | "integer" => return Ok(Ty::Number(t.text == "integer", None)),
+                _ => (),
+            }
+        }
+        let d = *self
+            .names
+            .get(t.text)
+            .ok_or_else(|| t.error(format!("unknown or protected type '{}'", t.text)))?;
+        if self.params(d).len() != children.len() {
+            return Err(t.error("wrong generic argument count"));
+        }
+        if let Some(r) = self.refinements.get(&d) {
+            return Ok(Ty::Number(r.base.text == "integer", Some(d)));
+        }
+        let mut xs = vec![];
+        for &c in children {
+            xs.push(self.ty(c, owner, subst)?);
+        }
+        let key = self.intern(t, xs.clone())?;
+        // A type use imports the field and predicate requirements even if
+        // its enclosing function has no executable application.
+        if !self.active.is_empty() && !xs.is_empty() && !self.visited.contains(&(d, key)) {
+            let chain = self.active.clone();
+            self.enqueue(self.composites[&d].name, xs, &chain)?;
+        }
+        Ok(Ty::App(d, key))
+    }
+    // Bind concrete contexts using only the supplied identities. Generic
+    // replay separately checks these edges and arguments against every call.
+    fn instances(&mut self, g: &GenericEvidence) -> Result<()> {
+        let invalid = || Diagnostic(0, 1, "invalid requirement instance identity".into());
+        let refinements = &self.refinements.clone();
+        let convert = |xs: &[ConcreteType], nominals: &[Ty]| -> Result<Vec<Ty>> {
+            xs.iter()
+                .map(|arg| {
+                    Ok(match *arg {
+                        ConcreteType::Bool => Ty::Bool,
+                        ConcreteType::Unit => Ty::Unit,
+                        ConcreteType::Natural => Ty::Number(false, None),
+                        ConcreteType::Integer => Ty::Number(true, None),
+                        ConcreteType::Refinement(d) => Ty::Number(
+                            refinements.get(&d).ok_or_else(invalid)?.base.text == "integer",
+                            Some(d),
+                        ),
+                        ConcreteType::Composite(i) => *nominals.get(i).ok_or_else(invalid)?,
+                    })
+                })
+                .collect()
+        };
+        let mut nominals = vec![];
+        for c in &g.nominals {
+            let t = self
+                .composites
+                .get(&c.declaration)
+                .ok_or_else(invalid)?
+                .name;
+            let args = convert(&c.arguments, &nominals)?;
+            if self.params(t.offset).len() != args.len() {
+                return Err(invalid());
+            }
+            nominals.push(Ty::App(t.offset, self.intern(t, args.clone())?));
+            if !args.is_empty() {
+                self.enqueue(t, args, &[])?;
+            }
+        }
+        let names: Map<_, _> = self
+            .functions
+            .values()
+            .map(|f| (f.name.offset, f.name))
+            .collect();
+        let mut reached = Set::new();
+        let mut todo = VecDeque::new();
+        for (i, f) in g.typed_instances.iter().enumerate() {
+            if self.params(f.declaration).is_empty() {
+                todo.push_back((i, vec![]));
+            }
+        }
+        while let Some((i, mut chain)) = todo.pop_front() {
+            if !reached.insert(i) {
+                continue;
+            }
+            let f = g.typed_instances.get(i).ok_or_else(invalid)?;
+            let t = *names.get(&f.declaration).ok_or_else(invalid)?;
+            let args = convert(&f.arguments, &nominals)?;
+            if args.len() != self.params(f.declaration).len() {
+                return Err(invalid());
+            }
+            if !args.is_empty() {
+                self.enqueue(t, args, &chain)?;
+            }
+            if chain.len() < 64 {
+                chain.push(t);
+            }
+            self.charge(t, f.calls.len())?;
+            for &(_, target) in &f.calls {
+                todo.push_back((target, chain.clone()));
+            }
+        }
+        if reached.len() != g.typed_instances.len() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn enqueue(&mut self, owner: Token<'a>, args: Vec<Ty>, trace: &[Token<'a>]) -> Result<()> {
+        if trace.len() >= 64 {
+            return Err(limit(owner));
+        }
+        if !self.composites.contains_key(&owner.offset)
+            && trace.iter().any(|t| t.offset == owner.offset)
+        {
+            return Err(owner.error("recursive generic call graph"));
+        }
+        let key = self.intern(owner, args.clone())?;
+        if self.visited.insert((owner.offset, key)) {
+            let mut trace = trace.to_vec();
+            trace.push(owner);
+            self.queue.push_back(Context { owner, args, trace });
+        }
+        Ok(())
+    }
+    // Compatibility can link different binders through a call or nested
+    // application. Intersect their permitted families at the common root.
+    fn representative(&mut self, mut id: Site) -> Site {
+        while let Some(&next) = self.representatives.get(&id) {
+            if let Some(&parent) = self.representatives.get(&next) {
+                self.representatives.insert(id, parent);
+            }
+            id = next;
+        }
+        id
+    }
+    fn require(&mut self, t: Token, ty: Ty, classes: u8, operation: &str) -> Result<()> {
+        let mut allowed = ty.class() & classes;
+        if let Ty::Formal(i) = ty {
+            let root = self.representative(i);
+            let entry = self.restrictions.entry(root).or_insert(ty.class());
+            *entry &= classes;
+            allowed = *entry;
+        }
+        if allowed == 0 {
+            return Err(t.property(
+                "F1503",
+                "generic-requirement",
+                format!(
+                    "unsatisfied {operation} requirement for {}",
+                    match ty {
+                        Ty::Number(_, Some(d)) => self.refinements[&d].name.text,
+                        Ty::Number(true, _) => "integer",
+                        Ty::Number(false, _) => "natural",
+                        Ty::Literal(_) | Ty::Numeric => "numerical literal",
+                        Ty::Bool => "bool",
+                        Ty::Unit => "unit",
+                        Ty::App(d, _) => self.composites[&d].name.text,
+                        _ => "type parameter with incompatible requirements",
+                    }
+                ),
+            ));
+        }
+        Ok(())
+    }
+    fn compatible(&mut self, t: Token, a: Ty, b: Ty) -> Result<()> {
+        if let (Ty::Formal(i), Ty::Formal(j)) = (a, b) {
+            let (x, y) = (self.representative(i), self.representative(j));
+            if x != y {
+                let allowed = self.restrictions.get(&x).copied().unwrap_or(a.class());
+                self.require(t, b, allowed, "related parameter")?;
+                self.representatives.insert(x, y);
+            }
+        }
+        if matches!((a,b),(Ty::Number(x,_),Ty::Number(y,_)) if x!=y) {
+            return Err(t.error("cannot mix numerical families in a generic expression"));
+        }
+        self.require(t, a, b.class(), "type compatibility")?;
+        self.require(t, b, a.class(), "type compatibility")?;
+        match (a, b) {
+            (Ty::Literal(n), Ty::Number(s, r)) | (Ty::Number(s, r), Ty::Literal(n)) => {
+                if !s && n < 0 {
+                    return Err(t.error("negative literal cannot satisfy natural"));
+                }
+                if let Some(d) = r {
+                    if let Some(domain) = super::interval::domain(self.refinements[&d]) {
+                        if !domain.permits(n) {
+                            return Err(t.error("literal violates declared refinement"));
+                        }
+                    }
+                }
+            }
+            (Ty::App(d, i), Ty::App(e, j)) => {
+                if d != e {
+                    return Err(t.error("nominal composite type mismatch"));
+                }
+                if i != j {
+                    let n = self.vectors[i].len();
+                    self.charge(t, n)?;
+                    for k in 0..n {
+                        let (x, y) = (self.vectors[i][k], self.vectors[j][k]);
+                        if matches!((x, y), (Ty::Number(..), Ty::Number(..))) && x != y {
+                            return Err(t.error("nominal type argument mismatch"));
+                        }
+                        self.compatible(t, x, y)?;
+                    }
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+impl<'a, 'p> Proof<'a, 'p, '_> {
+    fn eat(&mut self, t: Token, rule: R) -> Result<()> {
+        self.db.charge(t, 1)?;
+        let Some(((site, actual), rest)) = self.rest.split_first() else {
+            return Err(t.error("missing generic requirement"));
+        };
+        if *site != t.offset || *actual != rule {
+            return Err(t.error("incorrect generic requirement or dependency"));
+        }
+        self.rest = rest;
+        Ok(())
+    }
+    fn ty(&mut self, t: Token) -> Result<Ty> {
+        self.db.ty(t, self.context.owner.offset, &self.context.args)
+    }
+    fn lookup(&self, n: Token, env: &Scope) -> Result<Binding> {
+        env.get(n.text)
+            .copied()
+            .ok_or_else(|| n.error("unknown value in generic requirement"))
+    }
+    // Paths start at a binding or temporary and continue by original field
+    // declaration. A missing entry denotes the whole alternative set.
+    fn path(&self, e: &E) -> Vec<Site> {
+        let s = e.site().offset;
+        self.paths.get(&s).cloned().unwrap_or_else(|| vec![s])
+    }
+    fn copy(&mut self, src: &E, dst: &[Site]) -> Result<()> {
+        if self.facts.is_empty() {
+            return Ok(());
+        }
+        let origin = self.path(src);
+        self.db.charge(src.site(), self.facts.len())?;
+        let mut next = vec![];
+        for (path, set) in &self.facts {
+            if let Some(tail) = path.strip_prefix(origin.as_slice()) {
+                self.db
+                    .charge(src.site(), dst.len() + tail.len() + set.len())?;
+                next.push(([dst, tail].concat(), set.clone()));
+            }
+        }
+        self.facts.retain(|p, _| !p.starts_with(dst));
+        self.facts.extend(next);
+        Ok(())
+    }
+    fn assume(&mut self, e: &E, taken: bool) -> Result<bool> {
+        if let E::Binary(op, x, y) = e {
+            if op.text == "&&" && taken {
+                let live = self.assume(x, true)?;
+                return Ok(self.assume(y, true)? && live);
+            }
+            if matches!(op.text, "==" | "!=") {
+                if let Some(&(d, tag)) = self.qualifiers.get(&y.site().offset) {
+                    let path = self.path(x);
+                    let variants = &self.db.composites[&d].variants;
+                    self.db.charge(*op, variants.len())?;
+                    let set = self
+                        .facts
+                        .entry(path)
+                        .or_insert_with(|| variants.iter().map(|(n, _)| n.offset).collect());
+                    return Ok(super::structure::narrow(
+                        set,
+                        tag,
+                        taken == (op.text == "=="),
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+    fn project(&mut self, base: Ty, k: Token, path: &mut Vec<Site>) -> Result<Ty> {
+        let tag = if let Ty::App(d, _) = base {
+            let vs = &self.db.composites[&d].variants;
+            match vs.len() {
+                0 => None,
+                1 => Some(vs[0].0.offset),
+                _ => Some(
+                    *self
+                        .facts
+                        .get(path)
+                        .filter(|s| s.len() == 1)
+                        .and_then(|s| s.first())
+                        .ok_or_else(|| {
+                            k.error("payload access requires an established alternative")
+                        })?,
+                ),
+            }
+        } else {
+            None
+        };
+        let (ty, field) = self.field(base, k, tag)?;
+        path.push(field);
+        Ok(ty)
+    }
+    fn field(&mut self, base: Ty, k: Token, tag: Option<Site>) -> Result<(Ty, Site)> {
+        self.db.require(k, base, PRODUCT, "field projection")?;
+        let Ty::App(d, i) = base else {
+            return Ok((Ty::Dependent, k.offset));
+        };
+        let c = self.db.composites[&d];
+        let fields = if let Some(tag) = tag {
+            &c.variants
+                .iter()
+                .find(|(v, _)| v.offset == tag)
+                .ok_or_else(|| k.error("unknown alternative"))?
+                .1
+        } else {
+            &c.fields
+        };
+        let &(n, t) = fields
+            .iter()
+            .find(|(n, _)| n.text == k.text)
+            .ok_or_else(|| k.error("unknown field in generic declaration"))?;
+        self.db.charge(k, self.db.vectors[i].len())?;
+        let args = self.db.vectors[i].clone();
+        Ok((self.db.ty(t, d, &args)?, n.offset))
+    }
+    fn qualifier(&mut self, n: Token) -> Result<Ty> {
+        let id = *self
+            .db
+            .names
+            .get(n.text)
+            .ok_or_else(|| n.error("missing nominal qualifier"))?;
+        self.eat(n, R::Type(id))?;
+        let ty = self.ty(n)?;
+        if !matches!(ty,Ty::App(d,_) if d==id) {
+            return Err(n.error("invalid nominal qualifier"));
+        }
+        Ok(ty)
+    }
+    fn constructor(&mut self, base: &E<'a>) -> Result<(Ty, Option<Site>, usize)> {
+        let (root, tag) = if let E::Field(x, k) = base {
+            self.eat(*k, R::Select(x.site().offset))?;
+            (&**x, Some(*k))
+        } else {
+            (base, None)
+        };
+        let E::Atom(n) = root else {
+            return Err(base.site().error("invalid constructor"));
+        };
+        let ty = self.qualifier(*n)?;
+        let Ty::App(d, _) = ty else { unreachable!() };
+        let c = self.db.composites[&d];
+        if let Some(k) = tag {
+            let (v, fs) = c
+                .variants
+                .iter()
+                .find(|(v, _)| v.text == k.text)
+                .ok_or_else(|| k.error("unknown alternative"))?;
+            Ok((ty, Some(v.offset), fs.len()))
+        } else if c.variants.is_empty() {
+            Ok((ty, None, c.fields.len()))
+        } else {
+            Err(n.error("expected a qualified alternative"))
+        }
+    }
+    fn match_formal(
+        &mut self,
+        site: Token,
+        owner: Site,
+        formal: Token,
+        actual: Ty,
+        args: &mut [Option<Ty>],
+    ) -> Result<()> {
+        if let Some(i) = self
+            .db
+            .params(owner)
+            .iter()
+            .position(|p| p.text == formal.text)
+        {
+            if let Some(prior) = args[i] {
+                self.db.compatible(site, prior, actual)?;
+                if matches!((prior, actual), (Ty::Number(..), Ty::Number(..))) && prior != actual {
+                    return Err(site.error("conflicting types in generic call"));
+                }
+                if !matches!(prior, Ty::Literal(_) | Ty::Dependent) {
+                    return Ok(());
+                }
+            }
+            args[i] = Some(actual);
+        } else if let Ty::App(_, i) = actual {
+            let xs = self.db.children(formal);
+            if xs.len() == self.db.vectors[i].len() {
+                for (j, &child) in xs.iter().enumerate() {
+                    self.match_formal(site, owner, child, self.db.vectors[i][j], args)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn invoke(&mut self, t: Token, xs: &[E<'a>], env: &Scope<'a>) -> Result<Ty> {
+        let f = *self
+            .db
+            .functions
+            .get(t.text)
+            .ok_or_else(|| t.error("missing call declaration"))?;
+        let d = f.name.offset;
+        self.eat(
+            t,
+            R::Invoke(d, xs.iter().map(|x| x.site().offset).collect()),
+        )?;
+        if f.parameters.len() != xs.len() {
+            return Err(t.error("wrong argument count"));
+        }
+        let mut args = vec![None; self.db.params(d).len()];
+        let mut values = vec![];
+        for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
+            let actual = self.expr(x, env)?;
+            self.match_formal(t, d, ty.name, actual, &mut args)?;
+            values.push(actual);
+        }
+        let args: Vec<_> = args
+            .into_iter()
+            .map(|a| match a {
+                Some(Ty::Literal(n)) if n < 0 => Ty::Number(true, None),
+                Some(Ty::Literal(_)) => Ty::Numeric,
+                Some(x) => x,
+                None => Ty::Dependent,
+            })
+            .collect();
+        for (value, (_, ty)) in values.into_iter().zip(&f.parameters) {
+            let formal = self.db.ty(ty.name, d, &args)?;
+            self.db.compatible(t, value, formal)?;
+        }
+        let out = self.db.ty(f.result.name, d, &args)?;
+        if !args.is_empty() {
+            self.db.enqueue(f.name, args, &self.context.trace)?;
+        }
+        Ok(out)
+    }
+    fn expr(&mut self, e: &E<'a>, env: &Scope<'a>) -> Result<Ty> {
+        let t = e.site();
+        match e {
+            E::Atom(n) if n.boolean() || n.kind == "number" => {
+                self.eat(t, R::Literal)?;
+                if n.boolean() {
+                    Ok(Ty::Bool)
+                } else {
+                    Ok(Ty::Literal(n.integer()?))
+                }
+            }
+            E::Atom(n) => {
+                let x = self.lookup(*n, env)?;
+                self.eat(t, R::Copy(x.site))?;
+                self.paths.insert(t.offset, vec![x.site]);
+                Ok(x.ty)
+            }
+            E::Call(None, _, xs) => self.invoke(t, xs, env),
+            E::Construct(base, fields) => {
+                self.eat(
+                    t,
+                    R::Construct(
+                        fields
+                            .iter()
+                            .map(|(k, x)| (k.offset, x.site().offset))
+                            .collect(),
+                    ),
+                )?;
+                let (ty, tag, count) = self.constructor(base)?;
+                if let Some(v) = tag {
+                    self.facts.insert(vec![t.offset], Set::from([v]));
+                }
+                let mut seen = Set::new();
+                if fields.len() != count {
+                    return Err(t.error("incomplete generic constructor"));
+                }
+                for (k, x) in fields {
+                    if !seen.insert(k.text) {
+                        return Err(k.error("duplicate initializer"));
+                    }
+                    let (expected, field) = self.field(ty, *k, tag)?;
+                    let actual = self.expr(x, env)?;
+                    self.db.compatible(*k, actual, expected)?;
+                    self.copy(x, &[t.offset, field])?;
+                }
+                Ok(ty)
+            }
+            E::Field(base, k) => {
+                if matches!(&**base,E::Atom(n) if !env.contains_key(n.text)&&self.db.names.contains_key(n.text))
+                {
+                    let (ty, tag, arity) = self.constructor(e)?;
+                    if arity != 0 && !self.tests.contains(&t.offset) {
+                        return Err(t.error("missing alternative payload"));
+                    }
+                    if let (Ty::App(d, _), Some(v)) = (ty, tag) {
+                        self.qualifiers.insert(t.offset, (d, v));
+                        self.facts.insert(vec![t.offset], Set::from([v]));
+                    }
+                    return Ok(ty);
+                }
+                self.eat(*k, R::Select(base.site().offset))?;
+                let ty = self.expr(base, env)?;
+                let mut path = self.path(base);
+                let result = self.project(ty, *k, &mut path)?;
+                self.paths.insert(k.offset, path);
+                Ok(result)
+            }
+            E::Negate(_, x) => {
+                self.eat(t, R::Negate(x.site().offset))?;
+                let a = self.expr(x, env)?;
+                self.db.require(t, a, INT, "negation")?;
+                if matches!(a, Ty::Number(false, _)) {
+                    return Err(t.error("negation requires integer"));
+                }
+                Ok(if let Ty::Literal(n) = a {
+                    Ty::Literal(n.checked_neg().ok_or_else(|| limit(t))?)
+                } else {
+                    Ty::Number(true, None)
+                })
+            }
+            E::Binary(op, x, y) => {
+                let (l, r) = (x.site().offset, y.site().offset);
+                let equality = matches!(op.text, "==" | "!=");
+                if equality && matches!(&**y, E::Field(..)) {
+                    self.tests.insert(r);
+                }
+                let rule = if equality {
+                    R::Equality(op.text.into(), l, r)
+                } else if op.comparison() {
+                    R::Order(op.text.into(), l, r)
+                } else if op.text == "&&" {
+                    R::And(l, r)
+                } else {
+                    R::Arithmetic(op.text.into(), l, r)
+                };
+                self.eat(t, rule)?;
+                let a = self.expr(x, env)?;
+                if op.text == "&&" {
+                    let saved = self.facts.clone();
+                    self.assume(x, true)?;
+                    let b = self.expr(y, env)?;
+                    self.facts = saved;
+                    self.db.require(t, a, BOOL, "conditional observation")?;
+                    self.db.require(t, b, BOOL, "conditional observation")?;
+                    return Ok(Ty::Bool);
+                }
+                let b = self.expr(y, env)?;
+                if !equality {
+                    let need = if op.comparison() {
+                        "ordering"
+                    } else {
+                        "arithmetic"
+                    };
+                    self.db.require(t, a, NUM, need)?;
+                    self.db.require(t, b, NUM, need)?;
+                }
+                let family = |v| {
+                    if let Ty::Number(s, _) = v {
+                        Ty::Number(s, None)
+                    } else {
+                        v
+                    }
+                };
+                self.db.compatible(t, family(a), family(b))?;
+                if op.comparison() {
+                    return Ok(Ty::Bool);
+                }
+                if matches!(op.text, "/" | "%") && b == Ty::Literal(0) {
+                    return Err(t.error("zero divisor in generic declaration"));
+                }
+                if let (Ty::Literal(a), Ty::Literal(b)) = (a, b) {
+                    let constant = match op.text {
+                        "+" => a.checked_add(b),
+                        "-" => a.checked_sub(b),
+                        "*" => a.checked_mul(b),
+                        "/" => a.checked_div(b),
+                        "%" => a.checked_rem(b),
+                        _ => None,
+                    };
+                    return constant.map(Ty::Literal).ok_or_else(|| limit(t));
+                }
+                Ok(if matches!(a, Ty::Literal(_)) {
+                    family(b)
+                } else {
+                    family(a)
+                })
+            }
+            _ => Err(t.error("unsupported generic operation")),
+        }
+    }
+    fn block(&mut self, b: &Block<'a>, mut env: Scope<'a>) -> Result<bool> {
+        for stmt in &b.statements {
+            match stmt {
+                S::Bind {
+                    name,
+                    annotation,
+                    value,
+                    mutable,
+                } => {
+                    self.eat(*name, R::Bind(value.site().offset, *mutable))?;
+                    let actual = self.expr(value, &env)?;
+                    self.copy(value, &[name.offset])?;
+                    let ty = if let Some(ann) = annotation {
+                        let expected = self.ty(ann.name)?;
+                        self.db.compatible(*name, actual, expected)?;
+                        expected
+                    } else if *mutable && matches!(actual, Ty::Literal(_)) {
+                        Ty::Numeric
+                    } else {
+                        actual
+                    };
+                    if env
+                        .insert(
+                            name.text,
+                            Binding {
+                                site: name.offset,
+                                ty,
+                                mutable: *mutable,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(name.error("duplicate local"));
+                    }
+                }
+                S::Set { name, value } | S::FieldSet(name, _, value) => {
+                    let v = self.lookup(*name, &env)?;
+                    if !v.mutable {
+                        return Err(name.error("immutable assignment target"));
+                    }
+                    let path = if let S::FieldSet(_, path, _) = stmt {
+                        path.as_slice()
+                    } else {
+                        &[]
+                    };
+                    self.eat(
+                        *name,
+                        R::Replace(
+                            v.site,
+                            path.iter().map(|k| k.offset).collect(),
+                            value.site().offset,
+                        ),
+                    )?;
+                    let mut ty = v.ty;
+                    let mut dst = vec![v.site];
+                    for k in path {
+                        ty = self.project(ty, *k, &mut dst)?;
+                    }
+                    let actual = self.expr(value, &env)?;
+                    self.db.compatible(*name, actual, ty)?;
+                    self.copy(value, &dst)?;
+                }
+                S::Branch { branch, .. } => {
+                    self.exit(branch, &env)?;
+                }
+                S::While {
+                    site,
+                    condition,
+                    body,
+                } => {
+                    self.eat(*site, R::Loop(condition.site().offset))?;
+                    let mutable: Set<_> =
+                        env.values().filter(|v| v.mutable).map(|v| v.site).collect();
+                    self.facts.retain(|p, _| !mutable.contains(&p[0]));
+                    let test = self.expr(condition, &env)?;
+                    self.db.require(*site, test, BOOL, "loop observation")?;
+                    let saved = self.facts.clone();
+                    self.assume(condition, true)?;
+                    self.block(body, env.clone())?;
+                    self.facts = saved;
+                    self.eat(*site, R::End)?;
+                }
+                S::Close(t, _) => return Err(t.error("illegal resource requirement")),
+            }
+        }
+        self.exit(&b.exit, &env)
+    }
+    fn exit(&mut self, e: &Exit<'a>, env: &Scope<'a>) -> Result<bool> {
+        let site = match e {
+            Exit::Fallthrough(t) => {
+                self.eat(*t, R::Fallthrough)?;
+                return Ok(true);
+            }
+            Exit::Unreachable(t) => {
+                self.eat(*t, R::Unreachable)?;
+                return Ok(false);
+            }
+            Exit::Return(x) => {
+                self.eat(x.site(), R::Transfer)?;
+                let value = self.expr(x, env)?;
+                self.db.compatible(x.site(), value, self.result)?;
+                return Ok(false);
+            }
+            Exit::ReturnUnit(t) => {
+                self.eat(*t, R::ReturnUnit)?;
+                self.db.require(*t, self.result, UNIT, "unit return")?;
+                return Ok(false);
+            }
+            Exit::Break { site, header } => {
+                self.eat(*site, R::Break(header.offset))?;
+                return Ok(false);
+            }
+            Exit::Continue { site, header } => {
+                self.eat(*site, R::Continue(header.offset))?;
+                return Ok(false);
+            }
+            Exit::If {
+                name, op, bound, ..
+            } => {
+                let x = self.lookup(*name, env)?;
+                self.eat(*op, R::Test(x.site, op.text.into(), *bound))?;
+                self.db.require(*op, x.ty, NUM, "numerical guard")?;
+                *op
+            }
+            Exit::When { condition, .. } => {
+                self.eat(condition.site(), R::Observe)?;
+                let test = self.expr(condition, env)?;
+                self.db
+                    .require(condition.site(), test, BOOL, "conditional observation")?;
+                condition.site()
+            }
+            Exit::Open { name: t, .. } | Exit::Shadow(t, _) => {
+                return Err(t.error("illegal generic authority"))
+            }
+        };
+        let [yes, no] = e.arms().unwrap();
+        let before = self.facts.clone();
+        let yt = if let Exit::When { condition, .. } = e {
+            self.assume(condition, true)?
+        } else {
+            true
+        };
+        let a = self.block(yes, env.clone())? && yt;
+        let mut positive = std::mem::replace(&mut self.facts, before);
+        self.eat(site, R::Else)?;
+        let nt = if let Exit::When { condition, .. } = e {
+            self.assume(condition, false)?
+        } else {
+            true
+        };
+        let b = self.block(no, env.clone())? && nt;
+        self.eat(site, R::End)?;
+        if a {
+            if b {
+                positive.retain(|path, tags| {
+                    let Some(other) = self.facts.get(path) else {
+                        return false;
+                    };
+                    tags.extend(other);
+                    true
+                });
+            }
+            self.facts = positive;
+        }
+        Ok(a || b)
+    }
+    fn run(&mut self) -> Result<()> {
+        let owner = self.context.owner;
+        if let Some(&c) = self.db.composites.get(&owner.offset) {
+            for (name, t) in c
+                .fields
+                .iter()
+                .chain(c.variants.iter().flat_map(|(_, fs)| fs))
+            {
+                self.eat(*name, R::Field(t.offset))?;
+                self.ty(*t)?;
+            }
+            if let Some(e) = &c.contract {
+                self.eat(e.site(), R::Contract)?;
+                if super::structure::resolve(e, &|path| path.last().map(|t| t.offset)).is_none() {
+                    return Err(e.site().error("expected a mathematical field predicate"));
+                }
+                let ty = Ty::App(
+                    owner.offset,
+                    self.db.intern(owner, self.context.args.clone())?,
+                );
+                let test = self.expr(
+                    e,
+                    &Map::from([(
+                        "itself",
+                        Binding {
+                            ty,
+                            site: owner.offset,
+                            mutable: false,
+                        },
+                    )]),
+                )?;
+                self.db
+                    .require(e.site(), test, BOOL, "composite contract")?;
+            }
+        } else {
+            let f = self.db.functions[owner.text];
+            let mut env = Map::new();
+            for (n, t) in &f.parameters {
+                let ty = self.ty(t.name)?;
+                if env
+                    .insert(
+                        n.text,
+                        Binding {
+                            site: n.offset,
+                            ty,
+                            mutable: false,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(n.error("duplicate parameter"));
+                }
+            }
+            self.result = self.ty(f.result.name)?;
+            if self.block(&f.body, env)? {
+                self.db
+                    .require(owner, self.result, UNIT, "missing return")?;
+            }
+        }
+        if !self.rest.is_empty() {
+            return Err(owner.error("extraneous generic requirements"));
+        }
+        Ok(())
+    }
+}
+
+impl Kernel<'_, '_> {
+    // Expand stored fields only. An argument in a phantom position does not
+    // cause a recursive layout. Repeated concrete applications on one path do.
+    fn layout(&mut self, t: Token, ty: Ty, path: &mut Set<Ty>) -> Result<()> {
+        let Ty::App(d, i) = ty else { return Ok(()) };
+        if path.len() >= 64 {
+            return Err(limit(t));
+        }
+        if !path.insert(ty) {
+            return Err(t.error("recursive generic storage"));
+        }
+        let c = self.composites[&d];
+        self.charge(t, self.vectors[i].len() + 1)?;
+        let args = self.vectors[i].clone();
+        for (_, k) in c
+            .fields
+            .iter()
+            .chain(c.variants.iter().flat_map(|(_, fs)| fs))
+        {
+            let child = self.ty(*k, d, &args)?;
+            self.layout(*k, child, path)?;
+        }
+        path.remove(&ty);
+        Ok(())
+    }
+}
+pub(crate) fn check<'a>(
+    p: &Program<'a>,
+    s: &Templates<'a>,
+    records: &[Requirements],
+    instances: Option<&GenericEvidence>,
+) -> Result<()> {
+    let mut db = Kernel {
+        syntax: s,
+        functions: p.functions.iter().map(|f| (f.name.text, f)).collect(),
+        composites: p.composites.iter().map(|c| (c.name.offset, c)).collect(),
+        names: p
+            .composites
+            .iter()
+            .map(|c| (c.name.text, c.name.offset))
+            .chain(p.types.iter().map(|r| (r.name.text, r.name.offset)))
+            .collect(),
+        refinements: p.types.iter().map(|r| (r.name.offset, r)).collect(),
+        records: Map::new(),
+        vectors: vec![],
+        keys: Map::new(),
+        queue: VecDeque::new(),
+        active: vec![],
+        visited: Set::new(),
+        restrictions: Map::new(),
+        representatives: Map::new(),
+        depths: vec![],
+        remaining: budget::TOKENS * 8,
+    };
+    let mut rows = records.iter();
+    for c in &p.composites {
+        let mut tags = Set::new();
+        for (v, _) in &c.variants {
+            if !tags.insert(v.text) {
+                return Err(v.error("duplicate alternative"));
+            }
+        }
+        for fields in std::iter::once(&c.fields).chain(c.variants.iter().map(|(_, fs)| fs)) {
+            let mut names = Set::new();
+            for (k, _) in fields {
+                if !names.insert(k.text) {
+                    return Err(k.error("duplicate field"));
+                }
+            }
+        }
+    }
+    for t in p
+        .composites
+        .iter()
+        .map(|c| c.name)
+        .chain(p.functions.iter().map(|f| f.name))
+    {
+        let Some(params) = s.parameters.get(&t.offset) else {
+            continue;
+        };
+        let row = rows
+            .next()
+            .ok_or_else(|| t.error("missing declaration requirements"))?;
+        let mut names = Set::new();
+        if row.declaration != t.offset
+            || row
+                .parameters
+                .iter()
+                .copied()
+                .ne(params.iter().map(|p| p.offset))
+            || params.iter().any(|p| !names.insert(p.text))
+        {
+            return Err(t.error("wrong generic declaration identity"));
+        }
+        if let Some(f) = db
+            .functions
+            .get(t.text)
+            .filter(|f| f.name.offset == t.offset)
+        {
+            if t.text == "main" {
+                return Err(t.error("entry requires a concrete signature"));
+            }
+            let mut stack: Vec<_> = f.parameters.iter().map(|(_, ty)| ty.name).collect();
+            stack.push(f.result.name);
+            while let Some(k) = stack.pop() {
+                names.remove(k.text);
+                stack.extend_from_slice(db.children(k));
+            }
+            if !names.is_empty() {
+                return Err(t.error("uninferable type parameter"));
+            }
+        }
+        let args: Vec<_> = params.iter().map(|p| Ty::Formal(p.offset)).collect();
+        if db.composites.contains_key(&t.offset) {
+            let root = Ty::App(t.offset, db.intern(t, args.clone())?);
+            db.layout(t, root, &mut Set::new())?;
+        }
+        db.records.insert(t.offset, row);
+        db.enqueue(t, args, &[])?;
+    }
+    if rows.next().is_some() {
+        return Err(Diagnostic(0, 1, "extra declaration requirements".into()));
+    }
+    // Check declaration recursion independently of context memoization.
+    // In particular a cycle can converge on a previously seen substitution.
+    let mut incoming: Map<_, _> = db.records.keys().map(|&d| (d, 0usize)).collect();
+    for row in records {
+        for (_, op) in &row.operations {
+            if let R::Invoke(target, _) = op {
+                if let Some(n) = incoming.get_mut(target) {
+                    *n += 1;
+                }
+            }
+        }
+    }
+    let mut ready: Vec<_> = incoming
+        .iter()
+        .filter_map(|(&k, &n)| (n == 0).then_some(k))
+        .collect();
+    while let Some(k) = ready.pop() {
+        for (_, op) in &db.records[&k].operations {
+            if let R::Invoke(target, _) = op {
+                if let Some(n) = incoming.get_mut(target) {
+                    *n -= 1;
+                    if *n == 0 {
+                        ready.push(*target)
+                    }
+                }
+            }
+        }
+    }
+    if let Some(f) = p
+        .functions
+        .iter()
+        .find(|f| incoming.get(&f.name.offset).is_some_and(|&n| n > 0))
+    {
+        return Err(f.name.error("recursive generic call graph"));
+    }
+    if let Some(g) = instances {
+        db.instances(g)?;
+    }
+    while let Some(context) = db.queue.pop_front() {
+        db.active.clone_from(&context.trace);
+        let rest = &db.records[&context.owner.offset].operations;
+        let mut proof = Proof {
+            db: &mut db,
+            context,
+            rest,
+            result: Ty::Unit,
+            paths: Map::new(),
+            facts: Map::new(),
+            qualifiers: Map::new(),
+            tests: Set::new(),
+        };
+        if let Err(mut err) = proof.run() {
+            let chain = proof
+                .context
+                .trace
+                .iter()
+                .map(|t| t.text)
+                .collect::<Vec<_>>();
+            err.2.text = format!("{} in {}", err.2.text, chain.join(" -> "));
+            let site = err.0;
+            return Err(
+                err.evidence(serde_json::json!({"requirement_chain":chain,"operation_site":site}))
+            );
+        }
+    }
+    Ok(())
+}

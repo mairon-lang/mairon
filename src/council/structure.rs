@@ -140,6 +140,19 @@ impl Fact {
         }
     }
 }
+pub(super) fn narrow(tags: &mut BTreeSet<usize>, tag: usize, positive: bool) -> bool {
+    if positive {
+        let reachable = tags.contains(&tag);
+        *tags = [tag].into();
+        return reachable;
+    }
+    if tags.len() == 1 && tags.contains(&tag) {
+        return false;
+    }
+    tags.remove(&tag);
+    true
+}
+
 struct Replay<'a> {
     p: &'a Program<'a>,
     fuel: std::cell::Cell<usize>,
@@ -354,15 +367,7 @@ impl<'a> Replay<'a> {
                         if v.nominal != Some(nominal) {
                             return Err("tag from another declaration");
                         }
-                        if taken == (op.text == "==") {
-                            let reachable = v.alternatives.contains(&tag);
-                            v.alternatives = [tag].into();
-                            return Ok(reachable);
-                        }
-                        if v.alternatives.len() == 1 && v.alternatives.contains(&tag) {
-                            return Ok(false);
-                        }
-                        v.alternatives.remove(&tag);
+                        return Ok(narrow(&mut v.alternatives, tag, taken == (op.text == "==")));
                     }
                 }
             }

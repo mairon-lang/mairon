@@ -216,7 +216,9 @@ fn run() -> Result<(), Report> {
     } else if parser::has_templates(&tokens) {
         let (program, templates) =
             parser::parse_module(tokens, source.len(), true).map_err(report)?;
-        println!("{program:#?}\n{templates:#?}");
+        let requirements =
+            check::typed::generics::discover(&program, &templates).map_err(report)?;
+        println!("{program:#?}\n{templates:#?}\nrequirements_v1 {requirements:#?}");
     } else {
         let program = parser::parse(tokens, source.len()).map_err(report)?;
         println!("{program:#?}");

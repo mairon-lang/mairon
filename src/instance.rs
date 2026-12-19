@@ -10,6 +10,47 @@ use std::collections::BTreeMap as Map;
 type Result<T> = std::result::Result<T, String>;
 pub(crate) const MAX_SPECIALIZATIONS: usize = 1024;
 
+// Module-relative original sites. The ordered stream is scoped by If/Else,
+// Loop and End. Invoke instantiates the entire target stream at the ordered
+// operands, retaining the callee's scopes instead of copying every path.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Rule {
+    Field(usize),
+    Contract,
+    Copy(usize),
+    Type(usize),
+    Literal,
+    Negate(usize),
+    Equality(String, usize, usize),
+    Order(String, usize, usize),
+    Arithmetic(String, usize, usize),
+    And(usize, usize),
+    Invoke(usize, Vec<usize>),
+    Construct(Vec<(usize, usize)>),
+    Select(usize),
+    Bind(usize, bool),
+    Replace(usize, Vec<usize>, usize),
+    Observe,
+    Test(usize, String, i128),
+    Else,
+    Loop(usize),
+    End,
+    Break(usize),
+    Continue(usize),
+    Transfer,
+    ReturnUnit,
+    Fallthrough,
+    Unreachable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Requirements {
+    pub declaration: usize,
+    pub parameters: Vec<usize>,
+    pub operations: Vec<(usize, Rule)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ConcreteType {
@@ -37,6 +78,7 @@ pub(crate) struct Instance {
 #[serde(deny_unknown_fields)]
 pub(crate) struct GenericEvidence {
     pub source: String,
+    pub requirements_v1: Vec<Requirements>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

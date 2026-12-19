@@ -6,6 +6,7 @@ pub(crate) mod generic;
 pub(crate) mod induction;
 pub(crate) mod interface;
 pub(crate) mod relations;
+pub(crate) mod requirements;
 pub(crate) mod structure;
 use crate::check::native::{Arithmetic, Block, Comparison, Exit, Expr, IntRep, Program, Scalar};
 

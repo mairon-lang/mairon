@@ -4931,7 +4931,98 @@ function main() -> natural {
         ]{forge("check",src,Some(msg));}
     }
     #[test]
-    fn typed_instances_are_the_only_generic_witness() {
+    fn generic_requirements_replay_unused_and_transitive_bodies() {
+        let dir = fixture("generic-declarations");
+        build(
+            &dir,
+            &[("main.mai", include_str!("../examples/requirements.mai"))],
+            42,
+        );
+        let src = "bundle Pair<A,B>{first:A second:B}
+            either Optional<T>{Absent Some{item:T}}
+            function unused<T>(x:Optional<T>,fallback:T)->T{
+                if x==Optional<T>.Some{return x.item} return fallback
+            }
+            function twice<T>(x:T)->Pair<T,T>{return Pair<T,T>{first:x second:x}}
+            function bigger<A,B>(p:Pair<A,B>,other:B)->B{
+                if p.second>other{return p.second} return other
+            }
+            function flip<X,Y>(x:X,y:Y)->Y{return bigger(Pair<X,Y>{first:x second:y},y)}
+            function outer<X,Y>(x:X,y:Y)->X{return flip(y,x)}
+            function main()->natural{return outer(42,true)}";
+        let bytes = build(&dir, &[("main.mai", src)], 42);
+        for (old, new) in [
+            ("requirements_v1", "requirements_v2"),
+            ("\"Order\":[\">\",", "\"Order\":[\"<\","),
+            ("\"Order\"", "\"Other\""),
+            ("\"Transfer\"", "\"Continue\""),
+            ("\"Invoke\"", "\"Invent\""),
+            ("return x.item", "return x.nope"),
+            ("p.second>other", "p.second<other"),
+            ("second:x", "second:y"),
+        ] {
+            reject(&dir, &change(&bytes, old, new));
+        }
+        let edge = |name: &str| format!("\"Invoke\":[{},", src.find(name).unwrap());
+        reject(&dir, &change(&bytes, &edge("bigger<"), &edge("unused<")));
+        let only="bundle Unused<T>{x:T} function div<T>(x:T,y:T)->T{return x/y} function main()->natural{return 7}";
+        let image = build(&dir, &[("main.mai", only)], 7);
+        reject(&dir, &change(&image, "x/y", "x/0"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_requirements_reject_invalid_unused_declarations() {
+        for (src,msg)in [
+            ("function bad<T>(x:T)->natural{return true}","compatibility"),
+            ("function bad<T>(x:T)->T{return missing}","unknown value"),
+            ("function bad<T>(x:T)->T{set x to x return x}","immutable"),
+            ("function bad<T>(x:T)->T{return x/(2-2)}","zero divisor"),
+            ("function bad<T>(x:T)->T{if x{return x+x}return x}","arithmetic"),
+            ("function bad<T>(x:T)->T{return bad(x)}","recursive"),
+            ("function a<T>(x:T)->bool{return b(true)} function b<U>(x:U)->bool{return a(true)}","recursive"),
+            ("function bad<T,U>(x:T,y:U)->bool{bind eq to x==y if x{return y<y} return eq}","ordering"),
+            ("bundle Span<T>{lo:T hi:T}where itself.lo<=itself.hi function bad<T>(x:T,s:Span<bool>)->T{return x}","ordering"),
+            ("either E<T>{Nil Value{x:T}} function bad<T>(x:T)->E<T>{return E<T>.Value}","payload"),
+            ("function bad<T>(x:T)->T{return missing(x)}","unknown function"),
+            ("function bad<T>(x:T)->natural{return x()}","unknown function"),
+            ("type N=natural where itself<=3 function bad<T>(x:T)->N{return 4}","refinement"),
+            ("bundle B<T>{x:T} function bad<T>(b:B<T>)->T{return b.y}","unknown field"),
+            ("either E<T>{Nil Value{x:T}} function bad<T>(e:E<T>)->T{return e.x}","established alternative"),
+            ("bundle B<T>{v:T} where itself.missing>0","unknown field"),
+            ("function add<T>(x:T)->T{return x+x} function wrap<U>(x:U)->bool{return add(true)}","wrap -> add"),
+            ("function less<T>(x:T)->bool{return x<x} function mid<U>(x:U)->bool{return less(x)} function wrap<V>(v:V)->bool{return mid(true)}","wrap -> mid -> less"),
+        ]{forge("check",&format!("{src} function main()->natural{{return 0}}"),Some(msg));}
+    }
+
+    #[test]
+    fn generic_requirements_check_every_instance() {
+        let src = "function twice<T>(x:T)->T{return x+x}
+            function wrap<U>(x:U)->U{return twice(x)}
+            function main()->natural{bind n to wrap(2) if wrap(true){return n}return 0}";
+        forge("check", src, Some("main -> wrap -> twice"));
+        forge("parse", src, None);
+        let dir = fixture("requirement-diagnostics");
+        let path = dir.join("main.mai");
+        fs::write(&path, src).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "check"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let diagnostic: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "F1503");
+        assert_eq!(
+            diagnostic["details"]["requirement_chain"],
+            serde_json::json!(["main", "wrap", "twice"])
+        );
+        assert_eq!(diagnostic["byte_offset"], src.find('+').unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn typed_instances_retain_canonical_generic_bindings() {
         let dir = fixture("typed-instances");
         let src = "type Age=natural where itself<=150
             function id<T>(v:T)->T{bind copy:T to v return copy}

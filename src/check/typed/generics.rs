@@ -7,7 +7,9 @@ use crate::{
 };
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 mod instances;
+mod requirements;
 pub(crate) use instances::specialize;
+pub(crate) use requirements::discover;
 
 #[cfg(test)]
 mod tests;

@@ -81,6 +81,8 @@ pub(crate) fn check<'a>(
         return Err("unsupported generic evidence".into());
     }
     let concrete = g.instantiate(&original, &syntax, &source, start)?;
+    super::requirements::check(&original, &syntax, &g.requirements_v1, Some(g))
+        .map_err(|e| e.2.text)?;
     let instances = &g.typed_instances;
     let concrete_program = &concrete.program;
     let mut defs = Map::new();
@@ -155,11 +157,10 @@ pub(crate) fn check<'a>(
             replay.verify(t, ty, &subst, i)?;
         }
     }
-    if original
-        .composites
-        .iter()
-        .any(|c| !g.nominals.iter().any(|n| n.declaration == c.name.offset))
-    {
+    if original.composites.iter().any(|c| {
+        !syntax.parameters.contains_key(&c.name.offset)
+            && !g.nominals.iter().any(|n| n.declaration == c.name.offset)
+    }) {
         return Err("missing composite instance".into());
     }
     let mut seen = Set::new();
@@ -266,7 +267,10 @@ pub(crate) fn check<'a>(
             strict.insert(f.name.text, positions);
         }
     }
-    if covered.len() != defs.len() {
+    if defs
+        .keys()
+        .any(|d| !syntax.parameters.contains_key(d) && !covered.contains(d))
+    {
         return Err("missing generic declaration".into());
     }
     if g.nominals
@@ -631,6 +635,50 @@ mod tests {
             .unwrap()
             .unwrap()
     }
+    #[test]
+    fn generic_obligations_require_exact_operand_order_scope_and_edges() {
+        use crate::instance::Rule;
+        let g = plan(
+            "function compare<A,B>(x:A,y:B)->bool{return x==y}
+            function forward<T>(v:T)->bool{if true{return compare(v,v)}return false}
+            function main()->natural{return 1}",
+        );
+        assert_eq!(g.typed_instances.len(), 1);
+        check(&g, 0, &[]).unwrap();
+        for mutate in [
+            |g: &mut GenericEvidence| {
+                g.requirements_v1.pop();
+            },
+            |g: &mut GenericEvidence| g.requirements_v1[0].parameters.reverse(),
+            |g: &mut GenericEvidence| g.requirements_v1[1].operations.reverse(),
+            |g: &mut GenericEvidence| {
+                g.requirements_v1[0].operations.remove(2);
+            },
+            |g: &mut GenericEvidence| {
+                let ops = &mut g.requirements_v1[1].operations;
+                let Some((_, Rule::Invoke(_, args))) =
+                    ops.iter_mut().find(|(_, r)| matches!(r, Rule::Invoke(..)))
+                else {
+                    panic!()
+                };
+                args.reverse();
+            },
+            |g: &mut GenericEvidence| {
+                let ops = &mut g.requirements_v1[1].operations;
+                for (_, r) in ops {
+                    if let Rule::Invoke(d, _) = r {
+                        *d = usize::MAX
+                    }
+                }
+            },
+            |g: &mut GenericEvidence| g.requirements_v1[0].operations[2].1 = Rule::Copy(0),
+        ] {
+            let mut bad = g.clone();
+            mutate(&mut bad);
+            assert!(check(&bad, 0, &[]).is_err());
+        }
+    }
+
     #[test]
     fn each_instance_retains_original_sites_and_nominal_arguments() {
         let src="type Age=natural where itself<=150 function id<T>(v:T)->T{bind copy:T to v return copy} function main()->natural{bind age:Age to 35 if id(true){return id(age)} return 0}";

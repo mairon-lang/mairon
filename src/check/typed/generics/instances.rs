@@ -103,6 +103,57 @@ struct Planner<'a, 'p> {
 }
 
 impl<'a> Planner<'a, '_> {
+    // The first request for a specialization always came from an earlier
+    // work item. Report that path without exposing private resolver names.
+    fn explain(&self, mut err: Diagnostic, mut index: usize, completed: &[Instance]) -> Diagnostic {
+        if index < self.ordinary {
+            return err;
+        }
+        let mut path = vec![];
+        let mut calls = vec![];
+        loop {
+            path.push(self.p.functions[self.work[index].0].name.text);
+            if index < self.ordinary {
+                break;
+            }
+            let Some((parent, site)) = completed[..index].iter().enumerate().find_map(|(i, f)| {
+                f.calls
+                    .iter()
+                    .find(|(_, target)| *target == index)
+                    .map(|(site, _)| (i, *site))
+            }) else {
+                break;
+            };
+            index = parent;
+            calls.push(site);
+        }
+        path.reverse();
+        calls.reverse();
+        let types: Vec<_> = self
+            .args
+            .iter()
+            .map(|id| match &self.table.nodes[id.0] {
+                Type::Builtin(n, _) => *n,
+                Type::Named(d, _) => self
+                    .p
+                    .composites
+                    .iter()
+                    .map(|x| x.name)
+                    .chain(self.p.types.iter().map(|x| x.name))
+                    .find(|t| t.offset == *d)
+                    .map_or("?", |t| t.text),
+                _ => "?",
+            })
+            .collect();
+        err.2.text = format!(
+            "{} in {}<{}>",
+            err.2.text,
+            path.join(" -> "),
+            types.join(", ")
+        );
+        let site = err.0;
+        err.evidence(serde_json::json!({"requirement_chain":path,"call_sites":calls,"type_arguments":types,"operation_site":site}))
+    }
     fn concrete(&mut self, t: Token) -> Result<Id> {
         let id = self.table.uses[&t.offset];
         if self.args.is_empty() {
@@ -773,6 +824,8 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
             return Err(f.name.error("entry requires a concrete signature"));
         }
     }
+    let requirements_v1 = discover(&p, &s)?;
+    crate::council::requirements::check(&p, &s, &requirements_v1, None)?;
     let keys = work
         .iter()
         .cloned()
@@ -809,6 +862,7 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
     }
     let mut evidence = GenericEvidence {
         source: lexer::public_spelling(source)?,
+        requirements_v1,
         typed_instances: vec![],
         nominals: vec![],
     };
@@ -853,7 +907,8 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
             );
         }
         plan.result = plan.concrete(f.result.name)?;
-        plan.block(&f.body, &mut env)?;
+        plan.block(&f.body, &mut env)
+            .map_err(|err| plan.explain(err, cursor - 1, &evidence.typed_instances))?;
         evidence.typed_instances.push(Instance {
             declaration: d,
             arguments,
@@ -862,24 +917,7 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
             calls: std::mem::take(&mut plan.calls).into_iter().collect(),
         });
     }
-    for f in &p.functions {
-        if !plan
-            .work
-            .iter()
-            .any(|(i, _)| p.functions[*i].name == f.name)
-        {
-            return Err(f
-                .name
-                .error("cannot establish generic body requirements without a concrete instance"));
-        }
-    }
-    for d in &p.composites {
-        if !plan.nominals.iter().any(|n| n.declaration == d.name.offset) {
-            return Err(d.name.error(
-                "cannot establish generic composite requirements without a concrete instance",
-            ));
-        }
-    }
     evidence.nominals = plan.nominals;
+    crate::council::requirements::check(&p, &s, &evidence.requirements_v1, Some(&evidence))?;
     Ok(Some(evidence))
 }
