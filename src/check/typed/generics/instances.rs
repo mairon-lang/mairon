@@ -825,7 +825,7 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         }
     }
     let requirements_v1 = discover(&p, &s)?;
-    crate::council::requirements::check(&p, &s, &requirements_v1, None)?;
+    crate::council::generic_requirements::check(&p, &s, &requirements_v1, None)?;
     let keys = work
         .iter()
         .cloned()
@@ -918,6 +918,11 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         });
     }
     evidence.nominals = plan.nominals;
-    crate::council::requirements::check(&p, &s, &evidence.requirements_v1, Some(&evidence))?;
+    crate::council::generic_requirements::check(
+        &p,
+        &s,
+        &evidence.requirements_v1,
+        Some(&evidence),
+    )?;
     Ok(Some(evidence))
 }

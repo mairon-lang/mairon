@@ -9,6 +9,8 @@ Let Forge infer numerical families across nested arithmetic and generic calls. A
 
 Use ordinary calls for local pure generic functions. Forge infers type arguments and collects operation requirements even in unused templates. Use `forge parse` to inspect `requirements_v1`. Follow calls in a requirement diagnostic to the operation imposing the constraint. Each concrete instance must still satisfy its numerical and structural contracts. Use the same named type for established arguments sharing a parameter. Numerical literals can adapt to that type. Write concrete arguments on bundle constructors and Either alternatives, as in `Box<bool> { value: true }` and `Choice<bool>.Empty`. Check the active alternative before accessing a payload. Use a qualified alternative on the right of the guard. Repeat the check after a loop for mutable values. Keep generic modules free of imports, exports, resources, protected operations and effects.
 
+Write an explicit `return` on every path that reaches the end of a function, including unused generic functions returning `unit`. Use a bare `return` for `unit`.
+
 Public numerical parameters can obtain finite bounds from all verified calls, including ordinary calls across modules. Declare a refinement when the application requires it. Forge checks its full domain. An unrefined parameter without a complete finite calling domain fails verification.
 
 ```mairon

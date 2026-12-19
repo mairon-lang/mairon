@@ -81,7 +81,7 @@ pub(crate) fn check<'a>(
         return Err("unsupported generic evidence".into());
     }
     let concrete = g.instantiate(&original, &syntax, &source, start)?;
-    super::requirements::check(&original, &syntax, &g.requirements_v1, Some(g))
+    super::generic_requirements::check(&original, &syntax, &g.requirements_v1, Some(g))
         .map_err(|e| e.2.text)?;
     let instances = &g.typed_instances;
     let concrete_program = &concrete.program;

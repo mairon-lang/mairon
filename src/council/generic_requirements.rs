@@ -3,6 +3,7 @@
 //! Forge's type table, work list, resolver or generated instance names.
 use crate::{
     budget,
+    check::native::{eval_arithmetic, eval_negate, Arithmetic, Bounds, Comparison, IntRep},
     instance::{ConcreteType, GenericEvidence, Requirements, Rule as R},
     lexer::Token,
     parser::{
@@ -18,7 +19,8 @@ type Site = usize;
 enum Ty {
     Formal(Site),
     Number(bool, Option<Site>),
-    Literal(i128),
+    // A nonnegative result can still require integer because of an operand.
+    Literal(i128, u8),
     Numeric,
     Bool,
     Unit,
@@ -35,12 +37,38 @@ const BOOL: u8 = 2;
 const UNIT: u8 = 4;
 const PRODUCT: u8 = 8;
 impl Ty {
+    fn constant(t: Token, value: Option<i128>, families: u8) -> Result<Self> {
+        let n = value.ok_or_else(|| {
+            t.property(
+                "F1502",
+                "resource-limit",
+                "constant arithmetic exceeds compiler evaluation capacity",
+            )
+        })?;
+        if IntRep::for_bounds(Bounds::singleton(n)).is_none() {
+            return Err(t.error("constant exceeds supported 64-bit native integer representation"));
+        }
+        if n < 0 && families == NAT {
+            return Err(t.error("constant arithmetic is below zero for natural"));
+        }
+        Ok(Self::Literal(n, if n < 0 { INT } else { families }))
+    }
+
+    fn without_value(self) -> Self {
+        match self {
+            Self::Literal(_, INT) => Self::Number(true, None),
+            Self::Literal(_, NAT) => Self::Number(false, None),
+            Self::Literal(..) => Self::Numeric,
+            other => other,
+        }
+    }
+
     fn class(self) -> u8 {
         match self {
             Self::Number(false, _) => NAT,
             Self::Number(true, _) => INT,
-            Self::Literal(n) if n < 0 => INT,
-            Self::Literal(_) | Self::Numeric => NUM,
+            Self::Literal(_, families) => families,
+            Self::Numeric => NUM,
             Self::Bool => BOOL,
             Self::Unit => UNIT,
             Self::App(..) => PRODUCT,
@@ -52,9 +80,20 @@ impl Ty {
 struct Binding {
     site: Site,
     ty: Ty,
+    constant: Option<i128>,
     mutable: bool,
 }
 type Scope<'a> = Map<&'a str, Binding>;
+
+// Keep an immutable binding's declared type for substitution and its exact
+// value for arithmetic and refinement checks.
+fn known(e: &E, ty: Ty, env: &Scope) -> Option<i128> {
+    match (ty, e) {
+        (Ty::Literal(n, _), _) => Some(n),
+        (Ty::Number(..), E::Atom(n)) => env.get(n.text)?.constant,
+        _ => None,
+    }
+}
 struct Context<'a> {
     owner: Token<'a>,
     args: Vec<Ty>,
@@ -293,7 +332,7 @@ impl<'a, 'p> Kernel<'a, 'p> {
                         Ty::Number(_, Some(d)) => self.refinements[&d].name.text,
                         Ty::Number(true, _) => "integer",
                         Ty::Number(false, _) => "natural",
-                        Ty::Literal(_) | Ty::Numeric => "numerical literal",
+                        Ty::Literal(..) | Ty::Numeric => "numerical literal",
                         Ty::Bool => "bool",
                         Ty::Unit => "unit",
                         Ty::App(d, _) => self.composites[&d].name.text,
@@ -319,13 +358,19 @@ impl<'a, 'p> Kernel<'a, 'p> {
         self.require(t, a, b.class(), "type compatibility")?;
         self.require(t, b, a.class(), "type compatibility")?;
         match (a, b) {
-            (Ty::Literal(n), Ty::Number(s, r)) | (Ty::Number(s, r), Ty::Literal(n)) => {
+            (Ty::Literal(n, _), Ty::Number(s, r)) | (Ty::Number(s, r), Ty::Literal(n, _)) => {
                 if !s && n < 0 {
                     return Err(t.error("negative literal cannot satisfy natural"));
                 }
                 if let Some(d) = r {
-                    if let Some(domain) = super::interval::domain(self.refinements[&d]) {
-                        if !domain.permits(n) {
+                    // A singleton can be checked even against a one-sided contract.
+                    let conditions = &self.refinements[&d].conditions;
+                    self.charge(t, conditions.len())?;
+                    for &(op, bound) in conditions {
+                        if super::interval::Range(n, n)
+                            .branch(Comparison::resolve(op)?, bound, true)
+                            .is_none()
+                        {
                             return Err(t.error("literal violates declared refinement"));
                         }
                     }
@@ -526,7 +571,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 if matches!((prior, actual), (Ty::Number(..), Ty::Number(..))) && prior != actual {
                     return Err(site.error("conflicting types in generic call"));
                 }
-                if !matches!(prior, Ty::Literal(_) | Ty::Dependent) {
+                if !matches!(prior, Ty::Literal(..) | Ty::Dependent) {
                     return Ok(());
                 }
             }
@@ -541,6 +586,24 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
         Ok(())
     }
+    fn check_value(
+        &mut self,
+        t: Token,
+        e: &E,
+        env: &Scope,
+        actual: Ty,
+        expected: Ty,
+    ) -> Result<()> {
+        self.db.compatible(t, actual, expected)?;
+        if matches!((actual, expected), (Ty::Number(..), Ty::Number(_, Some(_)))) {
+            if let Some(n) = known(e, actual, env) {
+                self.db
+                    .compatible(t, Ty::Literal(n, actual.class()), expected)?;
+            }
+        }
+        Ok(())
+    }
+
     fn invoke(&mut self, t: Token, xs: &[E<'a>], env: &Scope<'a>) -> Result<Ty> {
         let f = *self
             .db
@@ -560,20 +623,18 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
             let actual = self.expr(x, env)?;
             self.match_formal(t, d, ty.name, actual, &mut args)?;
-            values.push(actual);
+            values.push((x, actual));
         }
         let args: Vec<_> = args
             .into_iter()
             .map(|a| match a {
-                Some(Ty::Literal(n)) if n < 0 => Ty::Number(true, None),
-                Some(Ty::Literal(_)) => Ty::Numeric,
-                Some(x) => x,
+                Some(x) => x.without_value(),
                 None => Ty::Dependent,
             })
             .collect();
-        for (value, (_, ty)) in values.into_iter().zip(&f.parameters) {
+        for ((x, value), (_, ty)) in values.into_iter().zip(&f.parameters) {
             let formal = self.db.ty(ty.name, d, &args)?;
-            self.db.compatible(t, value, formal)?;
+            self.check_value(t, x, env, value, formal)?;
         }
         let out = self.db.ty(f.result.name, d, &args)?;
         if !args.is_empty() {
@@ -589,7 +650,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 if n.boolean() {
                     Ok(Ty::Bool)
                 } else {
-                    Ok(Ty::Literal(n.integer()?))
+                    Ty::constant(t, Some(n.integer()?), NUM)
                 }
             }
             E::Atom(n) => {
@@ -623,7 +684,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     }
                     let (expected, field) = self.field(ty, *k, tag)?;
                     let actual = self.expr(x, env)?;
-                    self.db.compatible(*k, actual, expected)?;
+                    self.check_value(*k, x, env, actual, expected)?;
                     self.copy(x, &[t.offset, field])?;
                 }
                 Ok(ty)
@@ -655,8 +716,8 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 if matches!(a, Ty::Number(false, _)) {
                     return Err(t.error("negation requires integer"));
                 }
-                Ok(if let Ty::Literal(n) = a {
-                    Ty::Literal(n.checked_neg().ok_or_else(|| limit(t))?)
+                Ok(if let Some(n) = known(x, a, env) {
+                    Ty::constant(t, eval_negate(n), INT)?
                 } else {
                     Ty::Number(true, None)
                 })
@@ -708,21 +769,24 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 if op.comparison() {
                     return Ok(Ty::Bool);
                 }
-                if matches!(op.text, "/" | "%") && b == Ty::Literal(0) {
+                let operation = Arithmetic::resolve(*op)?;
+                let division = matches!(operation, Arithmetic::Divide | Arithmetic::Remainder);
+                let right = known(y, b, env);
+                if division && right == Some(0) {
                     return Err(t.error("zero divisor in generic declaration"));
                 }
-                if let (Ty::Literal(a), Ty::Literal(b)) = (a, b) {
-                    let constant = match op.text {
-                        "+" => a.checked_add(b),
-                        "-" => a.checked_sub(b),
-                        "*" => a.checked_mul(b),
-                        "/" => a.checked_div(b),
-                        "%" => a.checked_rem(b),
-                        _ => None,
-                    };
-                    return constant.map(Ty::Literal).ok_or_else(|| limit(t));
+                if let (Some(x), Some(y)) = (known(x, a, env), right) {
+                    // Both quotient and remainder can trap on signed IDIV.
+                    if division && x == i128::from(i64::MIN) && y == -1 {
+                        return Err(t.error("division overflows signed 64-bit representation"));
+                    }
+                    return Ty::constant(
+                        t,
+                        eval_arithmetic(operation, x, y),
+                        a.class() & b.class(),
+                    );
                 }
-                Ok(if matches!(a, Ty::Literal(_)) {
+                Ok(if matches!(a, Ty::Literal(..)) {
                     family(b)
                 } else {
                     family(a)
@@ -732,6 +796,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
     }
     fn block(&mut self, b: &Block<'a>, mut env: Scope<'a>) -> Result<bool> {
+        let mut continues = true;
         for stmt in &b.statements {
             match stmt {
                 S::Bind {
@@ -745,12 +810,17 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     self.copy(value, &[name.offset])?;
                     let ty = if let Some(ann) = annotation {
                         let expected = self.ty(ann.name)?;
-                        self.db.compatible(*name, actual, expected)?;
+                        self.check_value(*name, value, &env, actual, expected)?;
                         expected
-                    } else if *mutable && matches!(actual, Ty::Literal(_)) {
-                        Ty::Numeric
+                    } else if *mutable {
+                        actual.without_value()
                     } else {
                         actual
+                    };
+                    let constant = if *mutable {
+                        None
+                    } else {
+                        known(value, actual, &env)
                     };
                     if env
                         .insert(
@@ -758,6 +828,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                             Binding {
                                 site: name.offset,
                                 ty,
+                                constant,
                                 mutable: *mutable,
                             },
                         )
@@ -790,11 +861,11 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         ty = self.project(ty, *k, &mut dst)?;
                     }
                     let actual = self.expr(value, &env)?;
-                    self.db.compatible(*name, actual, ty)?;
+                    self.check_value(*name, value, &env, actual, ty)?;
                     self.copy(value, &dst)?;
                 }
                 S::Branch { branch, .. } => {
-                    self.exit(branch, &env)?;
+                    continues &= self.exit(branch, &env)?;
                 }
                 S::While {
                     site,
@@ -816,7 +887,9 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 S::Close(t, _) => return Err(t.error("illegal resource requirement")),
             }
         }
-        self.exit(&b.exit, &env)
+        // Consume even unreachable obligations before combining completion.
+        let end = self.exit(&b.exit, &env)?;
+        Ok(continues && end)
     }
     fn exit(&mut self, e: &Exit<'a>, env: &Scope<'a>) -> Result<bool> {
         let site = match e {
@@ -831,7 +904,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             Exit::Return(x) => {
                 self.eat(x.site(), R::Transfer)?;
                 let value = self.expr(x, env)?;
-                self.db.compatible(x.site(), value, self.result)?;
+                self.check_value(x.site(), x, env, value, self.result)?;
                 return Ok(false);
             }
             Exit::ReturnUnit(t) => {
@@ -895,7 +968,20 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             }
             self.facts = positive;
         }
-        Ok(a || b)
+        // Literal guards select a continuation only after replaying both arms.
+        Ok(match e {
+            Exit::When {
+                condition: E::Atom(t),
+                ..
+            } if t.boolean() => {
+                if t.text == "true" {
+                    a
+                } else {
+                    b
+                }
+            }
+            _ => a || b,
+        })
     }
     fn run(&mut self) -> Result<()> {
         let owner = self.context.owner;
@@ -924,6 +1010,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         Binding {
                             ty,
                             site: owner.offset,
+                            constant: None,
                             mutable: false,
                         },
                     )]),
@@ -942,6 +1029,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         Binding {
                             site: n.offset,
                             ty,
+                            constant: None,
                             mutable: false,
                         },
                     )
@@ -952,8 +1040,9 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             }
             self.result = self.ty(f.result.name)?;
             if self.block(&f.body, env)? {
-                self.db
-                    .require(owner, self.result, UNIT, "missing return")?;
+                return Err(
+                    owner.error("reachable function fallthrough requires an explicit return")
+                );
             }
         }
         if !self.rest.is_empty() {

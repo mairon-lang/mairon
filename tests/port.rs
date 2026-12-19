@@ -4931,6 +4931,115 @@ function main() -> natural {
         ]{forge("check",src,Some(msg));}
     }
     #[test]
+    fn generic_constant_arithmetic() {
+        for (x, y, q, r) in [(7, 3, 2, 1), (7, -3, -2, 1), (-7, 3, -3, 2), (-7, -3, 3, 2)] {
+            let src = format!(
+                "type Q=integer where itself=={q}
+                type R=integer where itself=={r}
+                function quotient<T>(x:T)->Q{{return {x}/{y}}}
+                function remainder<T>(x:T)->R{{return {x}%{y}}}"
+            );
+            forge("check", &src, None);
+        }
+        for expr in ["6/((-7%3)-2)", "6%((-7/3)+3)", "6/((-7/-3)-3)"] {
+            for calls in ["", "function main()->integer{return leaf(true)}",
+                "function outer<U>(x:U)->integer{return leaf(x)} function main()->integer{return outer(true)}"] {
+                forge("check",&format!("function leaf<T>(x:T)->integer{{return {expr}}} {calls}"),Some("zero divisor"));
+            }
+        }
+        for (expr, reason) in [
+            ("(18446744073709551615+1)-1", "64-bit native"),
+            ("-9223372036854775809+1", "64-bit native"),
+            (
+                "18446744073709551615*18446744073709551615",
+                "evaluation capacity",
+            ),
+            ("-9223372036854775808/-1", "division overflows"),
+            ("-9223372036854775808%-1", "division overflows"),
+        ] {
+            forge(
+                "check",
+                &format!("function f<T>(x:T)->integer{{return {expr}}}"),
+                Some(reason),
+            );
+        }
+        for condition in ["==-1", ">3", "!=2"] {
+            forge("check", &format!("type Wrong=integer where itself{condition} function f<T>(x:T)->Wrong{{bind r:integer to -7%3 return r}}"), Some("violates declared refinement"));
+            forge("check", &format!("type Wrong=integer where itself{condition} function f<T>(x:T)->Wrong{{return -7%3}}"), Some("violates declared refinement"));
+        }
+        forge(
+            "check",
+            "function f<T>(x:T)->integer{bind z:integer to (-7%3)-2 return 6/z}",
+            Some("zero divisor"),
+        );
+        forge(
+            "check",
+            "function f<T>(x:T)->natural{bind n:natural to 1 return (n-2)+2}",
+            Some("below zero"),
+        );
+        forge(
+            "check",
+            "function f<T>(x:T)->natural{return -7%3}",
+            Some("type compatibility"),
+        );
+        forge(
+            "check",
+            "function f<T>(x:T)->integer{return -9223372036854775808}
+            function g<T>(x:T)->natural{return 18446744073709551615}",
+            None,
+        );
+    }
+
+    #[test]
+    fn generic_explicit_completion() {
+        for source in [
+            "function f<T>(x:T)->unit{}",
+            "function f<T>(x:T)->T{}",
+            "bundle Box<T>{value:T} function f<T>(x:T)->Box<T>{}",
+            "function f<T>(x:T,b:bool)->unit{if b{return}}",
+            "function f<T>(x:T,b:bool)->natural{if b{return 42}}",
+            "function f<T>(x:T)->unit{if false{return}}",
+            "function f<T>(x:T)->unit{while true{break}}",
+            "function f<T>(x:T)->unit{while false{return}}",
+        ] {
+            forge("check", source, Some("explicit return"));
+        }
+        for source in [
+            "function f<T>(x:T)->unit{return}",
+            "function f<T>(x:T)->T{while true{}}",
+            "function f<T>(x:T)->integer{while true{continue}}",
+            "function f<T>(x:T)->T{while true{return x}}",
+            "function f<T>(x:T)->T{if false{}else{return x}}",
+            "function f<T>(x:T,b:bool)->T{if b{if true{return x}}else{return x}}",
+            "function f<T>(x:T,b:bool)->T{if b{return x} return x}",
+        ] {
+            forge("check", source, None);
+        }
+        forge(
+            "check",
+            "function f<T>(x:T)->T{if true{return x}else{return 1/0}}",
+            Some("zero divisor"),
+        );
+    }
+
+    #[test]
+    fn generic_constant_and_completion_replay() {
+        let dir = fixture("generic-completion");
+        let src = "type Two=integer where itself==2
+            function unused<T>(x:T)->unit{if true {return}}
+            function safe<T>(x:T)->integer{return 6/((-7%3)+1)}
+            function leaf<T>(x:T)->Two{if true{return -7%3}}
+            function outer<U>(x:U)->integer{return leaf(x)+safe(x)}
+            function main()->integer{return outer(true)}";
+        let bytes = build(&dir, &[("main.mai", src)], 4);
+        reject(
+            &dir,
+            &change(&bytes, "if true {return}", "if false{return}"),
+        );
+        reject(&dir, &change(&bytes, "((-7%3)+1)", "((-6%3)+0)"));
+    }
+
+    #[test]
     fn generic_requirements_replay_unused_and_transitive_bodies() {
         let dir = fixture("generic-declarations");
         build(

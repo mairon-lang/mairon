@@ -1,5 +1,7 @@
 # Contributing to Forge
 
+Name files, modules, types and internal interfaces according to their enduring semantic or architectural responsibilities. Development milestone identifiers, review finding identifiers and temporary implementation phases must not determine permanent production architecture. Historical identifiers may remain in regression tests and development records where they provide useful traceability.
+
 Work from the directory containing `Cargo.toml`. Build with `cargo build --offline`, run the suite with `cargo test --offline`, and lint with `cargo clippy --offline --all-targets -- -D warnings`. Run `cargo fmt --check` to check formatting.
 
 `src/main.rs` dispatches CLI commands and renders diagnostics. `src/lexer.rs` retains source offsets. `src/parser.rs` constructs the syntax tree. `src/check.rs` checks supported programs and produces counterexamples. Exercise user-visible behavior through the CLI in `tests/port.rs`. Unsupported code must produce a failing exit status from `forge check`.

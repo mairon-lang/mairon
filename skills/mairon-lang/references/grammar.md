@@ -4,6 +4,8 @@ In generic numerical calls, a typed operand can determine the family of a nested
 
 For local pure generics, write `function identity<T>(value: T) -> T { return value }` and call `identity(42)`. Type parameters use ordinary identifiers, separated by commas. Generic modules cannot mix in imports, exports, resources, protected operations or effects. Unused templates are checked without generating code. Requirements flow through ordinary calls, including reordered parameters and nested applications. A caller of a generic function that compares two values with `>` must supply values that support ordering. Inspect the declaration and operand sites with `forge parse` and the call chain with `forge --json check` on a failing program. No constraint annotations are needed.
 
+An indefinite loop can prevent fallthrough. A literal `if true` can also establish that a return is reached. Both arms still undergo declaration checks. In constant expressions, `-7 / 3` is `-3` and `-7 % 3` is `2`. Check intermediate values and divisors even in unused templates.
+
 Write `bundle Pair<A,B> { left: A right: B }` and construct it with `Pair<natural,bool> { left: 42 right: true }`. A function parameter of type `Pair<T,T>` requires two identical type arguments. This includes the names of numerical refinements. Ordinary and generic functions can accept and return nested instances. For `either Choice<T> { Empty Value { item: T } }`, use `Choice<Pair<natural,bool>>.Value` with its payload and the same qualified alternative in a guard.
 
 ```ebnf
