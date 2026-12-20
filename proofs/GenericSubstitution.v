@@ -109,6 +109,55 @@ Proof.
   - intros [-> [-> ->]]. reflexivity.
 Qed.
 
+(* Roots are requests from ordinary declarations. Edges include both
+   typed calls and concrete nominal dependencies. Extracting these from
+   the original program and checking the keys are implementation duties. *)
+Section FiniteSpecialization.
+Definition specialization := (nat * nat * list ty)%type.
+Variable root : specialization -> Prop.
+Variable requires : specialization -> specialization -> Prop.
+
+Inductive requested : specialization -> Prop :=
+| initial_request : forall k, root k -> requested k
+| nested_request : forall k j, requested k -> requires k j -> requested j.
+
+Variable rows : list specialization.
+Hypothesis roots_present : forall k, root k -> In k rows.
+Hypothesis closed_rows : forall k j, In k rows -> requires k j -> In j rows.
+Hypothesis justified : forall k, In k rows -> requested k.
+
+Theorem exact_inventory : forall k, requested k <-> In k rows.
+Proof.
+  intro k. split.
+  - intro H. induction H.
+    + apply roots_present. assumption.
+    + eapply closed_rows; eassumption.
+  - apply justified.
+Qed.
+
+Theorem distinct_requests_bounded : forall limit xs,
+  length rows <= limit -> NoDup xs -> Forall requested xs -> length xs <= limit.
+Proof.
+  intros limit xs capacity unique requests.
+  apply Nat.le_trans with (m := length rows); [|exact capacity].
+  apply NoDup_incl_length; [exact unique|].
+  intros k present. apply (proj1 (exact_inventory k)).
+  rewrite Forall_forall in requests. apply requests. exact present.
+Qed.
+
+Theorem inventory_size_unique : forall other,
+  NoDup rows -> NoDup other ->
+  (forall k, requested k <-> In k other) -> length rows = length other.
+Proof.
+  intros other unique distinct exact_other.
+  apply Nat.le_antisymm.
+  - apply NoDup_incl_length; [exact unique|]. intros k present.
+    apply (proj1 (exact_other k)). apply justified. exact present.
+  - apply NoDup_incl_length; [exact distinct|]. intros k present.
+    apply (proj1 (exact_inventory k)). apply (proj2 (exact_other k)). exact present.
+Qed.
+End FiniteSpecialization.
+
 (* A storage tree contains the fields actually stored, including the
    active payload of a sum. The map from declarations to storage trees
    and the assignment of fresh obligation identities are premises. *)

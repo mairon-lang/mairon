@@ -220,6 +220,9 @@ pub(crate) fn admit_with_structure<'a>(
         program.refinements(),
     )?;
     let bytes = if let Some(s) = structure {
+        if s.len().saturating_add(6 + bytes.len()) > MAX_PROOF {
+            return Err("public program evidence exceeds size budget".into());
+        }
         [
             if s.contains("\"generic\":{") || inferred(program.functions()) {
                 b"C8".as_slice()
@@ -234,9 +237,6 @@ pub(crate) fn admit_with_structure<'a>(
     } else {
         bytes
     };
-    if bytes.len() > MAX_PROOF {
-        return Err("public program evidence exceeds size budget".into());
-    }
     let verified = replay_program(&bytes)?;
     Ok(AdmittedProgram {
         operations: verified.operations,
@@ -260,7 +260,28 @@ pub(super) fn encode(
     functions: &[Function],
     refinements: &[NumRefinement],
 ) -> Result<Vec<u8>> {
-    serde_json::to_vec(&(entry, modules, functions, refinements)).map_err(|e| e.to_string())
+    encode_evidence(&(entry, modules, functions, refinements))
+}
+
+pub(crate) fn encode_evidence(value: &impl serde::Serialize) -> Result<Vec<u8>> {
+    struct Evidence(Vec<u8>);
+    impl std::io::Write for Evidence {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > MAX_PROOF - self.0.len() {
+                return Err(std::io::Error::other(
+                    "public program evidence exceeds size budget",
+                ));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Evidence(Vec::new());
+    serde_json::to_writer(&mut out, value).map_err(|e| e.to_string())?;
+    Ok(out.0)
 }
 
 type Subject = (usize, Vec<Module>, Vec<Function>, Vec<NumRefinement>);
@@ -1434,6 +1455,14 @@ mod tests {
             exit: Exit::Return(e),
         })
     }
+    #[test]
+    fn public_encoding_limits_include_json_delimiters() {
+        let mut data = "x".repeat(MAX_PROOF - 2);
+        assert_eq!(encode_evidence(&data).unwrap().len(), MAX_PROOF);
+        data.push('x');
+        assert!(encode_evidence(&data).unwrap_err().contains("size budget"));
+    }
+
     #[test]
     fn replay_enforces_direct_import_and_export_for_calls() {
         let subject = |imports, exported, kind, refinement_owner| {

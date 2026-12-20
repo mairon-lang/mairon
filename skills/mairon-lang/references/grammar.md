@@ -1,5 +1,7 @@
 # Grammar accepted by the prototype
 
+Nested finite applications such as `Box<Box<bool>>` are permitted. A recursive call that grows an argument from `T` to `Box<T>` is invalid, even through an ordinary helper. Different literal values of a single inferred type share the same application. Distinct named refinements consume distinct slots even when their widths match.
+
 In generic numerical calls, a typed operand can determine the family of a nested literal expression in either order. For an `integer` binding `n`, both `identity((1 + 2) + n)` and `identity(n + (1 + 2))` infer `integer`. Already typed `natural` and `integer` operands cannot mix. Verified result bounds can differ across calls to the same function.
 
 For local pure generics, write `function identity<T>(value: T) -> T { return value }` and call `identity(42)`. Type parameters use ordinary identifiers, separated by commas. Generic modules cannot mix in imports, exports, protected operations or effects. Unused templates are checked without generating code. Requirements flow through ordinary calls, including reordered parameters and nested applications. A caller of a generic function that compares two values with `>` must supply values that support ordering. Inspect the declaration and operand sites with `forge parse` and the call chain with `forge --json check` on a failing program. No constraint annotations are needed.

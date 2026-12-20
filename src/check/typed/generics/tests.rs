@@ -7,7 +7,79 @@ fn module(source: &str) -> (Program<'_>, Templates<'_>) {
 
 fn check(source: &str) -> Result<Table> {
     let (p, s) = module(source);
-    resolve(&p, &s)
+    resolve(&p, &s, crate::budget::GENERIC_WORK)
+}
+
+#[test]
+fn finite_inventory_counts_fresh_keys_across_modules_and_kinds() {
+    let mut src = String::from("bundle Box<T>{item:T} function id<T>(v:T)->T{return v}");
+    for n in 0..crate::instance::MAX_SPECIALIZATIONS / 2 {
+        src.push_str(&format!(
+            " type N{n}=natural where itself<=99
+            function f{n}(x:Box<N{n}>)->Box<N{n}>{{return id(id(x))}}"
+        ));
+    }
+    let mut remaining = Specializations::default();
+    let g = specialize_module(&src, crate::budget::TOKENS, &mut remaining)
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.remaining, 0);
+    for work in [remaining.types, remaining.declarations, remaining.instances] {
+        assert!(work < crate::budget::GENERIC_WORK);
+    }
+    assert_eq!(g.nominals.len(), 512);
+    assert_eq!(g.typed_instances.len(), 1024);
+    let next = "function f<T>(x:T)->T{return x} function another()->bool{return f(true)}";
+    let err = specialize_module(next, crate::budget::TOKENS, &mut remaining)
+        .err()
+        .unwrap();
+    assert!(err.2.text.contains("specialization count"));
+    src.push_str(" function extra()->bool{return id(true)}");
+    let err = specialize(&src).err().unwrap();
+    assert!(err.2.text.contains("specialization count"));
+}
+
+#[test]
+fn finite_expansion_preflights_body_cost_and_replay_keys() {
+    let src = "function id<T>(x:T)->T{return x}
+        function main()->natural{if id(true){return id(1)} return id(2)}";
+    let mut remaining = Specializations::default();
+    let err = specialize_module(src, lexer::lex(src).unwrap().len(), &mut remaining)
+        .err()
+        .unwrap();
+    assert!(err.2.text.contains("specialization token budget"));
+    let mut g = specialize(src).unwrap().unwrap();
+    assert_eq!(g.typed_instances.len(), 3);
+    crate::council::generic::check(&g, 0, &[]).unwrap();
+    g.typed_instances.push(g.typed_instances[1].clone());
+    assert!(
+        matches!(crate::council::generic::check(&g,0,&[]), Err(e) if e.contains("duplicate specialization"))
+    );
+}
+
+#[test]
+fn finite_discovery_rejects_cycles_before_requesting_instances() {
+    for body in [
+        "function grow<T>(x:T)->bool{return grow(Box<T>{item:x})}",
+        "function grow<T>(x:T)->bool{return step(Box<T>{item:x})}
+         function step<T>(x:T)->bool{return grow(x)}",
+        "function grow<T>(x:T)->bool{return bridge()}
+         function bridge()->bool{return grow(true)}",
+        "function grow<T>(x:T)->bool{return grow(x)}",
+    ] {
+        let src = format!("bundle Box<T>{{item:T}} {body}");
+        let mut remaining = Specializations {
+            remaining: 0,
+            ..Default::default()
+        };
+        let err = specialize_module(&src, crate::budget::TOKENS, &mut remaining)
+            .err()
+            .unwrap();
+        assert!(
+            err.2.text.contains("recursive generic call graph"),
+            "{err:?}"
+        );
+    }
 }
 
 #[test]
@@ -59,7 +131,7 @@ fn simultaneous_substitution_preserves_owner_and_order() {
         }
         function sample(x:Product<A,B>)->Product<B,A>{return flip(x)}";
     let (p, s) = module(source);
-    let mut table = resolve(&p, &s).unwrap();
+    let mut table = resolve(&p, &s, crate::budget::GENERIC_WORK).unwrap();
     let f = &p.functions[0];
     let actual = &p.functions[1];
     let input = table.uses[&actual.parameters[0].1.name.offset];
@@ -178,7 +250,7 @@ fn generated_permutations_preserve_distinct_ordered_applications() {
             source += &format!("function f{i}(x:Tuple<{args}>)->Tuple<{args}>{{return x}} ");
         }
         let (p, s) = module(&source);
-        let table = resolve(&p, &s).unwrap();
+        let table = resolve(&p, &s, crate::budget::GENERIC_WORK).unwrap();
         let mut seen = Set::new();
         for f in p.functions {
             let id = table.uses[&f.result.name.offset];

@@ -39,7 +39,19 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
     }
     let mut names = HashMap::new();
     let mut work = budget::TOKENS;
+    let mut specializations = crate::instance::MAX_SPECIALIZATIONS;
     for (i, m) in modules.iter().enumerate() {
+        if let Some(g) = &m.generic {
+            let count = g
+                .typed_instances
+                .iter()
+                .chain(&g.nominals)
+                .filter(|inst| !inst.arguments.is_empty())
+                .count();
+            specializations = specializations
+                .checked_sub(count)
+                .ok_or("project specialization count exhausted")?;
+        }
         if let Some(ops) = &m.structural_v1 {
             work = work
                 .checked_sub(ops.len())
@@ -67,12 +79,13 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
     let mut end = 0;
     let mut next = 1;
     let mut remaining = budget::TOKENS;
+    let mut replay_work = budget::GENERIC_WORK;
     for (i, m) in modules.iter().enumerate() {
         if i >= next || (i == 0 && m.start != 0) || m.start < end {
             return Err("invalid module discovery order or overlapping declarations".into());
         }
         let (p, span, cost) = if let Some(g) = &m.generic {
-            let concrete = super::generic::check(
+            let concrete = super::generic::check_module(
                 g,
                 if m.structural_v1.is_some() {
                     0
@@ -80,6 +93,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
                     m.start
                 },
                 m.structural_v1.as_deref().unwrap_or_default(),
+                &mut replay_work,
             )?;
             if m.structural_v1.is_some() == concrete.program.composites.is_empty() {
                 return Err("missing or extraneous generic structure".into());

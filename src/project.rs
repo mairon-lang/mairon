@@ -93,7 +93,7 @@ pub(crate) fn verify_with_source(
     artifact: &Path,
     source: &Path,
 ) -> Result<serde_json::Value, Report> {
-    let (sources, imports) = load_sources(source)?;
+    let (sources, imports) = load_sources(source, true)?;
     let mut budget = crate::budget::TOKENS;
     let programs = sources
         .iter()
@@ -269,7 +269,7 @@ impl Source {
 
 type Imports = Vec<HashMap<String, usize>>;
 
-fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
+fn load_sources(entry: &Path, native_evidence: bool) -> Result<(Vec<Source>, Imports), Report> {
     let path = entry
         .canonicalize()
         .map_err(|error| format!("{}: {error}", entry.display()))?;
@@ -282,11 +282,13 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
     let mut imports = Vec::new();
     let mut exports = Vec::new();
     let mut tokens = crate::budget::TOKENS;
+    let mut specializations = check::typed::generics::Specializations::default();
     while imports.len() < sources.len() {
         let count = sources.len();
         let source = &mut sources[imports.len()];
-        source.generic = check::typed::generics::specialize(&source.text)
-            .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
+        source.generic =
+            check::typed::generics::specialize_module(&source.text, tokens, &mut specializations)
+                .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
         if let Some(g) = &source.generic {
             let input = lexer::lex(&source.text).map_err(|e| source.render(e))?;
             let (original, syntax) = parser::parse_module(input.clone(), source.text.len(), true)
@@ -402,9 +404,10 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
             return Err("expanded project exceeds source budget".into());
         }
     }
-    if sources
-        .iter()
-        .any(|s| s.generic.is_some() || s.expansion.as_ref().is_some_and(|e| e.active))
+    if native_evidence
+        && sources
+            .iter()
+            .any(|s| s.generic.is_some() || s.expansion.as_ref().is_some_and(|e| e.active))
     {
         let mut evidence = vec![];
         let mut names = vec![std::collections::BTreeSet::new(); sources.len()];
@@ -433,8 +436,8 @@ fn load_sources(entry: &Path) -> Result<(Vec<Source>, Imports), Report> {
                 scalar,
             });
         }
-        sources[0].project_evidence =
-            Some(serde_json::to_string(&evidence).map_err(|e| e.to_string())?);
+        let bytes = crate::council::public::encode_evidence(&evidence)?;
+        sources[0].project_evidence = Some(String::from_utf8(bytes).map_err(|e| e.to_string())?);
     }
     Ok((sources, imports))
 }
@@ -451,7 +454,7 @@ pub fn verify_record(
     certificate: &Path,
     intervals: bool,
 ) -> Result<serde_json::Value, Report> {
-    let (sources, imports) = load_sources(entry)?;
+    let (sources, imports) = load_sources(entry, false)?;
     let path = certificate.canonicalize().map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err("certificate must be a regular file".into());
@@ -474,7 +477,7 @@ pub fn verify_record(
 }
 
 pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Result<(), Report> {
-    let (sources, imports) = load_sources(entry)?;
+    let (sources, imports) = load_sources(entry, output.is_some())?;
     let approvals = read_approvals(
         sources[0].path.parent().ok_or("missing entry directory")?,
         config,

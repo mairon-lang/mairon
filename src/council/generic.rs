@@ -68,6 +68,16 @@ pub(crate) fn check<'a>(
     start: usize,
     ops: &[crate::structural::Op],
 ) -> Result<Concrete<'a>> {
+    let mut work = budget::GENERIC_WORK;
+    check_module(g, start, ops, &mut work)
+}
+
+pub(super) fn check_module<'a>(
+    g: &'a GenericEvidence,
+    start: usize,
+    ops: &[crate::structural::Op],
+    work: &mut usize,
+) -> Result<Concrete<'a>> {
     if g.source.len() > budget::SOURCE_BYTES {
         return Err("oversized template".into());
     }
@@ -82,8 +92,24 @@ pub(crate) fn check<'a>(
     {
         return Err("unsupported generic evidence".into());
     }
+    // Validate the inventory before materializing any claimed body. A module
+    // supplies the namespace for both declaration and argument identities.
+    let mut keys = Set::new();
+    let mut count = 0;
+    for inst in g.nominals.iter().chain(&g.typed_instances) {
+        let arity = syntax.parameters.get(&inst.declaration).map_or(0, Vec::len);
+        if inst.arguments.len() != arity || !keys.insert((inst.declaration, &inst.arguments)) {
+            return Err("invalid or duplicate specialization key".into());
+        }
+        count += usize::from(arity != 0);
+    }
+    if count > crate::instance::MAX_SPECIALIZATIONS
+        || g.nominals.len() > crate::instance::MAX_SPECIALIZATIONS
+    {
+        return Err("generic instance capacity exhausted".into());
+    }
     let concrete = g.instantiate(&original, &syntax, &source, start)?;
-    super::generic_requirements::check(&original, &syntax, &g.requirements_v1, Some(g))
+    super::generic_requirements::check(&original, &syntax, &g.requirements_v1, Some(g), work)
         .map_err(|e| e.2.text)?;
     let instances = &g.typed_instances;
     let concrete_program = &concrete.program;
@@ -143,7 +169,6 @@ pub(crate) fn check<'a>(
         }
         replay.names.insert(d.name.text, d.name.offset);
     }
-    let mut identities = Set::new();
     for (i, n) in g.nominals.iter().enumerate() {
         let d = n.declaration;
         let params = syntax.parameters.get(&d).map_or(&[][..], Vec::as_slice);
@@ -155,7 +180,6 @@ pub(crate) fn check<'a>(
         let fields = uses.get(&d).map_or(&[][..], Vec::as_slice);
         if params.len() != n.arguments.len()
             || subst.len() != params.len()
-            || !identities.insert((d, &n.arguments))
             || fields.len() != n.types.len()
             || (params.is_empty() && replay.names.get(n.symbol.as_str()) != Some(&d))
             || (!params.is_empty() && n.symbol != format!("#T{i}"))
@@ -191,7 +215,6 @@ pub(crate) fn check<'a>(
         }
         defs.insert(f.name.offset, f);
     }
-    let mut keys = Set::new();
 
     let mut covered = Set::new();
     let mut strict = Map::new();
@@ -205,7 +228,6 @@ pub(crate) fn check<'a>(
         let params = syntax.parameters.get(&d).map_or(&[][..], Vec::as_slice);
         if params.len() != instance.arguments.len()
             || params.iter().map(|t| t.text).collect::<Set<_>>().len() != params.len()
-            || !keys.insert((d, &instance.arguments))
             || (!params.is_empty()
                 && f.name.text
                     != if original.composites.is_empty() {

@@ -6,6 +6,7 @@ use std::{
 pub const SOURCE_BYTES: usize = 1024 * 1024;
 pub const MODULES: usize = 128;
 pub const TOKENS: usize = 65536;
+pub const GENERIC_WORK: usize = TOKENS * 8;
 
 pub struct Verification {
     deadline: Instant,

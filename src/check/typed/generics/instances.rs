@@ -86,6 +86,9 @@ impl Hint {
     }
 }
 struct Planner<'a, 'p> {
+    remaining: &'p mut usize,
+    expansion: usize,
+    uses: &'p Map<Site, Vec<Token<'a>>>,
     p: &'p Program<'a>,
     s: &'p Templates<'a>,
     table: Table,
@@ -103,6 +106,26 @@ struct Planner<'a, 'p> {
 }
 
 impl<'a> Planner<'a, '_> {
+    // Reserve a fresh key before descending into fields or queuing its body.
+    // Ordinary declarations have already been charged in the module base.
+    fn reserve(&mut self, site: Token, size: usize) -> Result<()> {
+        if *self.remaining == 0 {
+            return Err(site.property(
+                "F1502",
+                "resource-limit",
+                "project specialization count exhausted",
+            ));
+        }
+        self.expansion = self.expansion.checked_sub(size).ok_or_else(|| {
+            site.property(
+                "F1502",
+                "resource-limit",
+                "project specialization token budget exhausted",
+            )
+        })?;
+        *self.remaining -= 1;
+        Ok(())
+    }
     // The first request for a specialization always came from an earlier
     // work item. Report that path without exposing private resolver names.
     fn explain(&self, mut err: Diagnostic, mut index: usize, completed: &[Instance]) -> Diagnostic {
@@ -194,6 +217,9 @@ impl<'a> Planner<'a, '_> {
             let d = *d;
             if self.table.fields.contains_key(&d) {
                 let xs = xs.clone();
+                if !xs.is_empty() {
+                    self.reserve(site, self.s.composite_tokens[&d])?;
+                }
                 let decl = self
                     .p
                     .composites
@@ -207,7 +233,7 @@ impl<'a> Planner<'a, '_> {
                     .map(|&x| self.record(x, site, depth + 1))
                     .collect::<Result<Vec<_>>>()?;
                 let mut types = vec![];
-                for &(_, t) in self.s.uses.iter().filter(|(owner, _)| owner.offset == d) {
+                for &t in self.uses.get(&d).into_iter().flatten() {
                     let field = self.table.apply(t, self.table.uses[&t.offset], d, &xs, 0)?;
                     types.push((t.offset, self.record(field, t, depth + 1)?));
                 }
@@ -248,9 +274,8 @@ impl<'a> Planner<'a, '_> {
         if let Some(&target) = self.keys.get(&key) {
             return Ok(target);
         }
-        if self.keys.len() - self.ordinary >= crate::instance::MAX_SPECIALIZATIONS {
-            return Err(capacity(self.p.functions[i].name));
-        }
+        let name = self.p.functions[i].name;
+        self.reserve(name, self.s.function_tokens[&name.offset])?;
         let target = self.work.len();
         self.keys.insert(key.clone(), target);
         self.work.push(key);
@@ -798,16 +823,20 @@ impl<'a> Planner<'a, '_> {
     }
 }
 
-pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
+pub(crate) fn specialize(
+    source: &str,
+    tokens_left: usize,
+    budget: &mut Specializations,
+) -> Result<Option<GenericEvidence>> {
     let tokens = lexer::lex(source)?;
     if !parser::has_templates(&tokens) {
         return Ok(None);
     }
-    if tokens.len() > crate::budget::TOKENS {
+    if tokens.len() > tokens_left {
         return Err(capacity(tokens[0]));
     }
     let (p, s) = parser::parse_module(tokens.clone(), source.len(), true)?;
-    let mut table = resolve(&p, &s)?;
+    let mut table = resolve(&p, &s, budget.types)?;
     if !p.imports.is_empty() {
         return Err(
             tokens[0].error("generic specialization currently requires a local public module")
@@ -827,7 +856,13 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         }
     }
     let requirements_v1 = discover(&p, &s)?;
-    crate::council::generic_requirements::check(&p, &s, &requirements_v1, None)?;
+    crate::council::generic_requirements::check(
+        &p,
+        &s,
+        &requirements_v1,
+        None,
+        &mut budget.declarations,
+    )?;
     let keys = work
         .iter()
         .cloned()
@@ -835,7 +870,21 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         .map(|(i, k)| (k, i))
         .collect();
     let result = table.intern(Type::Builtin("unit", None));
+    let templates: usize = s
+        .function_tokens
+        .iter()
+        .chain(&s.composite_tokens)
+        .filter(|(site, _)| s.parameters.contains_key(site))
+        .map(|(_, size)| size)
+        .sum();
+    let mut uses = Map::<_, Vec<_>>::new();
+    for (owner, t) in &s.uses {
+        uses.entry(owner.offset).or_default().push(*t);
+    }
     let mut plan = Planner {
+        remaining: &mut budget.remaining,
+        expansion: tokens_left - (tokens.len() - templates),
+        uses: &uses,
         p: &p,
         s: &s,
         table,
@@ -874,7 +923,8 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         let f = &p.functions[i];
         let d = f.name.offset;
         let size = s.function_tokens[&d];
-        plan.table.charge(f.name, size + s.uses.len())?;
+        let sites = uses.get(&d).map_or(&[][..], Vec::as_slice);
+        plan.table.charge(f.name, size + sites.len())?;
         let symbol = if args.is_empty() {
             f.name.text.to_owned()
         } else {
@@ -892,7 +942,7 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         plan.owner = d;
         plan.args = args;
         let mut types = vec![];
-        for &(_, t) in s.uses.iter().filter(|(owner, _)| owner.offset == d) {
+        for &t in sites {
             let id = plan.concrete(t)?;
             types.push((t.offset, plan.concrete_type(id, t)?));
         }
@@ -920,11 +970,13 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         });
     }
     evidence.nominals = plan.nominals;
+    budget.types = plan.table.remaining;
     crate::council::generic_requirements::check(
         &p,
         &s,
         &evidence.requirements_v1,
         Some(&evidence),
+        &mut budget.instances,
     )?;
     if !p.resources.is_empty() && !p.composites.is_empty() {
         return Err(p.resources[0].error(

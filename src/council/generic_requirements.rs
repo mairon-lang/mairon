@@ -2,7 +2,6 @@
 //! scoped obligation exactly once per context. This code has no access to
 //! Forge's type table, work list, resolver or generated instance names.
 use crate::{
-    budget,
     check::native::{eval_arithmetic, eval_negate, Arithmetic, Bounds, Comparison, IntRep},
     instance::{ConcreteType, GenericEvidence, Requirements, Rule as R},
     lexer::Token,
@@ -312,13 +311,11 @@ impl<'a, 'p> Kernel<'a, 'p> {
         let mut todo = VecDeque::new();
         for (i, f) in g.typed_instances.iter().enumerate() {
             if self.params(f.declaration).is_empty() {
+                reached.insert(i);
                 todo.push_back((i, vec![]));
             }
         }
         while let Some((i, mut chain)) = todo.pop_front() {
-            if !reached.insert(i) {
-                continue;
-            }
             let f = g.typed_instances.get(i).ok_or_else(invalid)?;
             let t = *names.get(&f.declaration).ok_or_else(invalid)?;
             let args = convert(&f.arguments, &nominals)?;
@@ -333,7 +330,9 @@ impl<'a, 'p> Kernel<'a, 'p> {
             }
             self.charge(t, f.calls.len())?;
             for &(_, target) in &f.calls {
-                todo.push_back((target, chain.clone()));
+                if reached.insert(target) {
+                    todo.push_back((target, chain.clone()));
+                }
             }
         }
         if reached.len() != g.typed_instances.len() {
@@ -1343,6 +1342,7 @@ pub(crate) fn check<'a>(
     s: &Templates<'a>,
     records: &[Requirements],
     instances: Option<&GenericEvidence>,
+    remaining: &mut usize,
 ) -> Result<()> {
     let mut db = Kernel {
         syntax: s,
@@ -1366,7 +1366,7 @@ pub(crate) fn check<'a>(
         representatives: Map::new(),
         resource_identities: Map::new(),
         depths: vec![],
-        remaining: budget::TOKENS * 8,
+        remaining: *remaining,
     };
     let mut rows = records.iter();
     for c in &p.composites {
@@ -1439,13 +1439,20 @@ pub(crate) fn check<'a>(
     }
     // Check declaration recursion independently of context memoization.
     // In particular a cycle can converge on a previously seen substitution.
-    let mut incoming: Map<_, _> = db.records.keys().map(|&d| (d, 0usize)).collect();
-    for row in records {
-        for (_, op) in &row.operations {
-            if let R::Invoke(target, _) = op {
-                if let Some(n) = incoming.get_mut(target) {
-                    *n += 1;
-                }
+    // Include ordinary bridges, even when a template has no concrete callers.
+    // Read edges from the original syntax, independently of claimed targets.
+    let mut incoming: Map<_, _> = p
+        .functions
+        .iter()
+        .map(|f| (f.name.offset, 0usize))
+        .collect();
+    let mut edges = Map::<_, Vec<_>>::new();
+    for (owner, call) in &s.local_calls {
+        if incoming.contains_key(&owner.offset) {
+            if let Some(target) = db.functions.get(call.text) {
+                let d = target.name.offset;
+                edges.entry(owner.offset).or_default().push(d);
+                *incoming.get_mut(&d).unwrap() += 1;
             }
         }
     }
@@ -1454,14 +1461,11 @@ pub(crate) fn check<'a>(
         .filter_map(|(&k, &n)| (n == 0).then_some(k))
         .collect();
     while let Some(k) = ready.pop() {
-        for (_, op) in &db.records[&k].operations {
-            if let R::Invoke(target, _) = op {
-                if let Some(n) = incoming.get_mut(target) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ready.push(*target)
-                    }
-                }
+        for target in edges.get(&k).into_iter().flatten() {
+            let n = incoming.get_mut(target).unwrap();
+            *n -= 1;
+            if *n == 0 {
+                ready.push(*target)
             }
         }
     }
@@ -1505,5 +1509,6 @@ pub(crate) fn check<'a>(
             );
         }
     }
+    *remaining = db.remaining;
     Ok(())
 }

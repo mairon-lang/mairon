@@ -143,6 +143,29 @@ impl GenericEvidence {
         let mut cost = tokens.len()
             - syntax.composite_tokens.values().sum::<usize>()
             - syntax.function_tokens.values().sum::<usize>();
+        for (rows, sizes) in [
+            (&self.nominals, &syntax.composite_tokens),
+            (&self.typed_instances, &syntax.function_tokens),
+        ] {
+            for inst in rows {
+                cost += sizes
+                    .get(&inst.declaration)
+                    .ok_or("missing instance declaration")?;
+                if cost > budget::TOKENS {
+                    return Err("generic instance capacity exhausted".into());
+                }
+            }
+        }
+        if self
+            .nominals
+            .iter()
+            .chain(&self.typed_instances)
+            .filter(|inst| !inst.arguments.is_empty())
+            .count()
+            > MAX_SPECIALIZATIONS
+        {
+            return Err("generic instance capacity exhausted".into());
+        }
         let mut types = Map::new();
         for &r in &original.resources {
             types.insert(r.offset, r.text);
@@ -176,16 +199,12 @@ impl GenericEvidence {
             .iter()
             .map(|d| (d.name.offset, d))
             .collect();
-        let mut count = 0;
         for (nominal, inst) in self
             .nominals
             .iter()
             .map(|i| (true, i))
             .chain(self.typed_instances.iter().map(|i| (false, i)))
         {
-            if !inst.arguments.is_empty() {
-                count += 1;
-            }
             let first = tokens.partition_point(|t| t.offset < inst.declaration);
             let sizes = if nominal {
                 &syntax.composite_tokens
@@ -200,10 +219,6 @@ impl GenericEvidence {
                 .ok_or("invalid instance span")?;
             let mut offsets = Map::new();
             for t in part {
-                cost += 1;
-                if cost > budget::TOKENS || count > MAX_SPECIALIZATIONS {
-                    return Err("generic instance capacity exhausted".into());
-                }
                 sites.insert(cursor, t.offset);
                 offsets.insert(t.offset, start + cursor);
                 cursor += 1;

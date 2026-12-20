@@ -206,6 +206,7 @@ pub(crate) struct Templates<'a> {
     pub parameters: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
     pub arguments: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
     pub uses: Vec<(Token<'a>, Token<'a>)>,
+    pub local_calls: Vec<(Token<'a>, Token<'a>)>,
 }
 
 struct Parser<'a, 't> {
@@ -766,6 +767,10 @@ impl<'a> Parser<'a, '_> {
                         .map_err(|_| t.error("UnseenSource.read requires one owned source"))?;
                     (Expression::Acquire(t, Box::new(arg)), height)
                 } else {
+                    if let (None, Some(owner), Some(s)) = (module, self.owner, &mut self.templates)
+                    {
+                        s.local_calls.push((owner, t));
+                    }
                     (Expression::Call(module, t, args), height)
                 }
             } else {

@@ -5303,6 +5303,33 @@ function main() -> natural {
     }
 
     #[test]
+    fn finite_specializations_preserve_native_coordinates() {
+        let dir = fixture("finite-native");
+        let src = "type Small=natural where itself<=99
+            type Wide=integer where itself>=-70000 && itself<=70000
+            bundle Product<A,B>{a:A b:B}
+            either Result<T>{Empty Value{item:T}}
+            function relay<T>(x:T)->T{return x}
+            function choose<T>(x:T,ok:bool)->Result<T>{
+                if ok{return Result<T>.Value{item:relay(x)}} return Result<T>.Empty
+            }
+            function main()->integer{
+                bind x:Small to 12 bind y:Wide to -66000
+                start p at Product<Small,Wide>{a:x b:y}
+                bind old to relay(p)
+                set p.b to 1
+                bind r to choose(relay(old),relay(true))
+                if r==Result<Product<Small,Wide>>.Value{
+                    if r.item.a==12{return r.item.b+p.b}
+                }
+                return 0
+            }";
+        let bytes = build(&dir, &[("main.mai", src)], -65999);
+        reject(&dir, &change(&bytes, "relay(old)", "relay(p)  "));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn typed_instances_retain_canonical_generic_bindings() {
         let dir = fixture("typed-instances");
         let src = "type Age=natural where itself<=150

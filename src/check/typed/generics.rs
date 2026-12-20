@@ -8,9 +8,34 @@ use crate::{
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 mod instances;
 mod requirements;
-pub(crate) use instances::specialize;
+pub(crate) use instances::specialize as specialize_module;
 pub(crate) use requirements::discover;
 
+pub(crate) struct Specializations {
+    remaining: usize,
+    types: usize,
+    declarations: usize,
+    instances: usize,
+}
+
+impl Default for Specializations {
+    fn default() -> Self {
+        Self {
+            remaining: crate::instance::MAX_SPECIALIZATIONS,
+            types: crate::budget::GENERIC_WORK,
+            declarations: crate::budget::GENERIC_WORK,
+            instances: crate::budget::GENERIC_WORK,
+        }
+    }
+}
+#[cfg(test)]
+pub(crate) fn specialize(source: &str) -> Result<Option<crate::instance::GenericEvidence>> {
+    specialize_module(
+        source,
+        crate::budget::TOKENS,
+        &mut Specializations::default(),
+    )
+}
 #[cfg(test)]
 mod tests;
 
@@ -228,7 +253,7 @@ impl<'a> Scope<'a, '_> {
     }
 }
 
-pub(crate) fn resolve<'a>(p: &Program<'a>, syntax: &Templates<'a>) -> Result<Table> {
+fn resolve<'a>(p: &Program<'a>, syntax: &Templates<'a>, remaining: usize) -> Result<Table> {
     let mut scope = Scope {
         syntax,
         names: Map::new(),
@@ -241,7 +266,7 @@ pub(crate) fn resolve<'a>(p: &Program<'a>, syntax: &Templates<'a>) -> Result<Tab
         fields: Map::new(),
         resources: p.resources.iter().map(|r| r.offset).collect(),
         arity: Map::new(),
-        remaining: crate::budget::TOKENS * 8,
+        remaining,
     };
     for t in p
         .types
