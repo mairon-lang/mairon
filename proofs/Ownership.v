@@ -139,10 +139,12 @@ Theorem projection_cannot_discard : forall live selected discarded temps,
               (frame live (selected ++ temps)) -> discarded = nil.
 Proof.
   intros live selected discarded temps H.
-  apply Permutation_length in H. unfold frame in H.
-  repeat rewrite length_app in H.
-  apply Nat.add_cancel_l in H. apply Nat.add_cancel_r in H.
-  apply length_zero_iff_nil. apply (Nat.add_cancel_l _ _ (length selected)).
-  rewrite Nat.add_0_r. exact H.
+  unfold frame in H.
+  apply Permutation_app_inv_l in H.
+  apply Permutation_app_inv_r in H.
+  assert (P : Permutation (selected ++ discarded) (selected ++ nil)).
+  { rewrite app_nil_r. exact H. }
+  apply Permutation_app_inv_l in P.
+  apply Permutation_nil. symmetry. exact P.
 Qed.
 End Expressions.
