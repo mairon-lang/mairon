@@ -253,6 +253,8 @@ impl<'a> Replay<'a> {
                 return Err("invalid product member");
             }
         }
+        // Check before a projection can hide a second owner in a temporary.
+        v.obligations()?;
         Ok(v)
     }
     fn expr(&self, e: &E<'a>, state: &State<'a>) -> Checked<Fact> {
@@ -585,6 +587,63 @@ pub(crate) fn verify(p: &Program) -> Checked<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generic_pending_outcomes_follow_specialized_operations() {
+        fn run(body: &str) -> Checked<BTreeSet<usize>> {
+            let source = format!(
+                "either Outcome{{Ok Failed}}
+                bundle Box<T>{{item:T}}
+                either Choice<T>{{Empty Full{{payload:T}}}}
+                bundle Pair<T>{{first:T second:T}}
+                function relay<T>(value:T)->T{{return value}}
+                function wrap<T>(v:T)->Choice<Box<T>>{{
+                    return Choice<Box<T>>.Full{{payload:Box<T>{{item:relay(v)}}}}
+                }}
+                function route<T>(x:T,b:bool)->T{{{body}}}
+                function entry(x:Outcome,b:bool)->Outcome{{return route(x,b)}}"
+            );
+            let g = crate::check::typed::generics::specialize(&source)
+                .unwrap()
+                .unwrap();
+            let tokens = crate::lexer::lex(&source).unwrap();
+            let (original, syntax) =
+                crate::parser::parse_module(tokens.clone(), source.len(), true).unwrap();
+            let view = g.instantiate(&original, &syntax, &tokens, 0).unwrap();
+            let expansion = crate::check::composite::specialized(&view.program).unwrap();
+            let concrete = crate::council::generic::check(&g, 0, &expansion.ops).unwrap();
+            let p = &concrete.program;
+            let entry = p.functions.iter().find(|f| f.name.text == "entry").unwrap();
+            let replay = Replay {
+                p,
+                fuel: std::cell::Cell::new(1000),
+                depth: std::cell::Cell::new(0),
+            };
+            let mut x = replay.unknown(entry.parameters[0].1.name.text);
+            let result = x.nominal;
+            x.pending.insert(73);
+            let mut state = State::from([("x", (false, x)), ("b", (false, Fact::default()))]);
+            let mut summary = None;
+            replay.block(&entry.body, &mut state, result, &mut summary)?;
+            summary.ok_or("no return")?.obligations()
+        }
+        for body in [
+            "return relay(x)",
+            "if b{return x} return relay(x)",
+            "bind w to wrap(x) if w==Choice<Box<T>>.Full{return relay(w.payload.item)} return x",
+            "start w at Choice<Box<T>>.Empty if b{set w to wrap(x)}else{set w to wrap(relay(x))} if w==Choice<Box<T>>.Full{return w.payload.item} return x",
+        ] {
+            assert_eq!(run(body), Ok([73].into()), "{body}");
+        }
+        for body in [
+            "bind w to wrap(x) return x",
+            "bind w to Pair<T>{first:x second:x} return w.first",
+            "return Pair<T>{first:x second:x}.first",
+            "if b{bind w to wrap(x)} return x",
+            "start w at Choice<Box<T>>.Empty if b{set w to wrap(x)} return x",
+        ] {
+            assert!(run(body).is_err(), "{body}");
+        }
+    }
     #[test]
     fn outcome_edges_are_checked_on_mairon_operations() {
         let run = |body: &str| -> Checked<BTreeSet<usize>> {

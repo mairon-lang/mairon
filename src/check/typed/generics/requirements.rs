@@ -1,6 +1,6 @@
 //! Resolve template operations before any instance is requested. Reads name
-//! their binding, not a local spelling. Multiple uses of a binding require
-//! legal copying under the current public, copyable execution rules.
+//! their binding, not a local spelling. A subsequent use on a continuing
+//! path requires a legal copy. Explicit loans do not consume their owner.
 use super::*;
 use crate::{
     instance::{Requirements, Rule as R},
@@ -11,6 +11,7 @@ struct Collector<'a> {
     functions: Scope<'a>,
     composites: Scope<'a>,
     ops: Vec<(Site, R)>,
+    used: Set<Site>,
     remaining: usize,
 }
 impl<'a> Collector<'a> {
@@ -26,7 +27,11 @@ impl<'a> Collector<'a> {
                 let rule = if n.kind == "number" || n.boolean() {
                     R::Literal
                 } else if let Some(&v) = env.get(n.text) {
-                    R::Copy(v)
+                    if self.used.insert(v) {
+                        R::Take(v)
+                    } else {
+                        R::Copy(v)
+                    }
                 } else if let Some(&v) = self.composites.get(n.text) {
                     R::Type(v)
                 } else {
@@ -35,6 +40,15 @@ impl<'a> Collector<'a> {
                     );
                 };
                 self.emit(t, rule)
+            }
+            E::Borrow(n, kind) => {
+                let root = *env
+                    .get(n.text)
+                    .ok_or_else(|| n.error("unknown loan origin"))?;
+                self.emit(
+                    t,
+                    R::Borrow(root, *kind == crate::parser::BorrowKind::Exclusive),
+                )
             }
             E::Negate(_, x) => {
                 self.emit(t, R::Negate(x.site().offset))?;
@@ -89,7 +103,8 @@ impl<'a> Collector<'a> {
             _ => Err(t.error("unsupported authority in generic declaration")),
         }
     }
-    fn block(&mut self, b: &Block<'a>, mut env: Scope<'a>) -> Result<()> {
+    fn block(&mut self, b: &Block<'a>, mut env: Scope<'a>) -> Result<bool> {
+        let mut continues = true;
         for stmt in &b.statements {
             match stmt {
                 S::Bind {
@@ -115,34 +130,50 @@ impl<'a> Collector<'a> {
                     };
                     self.emit(*name, R::Replace(root, path, value.site().offset))?;
                     self.expr(value, &env)?;
+                    if matches!(stmt, S::Set { .. }) {
+                        self.used.remove(&root);
+                    }
                 }
-                S::Branch { branch, .. } => self.exit(branch, &env)?,
+                S::Branch { branch, .. } => continues &= self.exit(branch, &env)?,
                 S::While {
                     site,
                     condition,
                     body,
                 } => {
                     self.emit(*site, R::Loop(condition.site().offset))?;
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(env.len() + self.used.len())
+                        .ok_or_else(|| capacity(*site))?;
+                    self.used.extend(env.values().copied());
+                    let header = self.used.clone();
                     self.expr(condition, &env)?;
                     self.block(body, env.clone())?;
+                    self.used = header;
                     self.emit(*site, R::End)?;
                 }
                 S::Close(t, _) => return Err(t.error("unsupported resource operation")),
             }
         }
-        self.exit(&b.exit, &env)
+        continues &= self.exit(&b.exit, &env)?;
+        Ok(continues)
     }
-    fn exit(&mut self, e: &Exit<'a>, env: &Scope<'a>) -> Result<()> {
+    fn exit(&mut self, e: &Exit<'a>, env: &Scope<'a>) -> Result<bool> {
         let t = match e {
             Exit::Return(x) => {
                 self.emit(x.site(), R::Transfer)?;
-                return self.expr(x, env);
+                self.expr(x, env)?;
+                return Ok(false);
             }
-            Exit::ReturnUnit(t) => return self.emit(*t, R::ReturnUnit),
-            Exit::Unreachable(t) => return self.emit(*t, R::Unreachable),
-            Exit::Fallthrough(t) => return self.emit(*t, R::Fallthrough),
-            Exit::Break { site, header } => return self.emit(*site, R::Break(header.offset)),
-            Exit::Continue { site, header } => return self.emit(*site, R::Continue(header.offset)),
+            Exit::ReturnUnit(t) => return self.emit(*t, R::ReturnUnit).map(|_| false),
+            Exit::Unreachable(t) => return self.emit(*t, R::Unreachable).map(|_| false),
+            Exit::Fallthrough(t) => return self.emit(*t, R::Fallthrough).map(|_| true),
+            Exit::Break { site, header } => {
+                return self.emit(*site, R::Break(header.offset)).map(|_| false)
+            }
+            Exit::Continue { site, header } => {
+                return self.emit(*site, R::Continue(header.offset)).map(|_| false)
+            }
             Exit::If {
                 name, op, bound, ..
             } => {
@@ -162,12 +193,27 @@ impl<'a> Collector<'a> {
             }
         };
         let [yes, no] = e.arms().unwrap();
-        self.block(yes, env.clone())?;
+        self.remaining = self
+            .remaining
+            .checked_sub(self.used.len())
+            .ok_or_else(|| capacity(t))?;
+        let before = self.used.clone();
+        let left = self.block(yes, env.clone())?;
+        let then = std::mem::replace(&mut self.used, before);
         self.emit(t, R::Else)?;
-        self.block(no, env.clone())?;
-        self.emit(t, R::End)
+        let right = self.block(no, env.clone())?;
+        let [left, right] = e.continuing_arms(left, right);
+        if !right {
+            self.used.clear();
+        }
+        if left {
+            self.used.extend(then);
+        }
+        self.emit(t, R::End)?;
+        Ok(left || right)
     }
     fn finish(&mut self, s: &Templates, d: Site) -> Requirements {
+        self.used.clear();
         Requirements {
             declaration: d,
             parameters: s.parameters[&d].iter().map(|t| t.offset).collect(),
@@ -184,6 +230,7 @@ pub(crate) fn discover<'a>(p: &Program<'a>, s: &Templates<'a>) -> Result<Vec<Req
             .map(|v| (v.name.text, v.name.offset))
             .collect(),
         ops: vec![],
+        used: Set::new(),
         remaining: crate::budget::TOKENS,
     };
     for f in &p.functions {
@@ -214,7 +261,14 @@ pub(crate) fn discover<'a>(p: &Program<'a>, s: &Templates<'a>) -> Result<Vec<Req
             continue;
         }
         let mut env = Map::new();
-        for (name, _) in &f.parameters {
+        c.emit(f.name, R::OwnershipV1)?;
+        for (name, ty) in &f.parameters {
+            if let Some(kind) = ty.borrow {
+                c.emit(
+                    *name,
+                    R::Reference(kind == crate::parser::BorrowKind::Exclusive),
+                )?;
+            }
             if env.insert(name.text, name.offset).is_some() {
                 return Err(name.error("duplicate parameter"));
             }

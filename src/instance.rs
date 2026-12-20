@@ -17,7 +17,11 @@ pub(crate) const MAX_SPECIALIZATIONS: usize = 1024;
 pub(crate) enum Rule {
     Field(usize),
     Contract,
+    OwnershipV1,
+    Take(usize),
     Copy(usize),
+    Borrow(usize, bool),
+    Reference(bool),
     Type(usize),
     Literal,
     Negate(usize),
@@ -59,6 +63,7 @@ pub(crate) enum ConcreteType {
     Bool,
     Unit,
     Refinement(usize),
+    Resource(usize),
     Composite(usize),
 }
 
@@ -109,6 +114,7 @@ impl ConcreteType {
             Self::Bool => "bool",
             Self::Composite(i) => &nominals.get(i).ok_or("unknown composite identity")?.symbol,
             Self::Refinement(id) => *types.get(&id).ok_or("unknown refinement identity")?,
+            Self::Resource(id) => *types.get(&id).ok_or("unknown resource identity")?,
         })
     }
 }
@@ -138,6 +144,15 @@ impl GenericEvidence {
             - syntax.composite_tokens.values().sum::<usize>()
             - syntax.function_tokens.values().sum::<usize>();
         let mut types = Map::new();
+        for &r in &original.resources {
+            types.insert(r.offset, r.text);
+            sites.insert(cursor, r.offset);
+            program.resources.push(Token {
+                offset: start + cursor,
+                ..r
+            });
+            cursor += 1;
+        }
         for r in &original.types {
             types.insert(r.name.offset, r.name.text);
             let mut r = r.clone();
@@ -268,7 +283,7 @@ impl<'a> Binding<'a, '_> {
         Ok(())
     }
     fn ty(&mut self, ty: &mut parser::SignatureType<'a>) -> Result<()> {
-        if ty.inner.is_some() || ty.borrow.is_some() {
+        if ty.inner.is_some() {
             return Err("unsupported instance type".into());
         }
         self.type_token(&mut ty.name)
@@ -294,7 +309,7 @@ impl<'a> Binding<'a, '_> {
             {
                 self.type_token(t)?
             }
-            E::Atom(t) => self.site(t)?,
+            E::Atom(t) | E::Borrow(t, _) => self.site(t)?,
             E::Field(base, k) => {
                 self.expr(base)?;
                 self.site(k)?;

@@ -122,6 +122,18 @@ pub enum Exit<'a> {
 }
 
 impl<'a> Exit<'a> {
+    // Both arms are checked. Only an observed literal can exclude an arm
+    // before substitution and value-dependent reasoning.
+    pub(crate) fn continuing_arms(&self, yes: bool, no: bool) -> [bool; 2] {
+        match self {
+            Self::When {
+                condition: Expression::Atom(t),
+                ..
+            } if t.boolean() => [yes && t.text == "true", no && t.text == "false"],
+            _ => [yes, no],
+        }
+    }
+
     // A one-pass region cannot absorb an edge to the eliminated header.
     pub(crate) fn transfers_to(&self, site: Token<'a>, include_continue: bool) -> bool {
         match self {

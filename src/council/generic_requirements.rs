@@ -7,7 +7,8 @@ use crate::{
     instance::{ConcreteType, GenericEvidence, Requirements, Rule as R},
     lexer::Token,
     parser::{
-        Block, Composite, Exit, Expression as E, Function, Program, Statement as S, Templates,
+        Block, BorrowKind, Composite, Exit, Expression as E, Function, Program, Statement as S,
+        Templates,
     },
     Diagnostic,
 };
@@ -18,6 +19,8 @@ type Site = usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Ty {
     Formal(Site),
+    Resource(Site),
+    Loan(usize, bool),
     Number(bool, Option<Site>),
     // A nonnegative result can still require integer because of an operand.
     Literal(i128, u8),
@@ -36,6 +39,9 @@ const NUM: u8 = NAT | INT;
 const BOOL: u8 = 2;
 const UNIT: u8 = 4;
 const PRODUCT: u8 = 8;
+const RESOURCE: u8 = 32;
+const LOAN: u8 = 64;
+const PUBLIC: u8 = NUM | BOOL | UNIT | PRODUCT;
 impl Ty {
     fn constant(t: Token, value: Option<i128>, families: u8) -> Result<Self> {
         let n = value.ok_or_else(|| {
@@ -72,7 +78,9 @@ impl Ty {
             Self::Bool => BOOL,
             Self::Unit => UNIT,
             Self::App(..) => PRODUCT,
-            Self::Formal(_) | Self::Dependent => NUM | BOOL | UNIT | PRODUCT,
+            Self::Resource(_) => RESOURCE,
+            Self::Loan(..) => LOAN,
+            Self::Formal(_) | Self::Dependent => PUBLIC | RESOURCE,
         }
     }
 }
@@ -124,6 +132,7 @@ struct Kernel<'a, 'p> {
     composites: Map<Site, &'p Composite<'a>>,
     names: Map<&'a str, Site>,
     refinements: Map<Site, &'p crate::parser::Refinement<'a>>,
+    resources: Map<&'a str, Site>,
     records: Map<Site, &'p Requirements>,
     vectors: Vec<Vec<Ty>>,
     keys: Map<Vec<Ty>, usize>,
@@ -132,13 +141,35 @@ struct Kernel<'a, 'p> {
     visited: Set<(Site, usize, Vec<Option<i128>>)>,
     restrictions: Map<Site, u8>,
     representatives: Map<Site, Site>,
+    resource_identities: Map<Site, Site>,
     depths: Vec<usize>,
     remaining: usize,
+}
+// The evidence stream is independent of substitution. Concrete variant
+// facts may further narrow completion without changing that stream.
+#[derive(Clone, Copy)]
+struct Continuation {
+    structural: bool,
+    possible: bool,
+}
+impl Continuation {
+    fn both(live: bool) -> Self {
+        Self {
+            structural: live,
+            possible: live,
+        }
+    }
+    fn sequence(&mut self, next: Self) {
+        self.structural &= next.structural;
+        self.possible &= next.possible;
+    }
 }
 struct Proof<'a, 'p, 'k> {
     db: &'k mut Kernel<'a, 'p>,
     context: Context<'a>,
     entry_path: bool,
+    consumed: Set<Site>,
+    loans: Vec<(Site, bool)>,
     rest: &'p [(Site, R)],
     result: Ty,
     paths: Map<Site, Vec<Site>>,
@@ -200,6 +231,9 @@ impl<'a, 'p> Kernel<'a, 'p> {
                     .copied()
                     .ok_or_else(|| t.error("missing type substitution"));
             }
+            if let Some(&d) = self.resources.get(t.text) {
+                return Ok(Ty::Resource(d));
+            }
             match t.text {
                 "bool" => return Ok(Ty::Bool),
                 "unit" => return Ok(Ty::Unit),
@@ -241,6 +275,7 @@ impl<'a, 'p> Kernel<'a, 'p> {
                     Ok(match *arg {
                         ConcreteType::Bool => Ty::Bool,
                         ConcreteType::Unit => Ty::Unit,
+                        ConcreteType::Resource(d) => Ty::Resource(d),
                         ConcreteType::Natural => Ty::Number(false, None),
                         ConcreteType::Integer => Ty::Number(true, None),
                         ConcreteType::Refinement(d) => Ty::Number(
@@ -383,11 +418,19 @@ impl<'a, 'p> Kernel<'a, 'p> {
                         Ty::Literal(..) | Ty::Numeric => "numerical literal",
                         Ty::Bool => "bool",
                         Ty::Unit => "unit",
+                        Ty::Resource(_) => "linear resource",
+                        Ty::Loan(..) => "borrowed reference",
                         Ty::App(d, _) => self.composites[&d].name.text,
                         _ => "type parameter with incompatible requirements",
                     }
                 ),
             ));
+        }
+        Ok(())
+    }
+    fn identify_resource(&mut self, t: Token, root: Site, declaration: Site) -> Result<()> {
+        if *self.resource_identities.entry(root).or_insert(declaration) != declaration {
+            return Err(t.error("resource identity mismatch"));
         }
         Ok(())
     }
@@ -397,6 +440,9 @@ impl<'a, 'p> Kernel<'a, 'p> {
             if x != y {
                 let allowed = self.restrictions.get(&x).copied().unwrap_or(a.class());
                 self.require(t, b, allowed, "related parameter")?;
+                if let Some(declaration) = self.resource_identities.remove(&x) {
+                    self.identify_resource(t, y, declaration)?;
+                }
                 self.representatives.insert(x, y);
             }
         }
@@ -406,6 +452,14 @@ impl<'a, 'p> Kernel<'a, 'p> {
         self.require(t, a, b.class(), "type compatibility")?;
         self.require(t, b, a.class(), "type compatibility")?;
         match (a, b) {
+            (Ty::Formal(i), Ty::Resource(d)) | (Ty::Resource(d), Ty::Formal(i)) => {
+                let root = self.representative(i);
+                self.identify_resource(t, root, d)?;
+            }
+            (Ty::Resource(x), Ty::Resource(y)) if x != y => {
+                return Err(t.error("resource identity mismatch"))
+            }
+            (Ty::Loan(..), Ty::Loan(..)) if a != b => return Err(t.error("loan identity mismatch")),
             (Ty::Literal(n, _), Ty::Number(s, r)) | (Ty::Number(s, r), Ty::Literal(n, _)) => {
                 if !s && n < 0 {
                     return Err(t.error("negative literal cannot satisfy natural"));
@@ -645,6 +699,55 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         Ok(())
     }
 
+    // Explicit loans last through evaluation of all remaining arguments.
+    // Passing a reference by value instead uses the normal transfer rule.
+    fn argument(&mut self, x: &E<'a>, env: &Scope<'a>, mode: Option<BorrowKind>) -> Result<Value> {
+        let exclusive = mode == Some(BorrowKind::Exclusive);
+        if let E::Borrow(n, kind) = x {
+            let origin = self.lookup(*n, env)?;
+            self.eat(*n, R::Borrow(origin.site, *kind == BorrowKind::Exclusive))?;
+            if Some(*kind) != mode {
+                return Err(n.error("borrow mode mismatch"));
+            }
+            let ty = match origin.ty {
+                Ty::Loan(i, writable) => {
+                    if exclusive && !writable {
+                        return Err(n.error("cannot lend a shared reference"));
+                    }
+                    self.db.vectors[i][0]
+                }
+                ty => {
+                    if exclusive && !origin.mutable {
+                        return Err(n.error("lend requires mutable access"));
+                    }
+                    self.db.require(*n, ty, RESOURCE, "resource borrow")?;
+                    ty
+                }
+            };
+            if self.consumed.contains(&origin.site) && !matches!(origin.ty, Ty::Loan(_, false)) {
+                return Err(n.error("borrow after move"));
+            }
+            self.db.charge(*n, self.loans.len())?;
+            if self
+                .loans
+                .iter()
+                .any(|&(root, write)| root == origin.site && (exclusive || write))
+            {
+                return Err(n.error("conflicting resource loans"));
+            }
+            self.loans.push((origin.site, exclusive));
+            return Ok(ty.into());
+        }
+        let v = self.expr(x, env)?;
+        match (mode, v.ty) {
+            (Some(_), Ty::Loan(i, write)) if write == exclusive => Ok(self.db.vectors[i][0].into()),
+            (Some(_), _) | (_, Ty::Loan(..)) => {
+                Err(x.site().error("borrow mode mismatch or escaping loan"))
+            }
+            _ => Ok(v),
+        }
+    }
+
     fn invoke(&mut self, t: Token, xs: &[E<'a>], env: &Scope<'a>) -> Result<Ty> {
         let f = *self
             .db
@@ -661,11 +764,13 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
         let mut args = vec![None; self.db.params(d).len()];
         let mut values = vec![];
+        let mark = self.loans.len();
         for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
-            let actual = self.expr(x, env)?;
+            let actual = self.argument(x, env, ty.borrow)?;
             self.match_formal(t, d, ty.name, actual.ty, &mut args)?;
             values.push(actual);
         }
+        self.loans.truncate(mark);
         let args: Vec<_> = args
             .into_iter()
             .map(|a| match a {
@@ -702,7 +807,20 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             }
             E::Atom(n) => {
                 let x = self.lookup(*n, env)?;
-                self.eat(t, R::Copy(x.site))?;
+                self.db.charge(t, self.loans.len())?;
+                if self.loans.iter().any(|&(site, _)| site == x.site)
+                    && !matches!(x.ty, Ty::Loan(_, false))
+                {
+                    return Err(t.error("move during active loan"));
+                }
+                if self.consumed.insert(x.site) {
+                    self.eat(t, R::Take(x.site))?;
+                } else {
+                    self.eat(t, R::Copy(x.site))?;
+                    if !matches!(x.ty, Ty::Loan(_, false)) {
+                        self.db.layout(t, x.ty, &mut Set::new(), true)?;
+                    }
+                }
                 self.paths.insert(t.offset, vec![x.site]);
                 // A guard may exclude this caller. Leave path-sensitive
                 // caller facts to concrete verification after a split.
@@ -818,7 +936,10 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     ty: b,
                     constant: right,
                 } = self.expr(y, env)?;
-                if !equality {
+                if equality {
+                    self.db.require(t, a, PUBLIC, "comparable public value")?;
+                    self.db.require(t, b, PUBLIC, "comparable public value")?;
+                } else {
                     let need = if op.comparison() {
                         "ordering"
                     } else {
@@ -870,8 +991,27 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             _ => Err(t.error("unsupported generic operation")),
         }
     }
-    fn block(&mut self, b: &Block<'a>, mut env: Scope<'a>) -> Result<bool> {
-        let mut continues = true;
+    fn finish_scope(&mut self, t: Token, env: &Scope, locals: Option<&Set<Site>>) -> Result<()> {
+        self.db.charge(t, env.len())?;
+        for binding in env.values() {
+            if locals.is_some_and(|s| !s.contains(&binding.site))
+                || self.consumed.contains(&binding.site)
+            {
+                continue;
+            }
+            self.db.require(
+                t,
+                binding.ty,
+                PUBLIC | LOAN,
+                "disposal without a resource transfer",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, b: &Block<'a>, mut env: Scope<'a>) -> Result<Continuation> {
+        let mut locals = Set::new();
+        let mut continues = Continuation::both(true);
         for stmt in &b.statements {
             match stmt {
                 S::Bind {
@@ -893,6 +1033,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         actual.ty
                     };
                     let constant = if *mutable { None } else { actual.constant };
+                    locals.insert(name.offset);
                     if env
                         .insert(
                             name.text,
@@ -933,10 +1074,14 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     }
                     let actual = self.expr(value, &env)?;
                     self.check_value(*name, actual, ty)?;
+                    self.db.require(*name, v.ty, PUBLIC, "replaceable value")?;
+                    if path.is_empty() {
+                        self.consumed.remove(&v.site);
+                    }
                     self.copy(value, &dst)?;
                 }
                 S::Branch { branch, .. } => {
-                    continues &= self.exit(branch, &env)?;
+                    continues.sequence(self.exit(branch, &env)?);
                 }
                 S::While {
                     site,
@@ -944,6 +1089,14 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     body,
                 } => {
                     self.eat(*site, R::Loop(condition.site().offset))?;
+                    self.db.charge(*site, env.len() + self.consumed.len())?;
+                    for v in env.values() {
+                        if !self.consumed.contains(&v.site) {
+                            self.db.require(*site, v.ty, PUBLIC, "loop-carried value")?;
+                        }
+                        self.consumed.insert(v.site);
+                    }
+                    let header = self.consumed.clone();
                     let mutable: Set<_> =
                         env.values().filter(|v| v.mutable).map(|v| v.site).collect();
                     self.facts.retain(|p, _| !mutable.contains(&p[0]));
@@ -953,6 +1106,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     let saved = self.facts.clone();
                     self.assume(condition, true)?;
                     self.block(body, env.clone())?;
+                    self.consumed = header;
                     self.facts = saved;
                     self.eat(*site, R::End)?;
                 }
@@ -960,37 +1114,46 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             }
         }
         // Consume even unreachable obligations before combining completion.
-        let end = self.exit(&b.exit, &env)?;
-        Ok(continues && end)
+        continues.sequence(self.exit(&b.exit, &env)?);
+        if continues.possible {
+            if let Exit::Fallthrough(t) = b.exit {
+                self.finish_scope(t, &env, Some(&locals))?;
+            }
+        }
+        Ok(continues)
     }
-    fn exit(&mut self, e: &Exit<'a>, env: &Scope<'a>) -> Result<bool> {
+    fn exit(&mut self, e: &Exit<'a>, env: &Scope<'a>) -> Result<Continuation> {
         let site = match e {
             Exit::Fallthrough(t) => {
                 self.eat(*t, R::Fallthrough)?;
-                return Ok(true);
+                return Ok(Continuation::both(true));
             }
             Exit::Unreachable(t) => {
                 self.eat(*t, R::Unreachable)?;
-                return Ok(false);
+                return Ok(Continuation::both(false));
             }
             Exit::Return(x) => {
                 self.eat(x.site(), R::Transfer)?;
                 let value = self.expr(x, env)?;
                 self.check_value(x.site(), value, self.result)?;
-                return Ok(false);
+                self.finish_scope(x.site(), env, None)?;
+                return Ok(Continuation::both(false));
             }
             Exit::ReturnUnit(t) => {
                 self.eat(*t, R::ReturnUnit)?;
                 self.db.require(*t, self.result, UNIT, "unit return")?;
-                return Ok(false);
+                self.finish_scope(*t, env, None)?;
+                return Ok(Continuation::both(false));
             }
             Exit::Break { site, header } => {
                 self.eat(*site, R::Break(header.offset))?;
-                return Ok(false);
+                self.finish_scope(*site, env, None)?;
+                return Ok(Continuation::both(false));
             }
             Exit::Continue { site, header } => {
                 self.eat(*site, R::Continue(header.offset))?;
-                return Ok(false);
+                self.finish_scope(*site, env, None)?;
+                return Ok(Continuation::both(false));
             }
             Exit::If {
                 name, op, bound, ..
@@ -1013,13 +1176,17 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         };
         self.entry_path = false;
         let [yes, no] = e.arms().unwrap();
+        self.db.charge(site, self.consumed.len() + env.len())?;
+        let incoming = self.consumed.clone();
         let before = self.facts.clone();
         let yt = if let Exit::When { condition, .. } = e {
             self.assume(condition, true)?
         } else {
             true
         };
-        let a = self.block(yes, env.clone())? && yt;
+        let left = self.block(yes, env.clone())?;
+        let a = left.possible && yt;
+        let taken = std::mem::replace(&mut self.consumed, incoming);
         let mut positive = std::mem::replace(&mut self.facts, before);
         self.eat(site, R::Else)?;
         let nt = if let Exit::When { condition, .. } = e {
@@ -1027,7 +1194,26 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         } else {
             true
         };
-        let b = self.block(no, env.clone())? && nt;
+        let right = self.block(no, env.clone())?;
+        let b = right.possible && nt;
+        let [yes_continues, no_continues] = e.continuing_arms(left.structural, right.structural);
+        if yes_continues && no_continues {
+            for v in env.values() {
+                if taken.contains(&v.site) != self.consumed.contains(&v.site) {
+                    self.db
+                        .require(site, v.ty, PUBLIC | LOAN, "consistent ownership at join")?;
+                    if matches!(v.ty, Ty::Loan(_, true)) {
+                        return Err(site.error("exclusive reference moved on only one edge"));
+                    }
+                }
+            }
+        }
+        if !no_continues {
+            self.consumed.clear();
+        }
+        if yes_continues {
+            self.consumed.extend(taken);
+        }
         self.eat(site, R::End)?;
         if a {
             if b {
@@ -1042,18 +1228,9 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             self.facts = positive;
         }
         // Literal guards select a continuation only after replaying both arms.
-        Ok(match e {
-            Exit::When {
-                condition: E::Atom(t),
-                ..
-            } if t.boolean() => {
-                if t.text == "true" {
-                    a
-                } else {
-                    b
-                }
-            }
-            _ => a || b,
+        Ok(Continuation {
+            structural: yes_continues || no_continues,
+            possible: e.continuing_arms(a, b).contains(&true),
         })
     }
     fn run(&mut self) -> Result<()> {
@@ -1093,9 +1270,16 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             }
         } else {
             let f = self.db.functions[owner.text];
+            self.eat(owner, R::OwnershipV1)?;
             let mut env = Map::new();
             for (i, (n, t)) in f.parameters.iter().enumerate() {
-                let ty = self.ty(t.name)?;
+                let mut ty = self.ty(t.name)?;
+                if let Some(kind) = t.borrow {
+                    let exclusive = kind == BorrowKind::Exclusive;
+                    self.eat(*n, R::Reference(exclusive))?;
+                    self.db.require(*n, ty, RESOURCE, "resource borrow")?;
+                    ty = Ty::Loan(self.db.intern(*n, vec![ty])?, exclusive);
+                }
                 if env
                     .insert(
                         n.text,
@@ -1112,7 +1296,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 }
             }
             self.result = self.ty(f.result.name)?;
-            if self.block(&f.body, env)? {
+            if self.block(&f.body, env)?.possible {
                 return Err(
                     owner.error("reachable function fallthrough requires an explicit return")
                 );
@@ -1128,7 +1312,10 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
 impl Kernel<'_, '_> {
     // Expand stored fields only. An argument in a phantom position does not
     // cause a recursive layout. Repeated concrete applications on one path do.
-    fn layout(&mut self, t: Token, ty: Ty, path: &mut Set<Ty>) -> Result<()> {
+    fn layout(&mut self, t: Token, ty: Ty, path: &mut Set<Ty>, copying: bool) -> Result<()> {
+        if copying {
+            self.require(t, ty, PUBLIC, "copyable value")?;
+        }
         let Ty::App(d, i) = ty else { return Ok(()) };
         if path.len() >= 64 {
             return Err(limit(t));
@@ -1145,7 +1332,7 @@ impl Kernel<'_, '_> {
             .chain(c.variants.iter().flat_map(|(_, fs)| fs))
         {
             let child = self.ty(*k, d, &args)?;
-            self.layout(*k, child, path)?;
+            self.layout(*k, child, path, copying)?;
         }
         path.remove(&ty);
         Ok(())
@@ -1168,6 +1355,7 @@ pub(crate) fn check<'a>(
             .chain(p.types.iter().map(|r| (r.name.text, r.name.offset)))
             .collect(),
         refinements: p.types.iter().map(|r| (r.name.offset, r)).collect(),
+        resources: p.resources.iter().map(|r| (r.text, r.offset)).collect(),
         records: Map::new(),
         vectors: vec![],
         keys: Map::new(),
@@ -1176,6 +1364,7 @@ pub(crate) fn check<'a>(
         visited: Set::new(),
         restrictions: Map::new(),
         representatives: Map::new(),
+        resource_identities: Map::new(),
         depths: vec![],
         remaining: budget::TOKENS * 8,
     };
@@ -1240,7 +1429,7 @@ pub(crate) fn check<'a>(
         let args: Vec<_> = params.iter().map(|p| Ty::Formal(p.offset)).collect();
         if db.composites.contains_key(&t.offset) {
             let root = Ty::App(t.offset, db.intern(t, args.clone())?);
-            db.layout(t, root, &mut Set::new())?;
+            db.layout(t, root, &mut Set::new(), false)?;
         }
         db.records.insert(t.offset, row);
         db.enqueue(t, args, &[])?;
@@ -1293,6 +1482,8 @@ pub(crate) fn check<'a>(
             db: &mut db,
             context,
             entry_path: true,
+            consumed: Set::new(),
+            loans: vec![],
             rest,
             result: Ty::Unit,
             paths: Map::new(),

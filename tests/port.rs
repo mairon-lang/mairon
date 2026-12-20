@@ -4991,6 +4991,100 @@ function main() -> natural {
     }
 
     #[test]
+    fn generic_scalar_ownership_and_loans() {
+        for source in [
+            "linear resource R function relay<T>(x:T,b:bool)->T{if b{bind y to x if true{return y}} return x} function entry(x:R)->R{return relay(x,true)}",
+            "linear resource R function id<T>(v:T)->T{return v} function f(x:R)->R{return id(x)}",
+            "linear resource R function read<T>(x:show T)->natural{return 1} function f(x:R)->R{bind n to read(show x) return x}",
+            "linear resource R function edit<T>(x:lend T)->natural{return 1} function f(x:R)->R{start y at x bind n to edit(lend y) return y}",
+            "linear resource R function id<T>(v:T)->T{return v} function relay<U>(a:U)->U{return id(a)} function f(x:R)->R{return relay(x)}",
+            "linear resource R function id<T>(v:T)->T{return v} function f<T>(x:T,b:bool)->T{if b{return id(x)}return x} function g(x:R)->R{return f(x,true)}",
+            "linear resource R function read<T>(x:show T)->natural{return 1} function edit<T>(x:lend T)->natural{return 1} function touch<T>(x:lend T)->natural{bind y to read(show x) return edit(lend x)} function f(r:R)->R{start x at r bind n to touch(lend x) return x}",
+            "linear resource R function read<T>(x:show T,y:show T)->natural{return 1} function useit<T>(x:T)->T{bind n to read(show x,show x) return x} function f(x:R)->R{return useit(x)}",
+            "linear resource R function f<T>(x:T,b:bool)->T{if b{return x}else{return x}} function useit(r:R)->R{return f(r,true)}",
+        ] {
+            forge("check",source,None);
+        }
+        for (source,reason) in [
+            ("linear resource R linear resource S function force(x:S)->S{return x} function wrong<T>(x:R)->T{bind y:T to x return force(y)}","resource identity mismatch"),
+            ("linear resource R bundle Pair<A,B>{first:A second:B} function duplicate<T>(value:T)->Pair<T,T>{return Pair<T,T>{first:value second:value}} function f(x:R)->Pair<R,R>{return duplicate(x)}","copyable value"),
+            ("linear resource R function drop<T>(x:T)->unit{return} function f(x:R)->unit{return drop(x)}","resource transfer"),
+            ("linear resource R function f<T>(x:T)->T{bind y to x return x} function g(r:R)->R{return f(r)}","copyable value"),
+            ("linear resource R function view<T>(x:show T,y:T)->T{return y} function bad<T>(x:T)->T{return view(show x,x)}","move during active loan"),
+            ("linear resource R function bad<T>(x:show T)->T{return x}","borrowed reference"),
+            ("linear resource R either Choice<T>{Empty Some{item:T}} bundle Box<T>{inner:T} function twice<T>(x:T)->T{bind copy to x return x} function useit(x:Box<Choice<R>>)->Box<Choice<R>>{return twice(x)}","copyable value"),
+            ("linear resource R function f<T>(x:T,b:bool)->T{if b{bind y to x} return x} function g(r:R)->R{return f(r,true)}","resource transfer"),
+            ("linear resource R function edit<T>(x:lend T)->natural{return 1} function f<T>(r:show T)->natural{return edit(lend r)}","cannot lend"),
+            ("linear resource R linear resource S function id<T>(v:T)->T{return v} function f(x:R)->S{return id(x)}","resource type"),
+            ("linear resource R function read<T>(x:show T)->natural{return 1} function f<T>(r:T)->T{bind y to r bind n to read(show r) return y}","borrow after move"),
+            ("bundle Box<T>{value:T} function bad<T>(x:Box<Unseen<T>>)->T{return x.value}","protected type"),
+            ("linear resource R function h<T>(x:lend T)->natural{return 1} function f<T>(x:lend T)->natural{bind first to h(x) return h(x)}","copyable value"),
+            ("linear resource R function f<T>(x:T,b:bool)->T{while b{}return x} function useit(x:R)->R{return f(x,false)}","loop-carried value"),
+            ("linear resource R function view<T>(x:lend T,y:show T)->unit{return} function conflict<T>(x:T)->T{start y at x bind n to view(lend y,show y) return y}","conflicting resource loans"),
+            ("linear resource R bundle Box<T>{v:T} function id<T>(v:T)->T{return v} function useit(x:Box<R>)->Box<R>{return id(x)}","copyable public fields"),
+            ("linear resource R function eq<T>(a:T,b:T)->bool{return a==b} function f(a:R,b:R)->bool{return eq(a,b)}","comparable public value"),
+            ("linear resource R function leak<T>(x:T,owned:R)->T{return x}","resource transfer"),
+        ] {
+            forge("check",source,Some(reason));
+        }
+        let dir = fixture("generic-resource");
+        let file = dir.join("main.mai");
+        fs::write(&file, "linear resource R function id<T>(v:T)->T{return v} function f(x:R)->R{return id(x)} function main()->natural{return 1}").unwrap();
+        let forge = env!("CARGO_BIN_EXE_forge");
+        let record = Command::new(forge)
+            .args(["--json", "check"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            record.status.success(),
+            "{}",
+            String::from_utf8_lossy(&record.stderr)
+        );
+        let certificate = dir.join("record.json");
+        fs::write(&certificate, record.stdout).unwrap();
+        let check = Command::new(forge)
+            .arg("verify-calls")
+            .arg(&file)
+            .arg(certificate)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let bin = dir.join("denied.exe");
+        let out = Command::new(forge)
+            .arg("build")
+            .arg(file)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && !bin.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generic_copy_requirements_replay() {
+        let dir = fixture("generic-copy");
+        let source = "bundle Pair<A,B>{first:A second:B}
+            either Choice<T>{Empty Some{item:T}}
+            function duplicate<T>(value:T)->Pair<T,T>{return Pair<T,T>{first:value second:value}}
+            function wrap<U>(x:U)->Pair<U,U>{return duplicate(x)}
+            function main()->natural{
+                bind p to wrap(Choice<natural>.Some{item:21})
+                if p.first==Choice<natural>.Some && p.second==Choice<natural>.Some{return p.first.item+p.second.item}
+                return 0
+            }";
+        let bytes = build(&dir, &[("main.mai", source)], 42);
+        reject(&dir, &change(&bytes, "\"Copy\":", "\"Take\":"));
+        reject(&dir, &change(&bytes, "OwnershipV1", "OwnershipV2"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn generic_immutable_constants() {
         forge(
             "check",

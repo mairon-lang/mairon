@@ -236,6 +236,9 @@ impl<'a> Planner<'a, '_> {
             Type::Builtin("integer", None) => ConcreteType::Integer,
             Type::Builtin("bool", None) => ConcreteType::Bool,
             Type::Builtin("unit", None) => ConcreteType::Unit,
+            Type::Named(d, xs) if xs.is_empty() && self.table.resources.contains(d) => {
+                ConcreteType::Resource(*d)
+            }
             Type::Named(d, xs) if xs.is_empty() => ConcreteType::Refinement(*d),
             _ => return Err(site.error("unsupported protected or structural generic argument")),
         })
@@ -495,7 +498,7 @@ impl<'a> Planner<'a, '_> {
                 ..Hint::default()
             },
             E::Atom(t) if t.boolean() => Hint::known(boolean),
-            E::Atom(t) => Hint::known(
+            E::Atom(t) | E::Borrow(t, _) => Hint::known(
                 env.get(t.text)
                     .ok_or_else(|| t.error("unknown value in generic inference"))?
                     .ty,
@@ -552,7 +555,7 @@ impl<'a> Planner<'a, '_> {
             E::Field(..) | E::Construct(..) => Ok(self.value(e, env, expected)?.0),
             E::Atom(t) if t.boolean() => Ok(boolean),
             E::Atom(t) if t.kind == "number" => Ok(expected.unwrap_or(natural)),
-            E::Atom(t) => env
+            E::Atom(t) | E::Borrow(t, _) => env
                 .get(t.text)
                 .map(|v| v.ty)
                 .ok_or_else(|| t.error("unknown value in generic inference")),
@@ -679,7 +682,7 @@ impl<'a> Planner<'a, '_> {
                 self.results.insert(t.offset, ret);
                 Ok(ret)
             }
-            E::Call(_, t, _) | E::Borrow(t, _) | E::Acquire(t, _) => {
+            E::Call(_, t, _) | E::Acquire(t, _) => {
                 Err(t.error("unsupported operation during generic inference"))
             }
         }
@@ -805,15 +808,14 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
     }
     let (p, s) = parser::parse_module(tokens.clone(), source.len(), true)?;
     let mut table = resolve(&p, &s)?;
-    if !p.resources.is_empty() || !p.imports.is_empty() {
+    if !p.imports.is_empty() {
         return Err(
             tokens[0].error("generic specialization currently requires a local public module")
         );
     }
     let mut work = vec![];
     for (i, f) in p.functions.iter().enumerate() {
-        if f.public || !f.effects.is_empty() || f.parameters.iter().any(|(_, t)| t.borrow.is_some())
-        {
+        if f.public || !f.effects.is_empty() {
             return Err(f
                 .name
                 .error("unsupported exported or effectful generic module"));
@@ -924,5 +926,10 @@ pub(crate) fn specialize(source: &str) -> Result<Option<GenericEvidence>> {
         &evidence.requirements_v1,
         Some(&evidence),
     )?;
+    if !p.resources.is_empty() && !p.composites.is_empty() {
+        return Err(p.resources[0].error(
+            "generic composite execution requires copyable public fields without linear resources",
+        ));
+    }
     Ok(Some(evidence))
 }

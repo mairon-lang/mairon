@@ -50,6 +50,7 @@ pub(crate) struct Table {
     uses: Map<Site, Id>,
     arity: Map<Site, usize>,
     fields: Map<Site, Vec<Id>>,
+    resources: Set<Site>,
     remaining: usize,
 }
 
@@ -238,6 +239,7 @@ pub(crate) fn resolve<'a>(p: &Program<'a>, syntax: &Templates<'a>) -> Result<Tab
         keys: Map::new(),
         uses: Map::new(),
         fields: Map::new(),
+        resources: p.resources.iter().map(|r| r.offset).collect(),
         arity: Map::new(),
         remaining: crate::budget::TOKENS * 8,
     };

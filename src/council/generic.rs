@@ -77,7 +77,9 @@ pub(crate) fn check<'a>(
     }
     let (original, syntax) =
         parser::parse_module(source.clone(), g.source.len(), true).map_err(|e| e.2.text)?;
-    if !original.imports.is_empty() || !original.resources.is_empty() {
+    if !original.imports.is_empty()
+        || (!original.resources.is_empty() && !original.composites.is_empty())
+    {
         return Err("unsupported generic evidence".into());
     }
     let concrete = g.instantiate(&original, &syntax, &source, start)?;
@@ -90,7 +92,26 @@ pub(crate) fn check<'a>(
         .types
         .iter()
         .map(|r| (r.name.offset, r.name.text))
+        .chain(original.resources.iter().map(|r| (r.offset, r.text)))
         .collect();
+    let resources: Set<_> = original.resources.iter().map(|r| r.offset).collect();
+    for inst in g.typed_instances.iter().chain(&g.nominals) {
+        for ty in inst
+            .arguments
+            .iter()
+            .chain(inst.types.iter().map(|(_, ty)| ty))
+        {
+            match ty {
+                ConcreteType::Resource(d) if !resources.contains(d) => {
+                    return Err("invalid resource identity".into())
+                }
+                ConcreteType::Refinement(d) if resources.contains(d) => {
+                    return Err("resource disguised as refinement".into())
+                }
+                _ => {}
+            }
+        }
+    }
     let mut names = Set::from([
         "natural",
         "integer",
@@ -165,11 +186,7 @@ pub(crate) fn check<'a>(
     }
     let mut seen = Set::new();
     for f in &original.functions {
-        if f.public
-            || !f.effects.is_empty()
-            || !seen.insert(f.name.text)
-            || f.parameters.iter().any(|(_, ty)| ty.borrow.is_some())
-        {
+        if f.public || !f.effects.is_empty() || !seen.insert(f.name.text) {
             return Err("ambiguous or nonpublic template".into());
         }
         defs.insert(f.name.offset, f);
@@ -428,7 +445,9 @@ impl<'a> Calls<'a, '_> {
                     continue;
                 }
                 E::Atom(t) if t.boolean() => "bool",
-                E::Atom(t) => *env.get(t.text).ok_or("unknown specialization operand")?,
+                E::Atom(t) | E::Borrow(t, _) => {
+                    *env.get(t.text).ok_or("unknown specialization operand")?
+                }
                 E::Negate(_, x) if matches!(&**x,E::Atom(t) if t.kind=="number") => {
                     default = Some("integer");
                     continue;
@@ -504,7 +523,7 @@ impl<'a> Calls<'a, '_> {
             }
             E::Atom(t) if t.kind == "number" => Ok("natural"),
             E::Atom(t) if t.boolean() => Ok("bool"),
-            E::Atom(t) => env
+            E::Atom(t) | E::Borrow(t, _) => env
                 .get(t.text)
                 .copied()
                 .ok_or("unknown specialization operand".into()),
@@ -635,6 +654,43 @@ mod tests {
             .unwrap()
             .unwrap()
     }
+    #[test]
+    fn generic_resource_and_loan_evidence_is_checked() {
+        use crate::instance::Rule;
+        let g = plan(
+            "linear resource R
+            function read<T>(x:show T)->natural{return 1}
+            function relay<T>(x:T)->T{bind n to read(show x) return x}
+            function entry(x:R)->R{return relay(x)}",
+        );
+        check(&g, 0, &[]).unwrap();
+        let r = g.source.find("R").unwrap();
+        for fake in [
+            ConcreteType::Resource(r + 1),
+            ConcreteType::Refinement(r),
+            ConcreteType::Bool,
+        ] {
+            let mut bad = g.clone();
+            bad.typed_instances[1].arguments[0] = fake;
+            assert!(check(&bad, 0, &[]).is_err());
+        }
+        let mut changed = 0;
+        for (i, row) in g.requirements_v1.iter().enumerate() {
+            for (j, (_, op)) in row.operations.iter().enumerate() {
+                let mut bad = g.clone();
+                bad.requirements_v1[i].operations[j].1 = match op {
+                    Rule::Take(site) => Rule::Copy(*site),
+                    Rule::Borrow(site, exclusive) => Rule::Borrow(*site, !exclusive),
+                    Rule::Reference(exclusive) => Rule::Reference(!exclusive),
+                    _ => continue,
+                };
+                assert!(check(&bad, 0, &[]).is_err());
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 3);
+    }
+
     #[test]
     fn generic_obligations_require_exact_operand_order_scope_and_edges() {
         use crate::instance::Rule;

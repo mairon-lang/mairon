@@ -84,6 +84,15 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
             if m.structural_v1.is_some() == concrete.program.composites.is_empty() {
                 return Err("missing or extraneous generic structure".into());
             }
+            if !concrete.program.resources.is_empty()
+                || concrete
+                    .program
+                    .functions
+                    .iter()
+                    .any(|f| f.parameters.iter().any(|(_, t)| t.borrow.is_some()))
+            {
+                return Err("generic resources and loans are source-check only".into());
+            }
             (concrete.program, concrete.span, concrete.cost)
         } else if let Some(source) = &m.nominal {
             if source.len() > budget::SOURCE_BYTES {

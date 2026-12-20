@@ -108,3 +108,37 @@ Proof.
   - intro H. inversion H. auto.
   - intros [-> [-> ->]]. reflexivity.
 Qed.
+
+(* A storage tree contains the fields actually stored, including the
+   active payload of a sum. The map from declarations to storage trees
+   and the assignment of fresh obligation identities are premises. *)
+Section StoredOwnership.
+Variable owned : nat -> list nat.
+Fixpoint inventory (inputs : parameter -> list nat) (t : ty) : list nat :=
+  match t with
+  | param p => inputs p
+  | nominal d => owned d
+  | apply_arg left_t right_t => inventory inputs left_t ++ inventory inputs right_t
+  end.
+
+Theorem inventory_under_substitution : forall inputs s t,
+  inventory inputs (subst s t) =
+  inventory (fun p => inventory inputs (s p)) t.
+Proof. intros inputs s t. induction t; simpl; congruence. Qed.
+
+Theorem duplicate_requires_empty_inventory : forall inputs s t,
+  NoDup (inventory inputs (subst s (apply_arg t t))) ->
+  inventory (fun p => inventory inputs (s p)) t = [].
+Proof.
+  intros inputs s t. rewrite inventory_under_substitution. simpl.
+  destruct (inventory (fun p => inventory inputs (s p)) t) as [|id rest].
+  - reflexivity.
+  - simpl. intro H. inversion H as [|? ? absent unique]; subst.
+    exfalso. apply absent. apply in_or_app. right. simpl. auto.
+Qed.
+
+Theorem nested_owner_survives : forall inputs s l r id,
+  In id (inventory inputs (subst s l)) \/ In id (inventory inputs (subst s r)) ->
+  In id (inventory inputs (subst s (apply_arg l r))).
+Proof. intros. simpl. apply in_or_app. assumption. Qed.
+End StoredOwnership.

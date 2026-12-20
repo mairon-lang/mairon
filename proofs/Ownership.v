@@ -72,3 +72,23 @@ Proof.
     + eapply Permutation_in; eauto.
     + apply Permutation_sym in transfer. eapply Permutation_in; eauto.
 Qed.
+
+Theorem joined_outcome_transfer : forall (before yes no : list nat) (test : bool),
+  NoDup before -> Permutation before yes -> Permutation before no ->
+  let after := if test then yes else no in
+  NoDup after /\ (forall id, In id before <-> In id after).
+Proof.
+  intros before yes no test unique y n. destruct test; simpl;
+    apply (outcome_transfer before); assumption.
+Qed.
+
+(* An exclusive reborrow is scoped. A nested move cannot consume the
+   original slot, and only its release restores a movable owner. *)
+Theorem scoped_exclusive_transfer : forall writable s held,
+  borrow_exclusive writable s = Some held ->
+  move held = None /\
+  exists restored, end_exclusive held = Some restored /\ move restored = Some dead.
+Proof.
+  destruct writable, s; simpl; intros held H; inversion H; subst.
+  split; [reflexivity | exists available; split; reflexivity].
+Qed.
