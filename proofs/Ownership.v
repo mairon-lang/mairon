@@ -92,3 +92,57 @@ Proof.
   destruct writable, s; simpl; intros held H; inversion H; subst.
   split; [reflexivity | exists available; split; reflexivity].
 Qed.
+
+(* A frame consists of live bindings followed by unfinished operands.
+   The evaluator supplies their exact inventories in source order. *)
+Section Expressions.
+Definition frame (live temporaries : list nat) := live ++ temporaries.
+
+Inductive expression_step : list nat -> list nat -> Prop :=
+| observe_place : forall live temps,
+    expression_step (frame live temps) (frame live temps)
+| take_owner : forall owner live temps,
+    expression_step (frame (owner ++ live) temps) (frame live (owner ++ temps))
+| complete_call : forall live args result temps,
+    Permutation args result ->
+    expression_step (frame live (args ++ temps)) (frame live (result ++ temps))
+| project_temporary : forall live selected discarded temps,
+    discarded = nil ->
+    expression_step (frame live ((selected ++ discarded) ++ temps))
+                    (frame live (selected ++ temps)).
+
+Lemma expression_inventory : forall before after,
+  expression_step before after -> Permutation before after.
+Proof.
+  intros before after step. destruct step; unfold frame.
+  - reflexivity.
+  - rewrite app_assoc. apply Permutation_app_tail. apply Permutation_app_comm.
+  - apply Permutation_app_head. apply Permutation_app_tail. assumption.
+  - subst. rewrite app_nil_r. reflexivity.
+Qed.
+
+Theorem ordered_expression_transfer : forall before middle after,
+  NoDup before -> expression_step before middle -> expression_step middle after ->
+  NoDup middle /\ NoDup after /\ (forall id, In id before <-> In id after).
+Proof.
+  intros before middle after unique first second.
+  apply expression_inventory in first. apply expression_inventory in second.
+  split.
+  - eapply Permutation_NoDup; eauto.
+  - apply outcome_transfer; auto. eapply Permutation_trans; eauto.
+Qed.
+
+(* The converse for projection also covers observing a temporary when
+   the selected inventory is empty. *)
+Theorem projection_cannot_discard : forall live selected discarded temps,
+  Permutation (frame live ((selected ++ discarded) ++ temps))
+              (frame live (selected ++ temps)) -> discarded = nil.
+Proof.
+  intros live selected discarded temps H.
+  apply Permutation_length in H. unfold frame in H.
+  repeat rewrite length_app in H.
+  apply Nat.add_cancel_l in H. apply Nat.add_cancel_r in H.
+  apply length_zero_iff_nil. apply (Nat.add_cancel_l _ _ (length selected)).
+  rewrite Nat.add_0_r. exact H.
+Qed.
+End Expressions.

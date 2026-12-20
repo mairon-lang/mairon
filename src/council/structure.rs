@@ -74,35 +74,6 @@ impl Fact {
         Ok(ids)
     }
 
-    // At a value boundary, account for every identity in the result.
-    // A move consumes the complete old owner. A projection leaving
-    // obligations in siblings would need a partial-move rule.
-    fn transfer(&self, state: &mut State) -> Checked<()> {
-        let mut required = self.obligations()?;
-        if required.is_empty() {
-            return Ok(());
-        }
-        for (_, v) in state.values_mut() {
-            let owned = v.obligations()?;
-            if !required.is_disjoint(&owned) {
-                if !owned.is_subset(&required) {
-                    return Err("partial outcome move");
-                }
-                for id in owned {
-                    required.remove(&id);
-                }
-                *v = Fact {
-                    nominal: v.nominal,
-                    moved: true,
-                    ..Fact::default()
-                };
-            }
-        }
-        if !required.is_empty() {
-            return Err("unissued outcome");
-        }
-        Ok(())
-    }
     fn unrestricted(&self) -> Checked<()> {
         if self.obligations()?.is_empty() {
             Ok(())
@@ -151,6 +122,43 @@ pub(super) fn narrow(tags: &mut BTreeSet<usize>, tag: usize, positive: bool) -> 
     }
     tags.remove(&tag);
     true
+}
+
+// A place is a view of a live binding. A temporary already owns its
+// inventory, so observing it or dropping its siblings must account for it.
+struct Evaluated<'a> {
+    root: Option<&'a str>,
+    fact: Fact,
+}
+impl<'a> Evaluated<'a> {
+    fn temporary(fact: Fact) -> Self {
+        Self { root: None, fact }
+    }
+
+    fn observe(self) -> Checked<Fact> {
+        if self.root.is_none() {
+            self.fact.unrestricted()?;
+        }
+        Ok(self.fact)
+    }
+
+    fn transfer(self, state: &mut State<'a>) -> Checked<Fact> {
+        if let Some(name) = self.root {
+            let selected = self.fact.obligations()?;
+            if !selected.is_empty() {
+                let owner = &mut state.get_mut(name).ok_or("missing outcome origin")?.1;
+                if owner.obligations()? != selected {
+                    return Err("partial outcome move");
+                }
+                *owner = Fact {
+                    nominal: owner.nominal,
+                    moved: true,
+                    ..Fact::default()
+                };
+            }
+        }
+        Ok(self.fact)
+    }
 }
 
 struct Replay<'a> {
@@ -219,7 +227,7 @@ impl<'a> Replay<'a> {
         &self,
         base: &E<'a>,
         args: &[(Token<'a>, E<'a>)],
-        state: &State<'a>,
+        state: &mut State<'a>,
     ) -> Checked<Fact> {
         let mut v = if let Some((id, tag)) = self.tag(base) {
             Fact {
@@ -246,7 +254,7 @@ impl<'a> Replay<'a> {
                 .iter()
                 .find(|(f, _)| f.text == name.text)
                 .ok_or("unknown field")?;
-            let x = self.expr(e, state)?;
+            let x = self.value(e, state)?;
             if x.nominal != self.unknown(ty.text).nominal
                 || v.children.insert(field.offset, x).is_some()
             {
@@ -257,7 +265,13 @@ impl<'a> Replay<'a> {
         v.obligations()?;
         Ok(v)
     }
-    fn expr(&self, e: &E<'a>, state: &State<'a>) -> Checked<Fact> {
+    fn value(&self, e: &E<'a>, state: &mut State<'a>) -> Checked<Fact> {
+        self.expr(e, state)?.transfer(state)
+    }
+    fn observe(&self, e: &E<'a>, state: &mut State<'a>) -> Checked<Fact> {
+        self.expr(e, state)?.observe()
+    }
+    fn expr(&self, e: &E<'a>, state: &mut State<'a>) -> Checked<Evaluated<'a>> {
         self.charge()?;
         match e {
             E::Atom(n) if n.kind == "number" || n.boolean() => (),
@@ -266,31 +280,48 @@ impl<'a> Replay<'a> {
                 if fact.moved {
                     return Err("use after outcome transfer");
                 }
-                return Ok(fact.clone());
+                return Ok(Evaluated {
+                    root: Some(n.text),
+                    fact: fact.clone(),
+                });
             }
-            E::Field(..) if self.tag(e).is_some() => return self.construct(e, &[], state),
-            E::Field(base, k) => return Ok(self.child(&mut self.expr(base, state)?, *k)?.clone()),
-            E::Construct(base, args) => return self.construct(base, args, state),
-            E::Negate(_, x) => self.expr(x, state)?.scalar()?,
+            E::Field(..) if self.tag(e).is_some() => {
+                return self.construct(e, &[], state).map(Evaluated::temporary)
+            }
+            E::Field(base, k) => {
+                let mut parent = self.expr(base, state)?;
+                let fact = self.child(&mut parent.fact, *k)?.clone();
+                if parent.root.is_none() && parent.fact.obligations()? != fact.obligations()? {
+                    return Err("projection discards a pending outcome");
+                }
+                return Ok(Evaluated {
+                    root: parent.root,
+                    fact,
+                });
+            }
+            E::Construct(base, args) => {
+                return self.construct(base, args, state).map(Evaluated::temporary)
+            }
+            E::Negate(_, x) => self.observe(x, state)?.scalar()?,
             E::Binary(op, l, r) => {
-                let x = self.expr(l, state)?;
+                let x = self.observe(l, state)?;
                 if op.text == "&&" {
                     x.scalar()?;
                     let mut edge = state.clone();
                     self.assume(l, true, &mut edge)?;
-                    self.expr(r, &edge)?.scalar()?;
+                    self.observe(r, &mut edge)?.scalar()?;
                 } else if matches!(op.text, "==" | "!=") {
                     let y = if let Some((d, _)) = self.tag(r) {
                         Some(d)
                     } else {
-                        self.expr(r, state)?.nominal
+                        self.observe(r, state)?.nominal
                     };
                     if x.nominal != y {
                         return Err("different nominal types in comparison");
                     }
                 } else {
                     x.scalar()?;
-                    self.expr(r, state)?.scalar()?;
+                    self.observe(r, state)?.scalar()?;
                 }
             }
             E::Call(Some(module), _, args) => {
@@ -298,7 +329,7 @@ impl<'a> Replay<'a> {
                     return Err("unknown structural import");
                 }
                 for arg in args {
-                    let x = self.expr(arg, state)?;
+                    let x = self.value(arg, state)?;
                     x.scalar()?;
                     x.unrestricted()?;
                 }
@@ -315,11 +346,13 @@ impl<'a> Replay<'a> {
                 }
                 let mut scope = State::new();
                 for ((n, ty), arg) in f.parameters.iter().zip(args) {
-                    let v = self.expr(arg, state)?;
+                    let v = self.value(arg, state)?;
                     if v.nominal != self.unknown(ty.name.text).nominal {
                         return Err("nominal argument mismatch");
                     }
-                    scope.insert(n.text, (false, v));
+                    if scope.insert(n.text, (false, v)).is_some() {
+                        return Err("duplicate call parameter");
+                    }
                 }
                 let result = self.unknown(f.result.name.text);
                 let mut arguments = Fact::default();
@@ -339,13 +372,13 @@ impl<'a> Replay<'a> {
                     if summary.obligations()? != expected {
                         return Err("call changed outcome obligations");
                     }
-                    return Ok(summary);
+                    return Ok(Evaluated::temporary(summary));
                 }
                 arguments.unrestricted()?;
             }
             _ => return Err("unsupported structural operation"),
         }
-        Ok(Fact::default())
+        Ok(Evaluated::temporary(Fact::default()))
     }
     fn place<'b>(&self, e: &E<'a>, state: &'b mut State<'a>) -> Checked<Option<&'b mut Fact>> {
         match e {
@@ -382,11 +415,12 @@ impl<'a> Replay<'a> {
         state: &mut State<'a>,
         ret: Option<usize>,
         returns: &mut Option<Fact>,
+        header: Option<&State<'a>>,
     ) -> Checked<bool> {
         let [yes, no] = exit.arms().ok_or("missing conditional arms")?;
         let mut next: Option<State> = None;
         if let Exit::When { condition, .. } = exit {
-            self.expr(condition, state)?.scalar()?
+            self.observe(condition, state)?.scalar()?
         }
         for (arm, taken) in [(yes, true), (no, false)] {
             let mut edge = state.clone();
@@ -395,7 +429,7 @@ impl<'a> Replay<'a> {
                     continue;
                 }
             }
-            if self.block(arm, &mut edge, ret, returns)? {
+            if self.region(arm, &mut edge, ret, returns, header)? {
                 for (n, (_, v)) in &edge {
                     if !state.contains_key(n) {
                         v.unrestricted()?
@@ -425,6 +459,30 @@ impl<'a> Replay<'a> {
         ret: Option<usize>,
         returns: &mut Option<Fact>,
     ) -> Checked<bool> {
+        self.region(b, state, ret, returns, None)
+    }
+
+    // Explicit transfers may leave a nested arm without reaching its join.
+    // Each such edge must preserve the outer owners and leave no local owner.
+    fn loop_edge(&self, header: &State<'a>, edge: &State<'a>) -> Checked<()> {
+        for (n, (_, v)) in edge {
+            self.charge()?;
+            if let Some((_, before)) = header.get(n) {
+                before.clone().merge(v)?;
+            } else {
+                v.unrestricted()?;
+            }
+        }
+        Ok(())
+    }
+    fn region(
+        &self,
+        b: &Block<'a>,
+        state: &mut State<'a>,
+        ret: Option<usize>,
+        returns: &mut Option<Fact>,
+        header: Option<&State<'a>>,
+    ) -> Checked<bool> {
         for s in &b.statements {
             self.charge()?;
             match s {
@@ -434,8 +492,7 @@ impl<'a> Replay<'a> {
                     value,
                     annotation,
                 } => {
-                    let v = self.expr(value, state)?;
-                    v.transfer(state)?;
+                    let v = self.value(value, state)?;
                     if annotation.is_some_and(|ty| self.unknown(ty.name.text).nominal != v.nominal)
                     {
                         return Err("binding changes nominal identity");
@@ -445,14 +502,16 @@ impl<'a> Replay<'a> {
                     }
                 }
                 Statement::Set { name, value } | Statement::FieldSet(name, _, value) => {
-                    let src = self.expr(value, state)?;
-                    src.transfer(state)?;
+                    let src = self.value(value, state)?;
                     let (true, dest) = state.get_mut(name.text).ok_or("unknown destination")?
                     else {
                         return Err("immutable destination");
                     };
                     let mut cursor = dest;
                     if let Statement::FieldSet(_, path, _) = s {
+                        if cursor.moved {
+                            return Err("field assignment after outcome transfer");
+                        }
                         for k in path {
                             cursor = self.child(cursor, *k)?
                         }
@@ -464,7 +523,7 @@ impl<'a> Replay<'a> {
                     *cursor = src
                 }
                 Statement::Branch { branch, .. } => {
-                    if !self.branch(branch, state, ret, returns)? {
+                    if !self.branch(branch, state, ret, returns, header)? {
                         return Ok(false);
                     }
                 }
@@ -472,7 +531,7 @@ impl<'a> Replay<'a> {
                     condition, body, ..
                 } => {
                     for (w, v) in state.values_mut() {
-                        if *w {
+                        if *w && !v.moved {
                             v.unrestricted()?;
                             if let Some(d) = self
                                 .p
@@ -484,17 +543,11 @@ impl<'a> Replay<'a> {
                             }
                         }
                     }
-                    self.expr(condition, state)?.scalar()?;
+                    self.observe(condition, state)?.scalar()?;
                     let mut edge = state.clone();
                     self.assume(condition, true, &mut edge)?;
-                    self.block(body, &mut edge, ret, returns)?;
-                    for (n, (_, v)) in &edge {
-                        if let Some((_, before)) = state.get(n) {
-                            let mut joined = before.clone();
-                            joined.merge(v)?;
-                        } else {
-                            v.unrestricted()?
-                        }
+                    if self.region(body, &mut edge, ret, returns, Some(state))? {
+                        self.loop_edge(state, &edge)?;
                     }
                 }
                 _ => return Err("nonpublic composite operation"),
@@ -503,8 +556,7 @@ impl<'a> Replay<'a> {
         match &b.exit {
             Exit::Fallthrough(_) => return Ok(true),
             Exit::Return(e) => {
-                let x = self.expr(e, state)?;
-                x.transfer(state)?;
+                let x = self.value(e, state)?;
                 for (_, v) in state.values() {
                     v.unrestricted()?
                 }
@@ -518,9 +570,12 @@ impl<'a> Replay<'a> {
                 }
             }
             Exit::If { .. } | Exit::When { .. } => {
-                return self.branch(&b.exit, state, ret, returns)
+                return self.branch(&b.exit, state, ret, returns, header)
             }
-            Exit::Break { .. } | Exit::Continue { .. } | Exit::Unreachable(_) => (),
+            Exit::Break { .. } | Exit::Continue { .. } => {
+                self.loop_edge(header.ok_or("transfer outside loop")?, state)?
+            }
+            Exit::Unreachable(_) => (),
             Exit::ReturnUnit(_) if ret.is_none() => {
                 for (_, v) in state.values() {
                     v.unrestricted()?
@@ -595,7 +650,15 @@ mod tests {
                 bundle Box<T>{{item:T}}
                 either Choice<T>{{Empty Full{{payload:T}}}}
                 bundle Pair<T>{{first:T second:T}}
+                bundle Container<T>{{outcome:T marker:bool}}
                 function relay<T>(value:T)->T{{return value}}
+                function before<T>(observed:bool,v:T)->T{{return v}}
+                function after<T>(v:T,observed:bool)->T{{return v}}
+                function container<T>(v:T)->Container<T>{{return Container<T>{{outcome:v marker:true}}}}
+                function example<T>(value:T)->T{{
+                    bind marker to Container<T>{{outcome:relay(value) marker:true}}.marker
+                    return value
+                }}
                 function wrap<T>(v:T)->Choice<Box<T>>{{
                     return Choice<Box<T>>.Full{{payload:Box<T>{{item:relay(v)}}}}
                 }}
@@ -628,13 +691,41 @@ mod tests {
         }
         for body in [
             "return relay(x)",
+            "return relay(relay(x))",
+            "return before(x==x,relay(x))",
+            "return container(relay(x)).outcome",
+            "return Box<Container<T>>{item:container(x)}.item.outcome",
+            "bind c to container(x) bind marker to c.marker return c.outcome",
+            "bind c to container(x) if c.marker && c.outcome==c.outcome{return c.outcome} return c.outcome",
+            "bind c to container(x) bind snapshot to c return snapshot.outcome",
+            "start c at container(x) set c to container(relay(c.outcome)) return c.outcome",
+            "if b{bind same to x==x} return x",
+            "return Container<T>{marker:x==x outcome:x}.outcome",
             "if b{return x} return relay(x)",
             "bind w to wrap(x) if w==Choice<Box<T>>.Full{return relay(w.payload.item)} return x",
             "start w at Choice<Box<T>>.Empty if b{set w to wrap(x)}else{set w to wrap(relay(x))} if w==Choice<Box<T>>.Full{return w.payload.item} return x",
         ] {
             assert_eq!(run(body), Ok([73].into()), "{body}");
         }
+        assert_eq!(
+            run("return example(x)"),
+            Err("projection discards a pending outcome")
+        );
         for body in [
+            "bind marker to container(x).marker return x",
+            "bind marker to Box<Container<T>>{item:container(x)}.item.marker return x",
+            "bind same to relay(x)==x return x",
+            "bind same to x==relay(x) return x",
+            "if relay(x)==Outcome.Ok{return x} return x",
+            "if b && container(x).marker{return x} return x",
+            "if b{bind marker to container(x).marker} return x",
+            "return after(x,x==x)",
+            "return after(relay(x),x==x)",
+            "return Container<T>{outcome:x marker:x==x}.outcome",
+            "bind c to container(x) bind snapshot to relay(c) return c.outcome",
+            "start c at container(x) bind moved to c set c.marker to true return moved.outcome",
+            "start c at container(x) set c to container(Outcome.Ok) return c.outcome",
+            "bind c to container(x) bind moved to c.outcome bind m to c.marker return moved",
             "bind w to wrap(x) return x",
             "bind w to Pair<T>{first:x second:x} return w.first",
             "return Pair<T>{first:x second:x}.first",
@@ -644,6 +735,52 @@ mod tests {
             assert!(run(body).is_err(), "{body}");
         }
     }
+    #[test]
+    fn pending_siblings_retain_distinct_identities() {
+        fn run(body: &str) -> Checked<BTreeSet<usize>> {
+            let text = format!(
+                "either T{{A B}} bundle Pair{{left:T right:T}}
+                function pair(a:T,b:T)->Pair{{return Pair{{left:a right:b}}}}
+                function entry(x:T,y:T)->Pair{{{body}}}"
+            );
+            let p = crate::parser::parse(crate::lexer::lex(&text).unwrap(), text.len()).unwrap();
+            let replay = Replay {
+                p: &p,
+                fuel: std::cell::Cell::new(500),
+                depth: std::cell::Cell::new(0),
+            };
+            let mut x = replay.unknown("T");
+            let mut y = x.clone();
+            x.pending.insert(73);
+            y.pending.insert(74);
+            let mut state = State::from([("x", (false, x)), ("y", (false, y))]);
+            let mut summary = None;
+            replay.block(
+                &p.functions[1].body,
+                &mut state,
+                replay.unknown("Pair").nominal,
+                &mut summary,
+            )?;
+            summary.ok_or("no return")?.obligations()
+        }
+        for body in [
+            "return pair(y,x)",
+            "bind p to pair(x,y) bind seen to p.left==p.right return p",
+            "start p at pair(x,y) bind snapshot to p set p to pair(T.A,T.B) return snapshot",
+        ] {
+            assert_eq!(run(body), Ok([73, 74].into()), "{body}");
+        }
+        for body in [
+            "bind p to pair(x,y) return pair(p.left,p.right)",
+            "return pair(pair(x,y).left,y)",
+            "return pair(x,pair(x,y).right)",
+            "start p at pair(x,y) set p.left to T.A return p",
+            "start p at pair(x,y) set p to pair(T.A,T.B) return p",
+        ] {
+            assert!(run(body).is_err(), "{body}");
+        }
+    }
+
     #[test]
     fn outcome_edges_are_checked_on_mairon_operations() {
         let run = |body: &str| -> Checked<BTreeSet<usize>> {
@@ -667,6 +804,7 @@ mod tests {
             "if t==T.A{return t} return relay(t)",
             "start w at W{item:T.A} if b{set w.item to t}else{set w to W{item:t}} return w.item",
             "while b{break} return t",
+            "while b{if b{bind same to t==t break}} return t",
         ] {
             assert_eq!(run(body), Ok([73].into()), "{body}")
         }
@@ -677,6 +815,8 @@ mod tests {
             "if b{bind x to t} return t",
             "if b{return T.A} return t",
             "while b{bind x to t break} return t",
+            "while b{if b{bind x to relay(t) break}} return t",
+            "while b{if b{bind x to relay(t) continue}} return t",
         ] {
             assert!(run(body).is_err(), "{body}")
         }
