@@ -63,6 +63,7 @@ impl Replay<'_, '_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn check<'a>(
     g: &'a GenericEvidence,
     start: usize,
@@ -72,7 +73,7 @@ pub(crate) fn check<'a>(
     check_module(g, start, ops, &mut work)
 }
 
-pub(super) fn check_module<'a>(
+pub(crate) fn check_module<'a>(
     g: &'a GenericEvidence,
     start: usize,
     ops: &[crate::structural::Op],
@@ -98,14 +99,14 @@ pub(super) fn check_module<'a>(
     let mut count = 0;
     for inst in g.nominals.iter().chain(&g.typed_instances) {
         let arity = syntax.parameters.get(&inst.declaration).map_or(0, Vec::len);
-        if inst.arguments.len() != arity || !keys.insert((inst.declaration, &inst.arguments)) {
+        if inst.arguments.len() != arity
+            || !keys.insert((inst.declaration, inst.arguments.as_slice()))
+        {
             return Err("invalid or duplicate specialization key".into());
         }
         count += usize::from(arity != 0);
     }
-    if count > crate::instance::MAX_SPECIALIZATIONS
-        || g.nominals.len() > crate::instance::MAX_SPECIALIZATIONS
-    {
+    if count > crate::instance::MAX_SPECIALIZATIONS {
         return Err("generic instance capacity exhausted".into());
     }
     let concrete = g.instantiate(&original, &syntax, &source, start)?;
@@ -151,7 +152,18 @@ pub(super) fn check_module<'a>(
     if types.values().any(|&name| !names.insert(name)) {
         return Err("duplicate or reserved template type".into());
     }
-    let tokens: Map<_, _> = source.iter().map(|t| (t.offset, t.text)).collect();
+    let ranks: Map<_, _> = source
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.offset, i))
+        .collect();
+    let mut local_calls = Map::<_, Map<_, _>>::new();
+    for (owner, call) in &syntax.local_calls {
+        local_calls
+            .entry(owner.offset)
+            .or_default()
+            .insert(call.offset, call.text);
+    }
     let mut uses: Map<usize, Vec<_>> = Map::new();
     for (owner, t) in &syntax.uses {
         uses.entry(owner.offset).or_default().push(*t);
@@ -203,8 +215,7 @@ pub(super) fn check_module<'a>(
         }
     }
     if original.composites.iter().any(|c| {
-        !syntax.parameters.contains_key(&c.name.offset)
-            && !g.nominals.iter().any(|n| n.declaration == c.name.offset)
+        !syntax.parameters.contains_key(&c.name.offset) && !keys.contains(&(c.name.offset, &[]))
     }) {
         return Err("missing composite instance".into());
     }
@@ -218,6 +229,10 @@ pub(super) fn check_module<'a>(
 
     let mut covered = Set::new();
     let mut strict = Map::new();
+    let mut edges = Map::new();
+    if instances.len() != concrete_program.functions.len() {
+        return Err("incomplete concrete function inventory".into());
+    }
     for (idx, (instance, f)) in instances
         .iter()
         .zip(&concrete_program.functions)
@@ -258,13 +273,48 @@ pub(super) fn check_module<'a>(
                 .map_err(|_| "missing type site")?;
             replay.verify(*t, instance.types[i].1, &substitutions, g.nominals.len())?;
         }
+        // Reconstruct call sites from the original owner and token order.
+        // The adapter's origin table and private spellings are not witnesses
+        // for either endpoint of an edge.
+        let sites = local_calls.get(&d);
+        if instance.calls.len() != sites.map_or(0, Map::len) {
+            return Err("incomplete specialization edges".into());
+        }
         for &(site, index) in &instance.calls {
             let target = instances.get(index).ok_or("missing instance target")?;
             let decl = defs
                 .get(&target.declaration)
                 .ok_or("unknown target declaration")?;
-            if tokens.get(&site) != Some(&decl.name.text) {
+            if sites.and_then(|s| s.get(&site)) != Some(&decl.name.text) {
                 return Err("redirected instance edge".into());
+            }
+            let offset = f.name.offset + (ranks[&site] - ranks[&d]);
+            let callee = concrete_program.functions[index].name.offset;
+            if edges.insert((f.name.offset, offset), callee).is_some() {
+                return Err("duplicate concrete call site".into());
+            }
+        }
+        // Check the boundary used by scalar and structural correspondence
+        // against the independently validated source substitution.
+        if src.parameters.len() != f.parameters.len() {
+            return Err("incorrect concrete signature arity".into());
+        }
+        for (formal, actual) in src
+            .parameters
+            .iter()
+            .map(|(_, ty)| ty)
+            .chain([&src.result])
+            .zip(f.parameters.iter().map(|(_, ty)| ty).chain([&f.result]))
+        {
+            let i = instance
+                .types
+                .binary_search_by_key(&formal.name.offset, |p| p.0)
+                .map_err(|_| "missing signature substitution")?;
+            if actual.name.text != instance.types[i].1.name(&types, &g.nominals)?
+                || actual.name.offset != f.name.offset + (ranks[&formal.name.offset] - ranks[&d])
+                || actual.borrow != formal.borrow
+            {
+                return Err("incorrect concrete signature substitution".into());
             }
         }
         covered.insert(d);
@@ -335,6 +385,8 @@ pub(super) fn check_module<'a>(
         }
     }
     let mut calls = Calls {
+        edges,
+        owner: 0,
         start,
         projections,
         paths,
@@ -358,6 +410,7 @@ pub(super) fn check_module<'a>(
         used: Set::new(),
     };
     for f in &concrete_program.functions {
+        calls.owner = f.name.offset;
         calls.result = f.result.name.text;
         let env = f
             .parameters
@@ -365,6 +418,9 @@ pub(super) fn check_module<'a>(
             .map(|(n, ty)| (n.text, ty.name.text))
             .collect();
         calls.block(&f.body, env)?;
+    }
+    if !calls.edges.is_empty() {
+        return Err("unmatched concrete call site".into());
     }
     if calls.strict.keys().any(|n| !calls.used.contains(n)) {
         return Err("unjustified specialization".into());
@@ -380,6 +436,8 @@ struct Parameter<'a> {
     nested: Option<bool>,
 }
 struct Calls<'a, 'p> {
+    owner: usize,
+    edges: Map<(usize, usize), usize>,
     start: usize,
     projections: Map<usize, usize>,
     paths: Map<usize, &'p [usize]>,
@@ -568,6 +626,9 @@ impl<'a> Calls<'a, '_> {
                     .functions
                     .get(t.text)
                     .ok_or("unknown specialized callee")?;
+                if self.edges.remove(&(self.owner, t.offset)) != Some(f.name.offset) {
+                    return Err("concrete call does not match specialization edge".into());
+                }
                 if args.len() != f.parameters.len() {
                     return Err("missing specialized operands".into());
                 }

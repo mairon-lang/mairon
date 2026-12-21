@@ -11,6 +11,29 @@ fn check(source: &str) -> Result<Table> {
 }
 
 #[test]
+fn ordinary_nominals_do_not_spend_specialization_slots() {
+    let mut src = String::from("bundle Box<T>{item:T}");
+    for i in 0..525 {
+        src.push_str(&format!(" type N{i}=natural where itself<=99"));
+    }
+    for i in 0..500 {
+        src.push_str(&format!(" bundle Root{i}{{item:Box<N{i}>"));
+        if i < 25 {
+            src.push_str(&format!(" other:Box<N{}>", i + 500));
+        }
+        src.push('}');
+    }
+    let mut budget = Specializations::default();
+    let g = specialize_module(&src, crate::budget::TOKENS, &mut budget)
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.nominals.len(), 1025);
+    assert_eq!(budget.remaining, crate::instance::MAX_SPECIALIZATIONS - 525);
+    let c = crate::council::generic::check(&g, 0, &[]).unwrap();
+    assert_eq!(c.program.composites.len(), 1025);
+}
+
+#[test]
 fn finite_inventory_counts_fresh_keys_across_modules_and_kinds() {
     let mut src = String::from("bundle Box<T>{item:T} function id<T>(v:T)->T{return v}");
     for n in 0..crate::instance::MAX_SPECIALIZATIONS / 2 {

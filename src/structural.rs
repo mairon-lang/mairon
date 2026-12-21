@@ -406,11 +406,23 @@ pub(crate) fn materialize<'a>(
     adapt(program, source.len(), count, ops, symbols, start)
 }
 pub(crate) fn adapt<'a>(
+    program: parser::Program<'a>,
+    span: usize,
+    count: usize,
+    ops: &'a [Op],
+    symbols: &'a Symbols,
+    start: usize,
+) -> Result<View<'a>> {
+    adapt_from(program, span, count, ops, symbols, start, start)
+}
+
+pub(crate) fn adapt_from<'a>(
     mut program: parser::Program<'a>,
     span: usize,
     count: usize,
     ops: &'a [Op],
     symbols: &'a Symbols,
+    source_start: usize,
     start: usize,
 ) -> Result<View<'a>> {
     if span > budget::SOURCE_BYTES || start > budget::SOURCE_BYTES || ops.len() > budget::TOKENS {
@@ -420,6 +432,26 @@ pub(crate) fn adapt<'a>(
         .checked_sub(count)
         .ok_or("structural syntax capacity exceeded")?;
     program.composites.clear();
+    if source_start != start {
+        // Only fully lowered local programs may move. Refinements are the
+        // only original declarations retained in the resulting scalar view.
+        if source_start != 0
+            || !program.imports.is_empty()
+            || !program.resources.is_empty()
+            || !program.products.is_empty()
+            || matches!(ops.first(), Some(Op::DeclarationsOnly))
+        {
+            return Err("invalid structural relocation".into());
+        }
+        for r in &mut program.types {
+            for token in std::iter::once(&mut r.name)
+                .chain([&mut r.base])
+                .chain(r.conditions.iter_mut().map(|(op, _)| op))
+            {
+                token.offset += start;
+            }
+        }
+    }
     if matches!(ops.first(), Some(Op::DeclarationsOnly)) {
         return Ok(View {
             program,
@@ -430,7 +462,7 @@ pub(crate) fn adapt<'a>(
     let names = program
         .functions
         .iter()
-        .map(|f| (f.name.offset - start, f.name.text))
+        .map(|f| (f.name.offset - source_start, f.name.text))
         .collect();
     let mut a = Adapter {
         symbols,
@@ -545,12 +577,14 @@ pub(crate) fn adapt<'a>(
     if !slots.is_empty() {
         return Err("orphan result coordinate".into());
     }
-    funcs.extend(
-        program
-            .functions
-            .into_iter()
-            .filter(|f| !selected.contains(&(f.name.offset - start))),
-    );
+    for f in program.functions {
+        if !selected.contains(&(f.name.offset - source_start)) {
+            if source_start != start {
+                return Err("unlowered function in relocated module".into());
+            }
+            funcs.push(f);
+        }
+    }
     program.functions = funcs;
     let origins = a.origins;
     Ok(View {

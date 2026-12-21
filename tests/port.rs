@@ -5302,6 +5302,77 @@ function main() -> natural {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn generic_module_evidence(bytes: &[u8]) -> serde_json::Value {
+        let read = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        let proof = read(bytes.len() - 64 + 24).next_multiple_of(4096);
+        let subject = proof + 68 + read(proof + 64);
+        let start = subject + 6;
+        serde_json::from_slice(&bytes[start..start + read(subject + 2)]).unwrap()
+    }
+
+    #[test]
+    fn generic_edges_distinguish_equal_signatures_and_results() {
+        let dir = fixture("generic-edge");
+        let src = "function left<T>(x:T)->T{return x}
+            function right<T>(x:T)->T{return x}
+            function main()->natural{return left(20)+right(20)}";
+        let bytes = build(&dir, &[("main.mai", src)], 40);
+        let evidence = generic_module_evidence(&bytes);
+        let edges = &evidence[0]["generic"]["typed_instances_v1"][0]["calls"];
+        let mut swapped = edges.clone();
+        swapped[0][1] = edges[1][1].clone();
+        swapped[1][1] = edges[0][1].clone();
+        assert_ne!(swapped, *edges);
+        reject(
+            &dir,
+            &change(&bytes, &edges.to_string(), &swapped.to_string()),
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reordered_generic_declarations_preserve_inventory_and_behavior() {
+        let dir = fixture("generic-order");
+        let declarations = [
+            "bundle Pair<A,B>{a:A b:B}",
+            "function first<A,B>(p:Pair<A,B>)->A{return p.a}",
+            "function id<T>(x:T)->T{return x}",
+            "function main()->natural{if id(true){return first(Pair<natural,bool>{a:id(41) b:id(false)})}return 0}",
+        ];
+        for src in [
+            declarations.join(" "),
+            declarations.into_iter().rev().collect::<Vec<_>>().join(" "),
+        ] {
+            let bytes = build(&dir, &[("main.mai", &src)], 41);
+            let evidence = generic_module_evidence(&bytes);
+            let g = &evidence[0]["generic"];
+            let count = ["typed_instances_v1", "nominal_instances_v1"]
+                .into_iter()
+                .flat_map(|key| g[key].as_array().unwrap())
+                .filter(|row| !row["arguments"].as_array().unwrap().is_empty())
+                .count();
+            assert_eq!(count, 4);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn imported_generic_structure_retains_local_and_project_sites() {
+        let dir = fixture("generic-relocation");
+        let lib = "type Small=natural where itself<=99 bundle Box<T>{item:T}
+            function id<T>(x:T)->T{return x}
+            function local(x:Small)->Small{return id(Box<Small>{item:x}).item}";
+        build(
+            &dir,
+            &[
+                ("main.mai", "import lib function main()->natural{return 42}"),
+                ("lib.mai", lib),
+            ],
+            42,
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn finite_specializations_preserve_native_coordinates() {
         let dir = fixture("finite-native");
@@ -5336,13 +5407,7 @@ function main() -> natural {
             function id<T>(v:T)->T{bind copy:T to v return copy}
             function main()->natural{bind age:Age to 35 if id(true){return id(age)} return 0}";
         let bytes = build(&dir, &[("main.mai", src)], 35);
-        let end = bytes.len() - 64;
-        let read = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-        let proof = read(end + 24).next_multiple_of(4096);
-        let subject = proof + 68 + read(proof + 64);
-        let start = subject + 6;
-        let evidence: serde_json::Value =
-            serde_json::from_slice(&bytes[start..start + read(subject + 2)]).unwrap();
+        let evidence = generic_module_evidence(&bytes);
         assert_eq!(evidence[0]["scalar"], "");
         let instances = &evidence[0]["generic"]["typed_instances_v1"];
         reject(

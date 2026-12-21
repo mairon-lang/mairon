@@ -26,6 +26,7 @@ pub(crate) struct Products {
     pub reads: HashMap<usize, (usize, usize)>,
 }
 pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> {
+    let mut replay_work = budget::GENERIC_WORK;
     let modules: Vec<ModuleEvidence> =
         serde_json::from_str(evidence).map_err(|_| "invalid composite module evidence")?;
     if modules.is_empty()
@@ -79,7 +80,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
     let mut end = 0;
     let mut next = 1;
     let mut remaining = budget::TOKENS;
-    let mut replay_work = budget::GENERIC_WORK;
+    let mut dimensions = Vec::with_capacity(modules.len());
     for (i, m) in modules.iter().enumerate() {
         if i >= next || (i == 0 && m.start != 0) || m.start < end {
             return Err("invalid module discovery order or overlapping declarations".into());
@@ -168,6 +169,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
             }
         }
         graph.push(imports);
+        dimensions.push((span, cost));
         programs.push(p);
     }
     if names
@@ -234,18 +236,23 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
         } else {
             super::correspondence::check(&programs[i], ops, &visible)?;
         }
-        let (view, span) = if let Some(g) = &m.generic {
-            let c = super::generic::check(g, m.start, ops)?;
-            (
-                crate::structural::adapt(c.program, c.span, c.cost, ops, &symbols[i], m.start)?,
-                c.span,
-            )
+        let originals: Vec<_> = programs[i].functions.iter().map(|f| f.name).collect();
+        let (span, cost) = dimensions[i];
+        let view = if m.generic.is_some() {
+            // Correspondence consumed local sites. Move that same checked tree
+            // into the project coordinate space without a second replay.
+            crate::structural::adapt_from(
+                std::mem::take(&mut programs[i]),
+                span,
+                cost,
+                ops,
+                &symbols[i],
+                0,
+                m.start,
+            )?
         } else {
             let original = m.nominal.as_ref().ok_or("missing nominal module")?;
-            (
-                crate::structural::materialize(original, ops, &symbols[i], m.start)?,
-                original.len(),
-            )
+            crate::structural::materialize(original, ops, &symbols[i], m.start)?
         };
         let n = view.origins.len();
         let limit = modules
@@ -263,7 +270,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
         let mut declarations = program.functions.iter();
         let mut pending = Vec::new();
         let mut owners = program.products.iter();
-        let mut original_functions = programs[i].functions.iter();
+        let mut original_functions = originals.into_iter();
         use crate::structural::Op;
         for op in ops {
             match op {
@@ -286,9 +293,7 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
                     let original = original_functions
                         .next()
                         .ok_or("unknown structural origin")?;
-                    if original.name.offset != *id
-                        || original.name.text != f.name.text
-                        || f.public != *export
+                    if original.offset != *id || original.text != f.name.text || f.public != *export
                     {
                         return Err("structural declaration mismatch".into());
                     }
@@ -325,4 +330,59 @@ pub(super) fn check(evidence: &str, subject: &[u8]) -> Result<Products, String> 
     // direct import map and the target's exported declaration identities.
     super::source::check(&programs, &graph, subject)?;
     Ok(products)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_modules_share_project_replay_work() {
+        // A small declaration graph with many stored field paths.
+        let mut src = String::from("bundle Node0<T>{item:T}");
+        for i in 1..=11 {
+            src.push_str(&format!(
+                " bundle Node{i}<T>{{a:Node{prev}<T> b:Node{prev}<T>}}",
+                prev = i - 1
+            ));
+        }
+        let g = crate::check::typed::generics::specialize(&src)
+            .unwrap()
+            .unwrap();
+        let mut remaining = budget::GENERIC_WORK;
+        super::super::generic::check_module(&g, 0, &[], &mut remaining).unwrap();
+        let count = budget::GENERIC_WORK / (budget::GENERIC_WORK - remaining) + 1;
+        assert!((2..budget::MODULES).contains(&count));
+        let mut main = String::new();
+        let mut modules = vec![];
+        for i in 0..count {
+            main.push_str(&format!("import lib{i} "));
+            modules.push(ModuleEvidence {
+                names: vec![format!("lib{i}")],
+                start: (i + 1) * 4096,
+                generic: Some(g.clone()),
+                scalar: String::new(),
+                nominal: None,
+                structural_v1: None,
+            });
+        }
+        main.push_str("function main()->natural{return 0}");
+        modules.insert(
+            0,
+            ModuleEvidence {
+                names: vec![],
+                start: 0,
+                generic: None,
+                scalar: main,
+                nominal: None,
+                structural_v1: None,
+            },
+        );
+        let evidence = serde_json::to_string(&modules).unwrap();
+        let err = check(&evidence, b"[]").err().unwrap();
+        assert!(
+            err.contains("generic requirement replay capacity exhausted"),
+            "{err}"
+        );
+    }
 }

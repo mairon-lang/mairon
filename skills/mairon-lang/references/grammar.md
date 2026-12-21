@@ -1,5 +1,7 @@
 # Grammar accepted by the prototype
 
+Count each distinct generic application once across the project. An ordinary bundle containing a field of type `Box<bool>` consumes one slot for `Box<bool>` if this is its first use. Both declarations contribute to the project’s token and verification budgets.
+
 Nested finite applications such as `Box<Box<bool>>` are permitted. A recursive call that grows an argument from `T` to `Box<T>` is invalid, even through an ordinary helper. Different literal values of a single inferred type share the same application. Distinct named refinements consume distinct slots even when their widths match.
 
 In generic numerical calls, a typed operand can determine the family of a nested literal expression in either order. For an `integer` binding `n`, both `identity((1 + 2) + n)` and `identity(n + (1 + 2))` infer `integer`. Already typed `natural` and `integer` operands cannot mix. Verified result bounds can differ across calls to the same function.

@@ -156,7 +156,40 @@ Proof.
   - apply NoDup_incl_length; [exact distinct|]. intros k present.
     apply (proj1 (exact_inventory k)). apply (proj2 (exact_other k)). exact present.
 Qed.
+
+(* A source call fixes a semantic key. Layout equality and equal results
+   play no role in selecting its row. Decoding the source and native edge
+   into these indices remains an implementation obligation. *)
+Theorem call_target_unique : forall k i j,
+  NoDup rows ->
+  nth_error rows i = Some k -> nth_error rows j = Some k -> i = j.
+Proof.
+  intros k i j unique first second.
+  apply (proj1 (NoDup_nth_error rows) unique i j).
+  - apply nth_error_Some. rewrite first. discriminate.
+  - rewrite first, second. reflexivity.
+Qed.
 End FiniteSpecialization.
+
+(* Each module consumes its own measured work from the previous balance. *)
+Fixpoint replay_balance (available : nat) (costs : list nat) : option nat :=
+  match costs with
+  | [] => Some available
+  | cost :: rest =>
+      if cost <=? available then replay_balance (available - cost) rest else None
+  end.
+
+Theorem replay_conservation : forall costs available remaining,
+  replay_balance available costs = Some remaining ->
+  fold_right Nat.add 0 costs + remaining = available.
+Proof.
+  induction costs as [|cost rest IH]; intros available remaining checked.
+  - simpl in checked. inversion checked. reflexivity.
+  - simpl in checked. destruct (cost <=? available) eqn:fits; [|discriminate].
+    apply Nat.leb_le in fits.
+    simpl. rewrite <- Nat.add_assoc, (IH _ _ checked), Nat.add_comm.
+    apply Nat.sub_add. exact fits.
+Qed.
 
 (* A storage tree contains the fields actually stored, including the
    active payload of a sum. The map from declarations to storage trees

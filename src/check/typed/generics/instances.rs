@@ -93,6 +93,7 @@ struct Planner<'a, 'p> {
     s: &'p Templates<'a>,
     table: Table,
     functions: Map<&'a str, usize>,
+    composites: Map<Site, &'p parser::Composite<'a>>,
     keys: Map<(usize, Vec<Id>), usize>,
     work: Vec<(usize, Vec<Id>)>,
     ordinary: usize,
@@ -220,12 +221,7 @@ impl<'a> Planner<'a, '_> {
                 if !xs.is_empty() {
                     self.reserve(site, self.s.composite_tokens[&d])?;
                 }
-                let decl = self
-                    .p
-                    .composites
-                    .iter()
-                    .find(|c| c.name.offset == d)
-                    .unwrap();
+                let decl = self.composites[&d];
                 self.table
                     .charge(site, self.s.composite_tokens[&d] + xs.len())?;
                 let arguments = xs
@@ -238,9 +234,6 @@ impl<'a> Planner<'a, '_> {
                     types.push((t.offset, self.record(field, t, depth + 1)?));
                 }
                 let i = self.nominals.len();
-                if i >= crate::instance::MAX_SPECIALIZATIONS {
-                    return Err(capacity(site));
-                }
                 let symbol = if xs.is_empty() {
                     decl.name.text.to_owned()
                 } else {
@@ -343,10 +336,9 @@ impl<'a> Planner<'a, '_> {
         let Type::Named(owner, _) = self.table.nodes[id.0] else {
             return Err(site.error("expected a composite"));
         };
-        self.p
-            .composites
-            .iter()
-            .find(|d| d.name.offset == owner)
+        self.composites
+            .get(&owner)
+            .copied()
             .ok_or_else(|| site.error("unknown composite"))
     }
     fn alternative(&mut self, e: &E<'a>) -> Result<Option<(Id, usize)>> {
@@ -882,6 +874,7 @@ pub(crate) fn specialize(
         uses.entry(owner.offset).or_default().push(*t);
     }
     let mut plan = Planner {
+        composites: p.composites.iter().map(|c| (c.name.offset, c)).collect(),
         remaining: &mut budget.remaining,
         expansion: tokens_left - (tokens.len() - templates),
         uses: &uses,

@@ -283,6 +283,7 @@ fn load_sources(entry: &Path, native_evidence: bool) -> Result<(Vec<Source>, Imp
     let mut exports = Vec::new();
     let mut tokens = crate::budget::TOKENS;
     let mut specializations = check::typed::generics::Specializations::default();
+    let mut replay_work = crate::budget::GENERIC_WORK;
     while imports.len() < sources.len() {
         let count = sources.len();
         let source = &mut sources[imports.len()];
@@ -307,7 +308,7 @@ fn load_sources(entry: &Path, native_evidence: bool) -> Result<(Vec<Source>, Imp
             .as_ref()
             .filter(|_| source.expansion.is_none())
         {
-            crate::council::generic::check(g, 0, &[])?;
+            crate::council::generic::check_module(g, 0, &[], &mut replay_work)?;
         }
         let mut aliases = HashMap::new();
         let mut discovered = Vec::new();
@@ -375,7 +376,7 @@ fn load_sources(entry: &Path, native_evidence: bool) -> Result<(Vec<Source>, Imp
                 .checked_sub(e.ops.len())
                 .ok_or("structural operation capacity exceeded")?;
             let (view, span) = if let Some(g) = &s.generic {
-                let c = crate::council::generic::check(g, base, &e.ops)?;
+                let c = crate::council::generic::check_module(g, base, &e.ops, &mut replay_work)?;
                 (
                     crate::structural::adapt(c.program, c.span, c.cost, &e.ops, &e.symbols, base)?,
                     c.span,
