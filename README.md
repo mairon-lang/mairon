@@ -2,6 +2,9 @@
 
 Mairon is an experimental systems programming language designed to catch security errors before code runs. In today's prototype, you can put rules such as a valid port range in a type and have the Forge compiler enforce them.
 
+> [!NOTE]
+> Mairon is a research language and is not yet suitable for production use.
+
 ## Try it
 
 Forge can infer finite numerical bounds across calls. The [calling domains example](examples/calling-domains.mai) combines ordinary arithmetic with a generic function and prints `10`.
