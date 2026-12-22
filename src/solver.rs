@@ -232,8 +232,13 @@ pub fn model(
     assertions: &str,
     names: &[&str],
 ) -> Result<Option<Vec<i128>>, String> {
+    let logic = if assertions.contains("(declare-fun arr") {
+        "QF_UFNIA"
+    } else {
+        "QF_NIA"
+    };
     let mut script = crate::budget::smt(format_args!(
-        "(set-logic QF_NIA)\n{assertions}\n(check-sat)\n"
+        "(set-logic {logic})\n{assertions}\n(check-sat)\n"
     ))?;
     match query(budget, &script)?.trim() {
         "unsat" => return Ok(None),

@@ -189,6 +189,7 @@ pub struct Composite<'a> {
 type Fields<'a> = Vec<(Token<'a>, Token<'a>)>;
 #[derive(Debug, Default)]
 pub struct Program<'a> {
+    pub(crate) arrays: Option<arrays::Syntax<'a>>,
     pub products: Vec<(usize, Vec<usize>)>,
     pub composites: Vec<Composite<'a>>,
     pub structure: Option<String>,
@@ -211,7 +212,7 @@ pub(crate) struct Templates<'a> {
 }
 
 struct Parser<'a, 't> {
-    accesses: Option<std::collections::BTreeMap<usize, arrays::Access<'a>>>,
+    accesses: Option<arrays::Syntax<'a>>,
     templates: Option<Templates<'a>>,
     owner: Option<Token<'a>>,
     tokens: std::iter::Peekable<std::iter::Copied<std::slice::Iter<'t, Token<'a>>>>,
@@ -430,7 +431,10 @@ impl<'a> Parser<'a, '_> {
         borrow: Option<BorrowKind>,
     ) -> Result<SignatureType<'a>, Diagnostic> {
         let name = self.name()?;
-        let inner = if self.templates.is_some() {
+        let inner = if self.accesses.is_some() && name.text == "Array" && self.take_if("<") {
+            self.array_annotation(name)?;
+            None
+        } else if self.templates.is_some() {
             self.type_use(name)?;
             None
         } else if matches!(name.text, "Unseen" | "UnseenSource") {
@@ -483,7 +487,7 @@ impl<'a> Parser<'a, '_> {
                 statements.push(Statement::Bind {
                     name,
                     annotation,
-                    value: self.expression(0, 0)?,
+                    value: self.initializer()?,
                     mutable,
                 });
             } else if self.take_if("set") {
@@ -667,7 +671,11 @@ impl<'a> Parser<'a, '_> {
                     exit: Exit::Fallthrough(site),
                 })
             };
-            conditional(condition, yes, no)
+            if self.accesses.is_some() {
+                Ok(Exit::When { condition, yes, no })
+            } else {
+                conditional(condition, yes, no)
+            }
         }
     }
 
@@ -701,9 +709,20 @@ impl<'a> Parser<'a, '_> {
             inner
         } else {
             let mut t = self.atom()?;
-            if self.accesses.is_some() && t.kind == "identifier" {
-                self.array_access(t)?;
-            }
+            let atom_height = if self.accesses.is_some() && t.kind == "identifier" {
+                let h = self.array_access(t, depth)?;
+                if h > 1
+                    && self
+                        .tokens
+                        .peek()
+                        .is_some_and(|x| matches!(x.text, "(" | "." | "["))
+                {
+                    return Err(t.error("unsupported array access suffix"));
+                }
+                h
+            } else {
+                1
+            };
             // Only consume angle brackets in expression position when a
             // complete application is followed by constructor or call syntax.
             if self.templates.is_some()
@@ -779,7 +798,7 @@ impl<'a> Parser<'a, '_> {
                     (Expression::Call(module, t, args), height)
                 }
             } else {
-                (Expression::Atom(t), 1)
+                (Expression::Atom(t), atom_height)
             }
         };
 

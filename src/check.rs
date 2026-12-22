@@ -27,6 +27,7 @@ pub(crate) struct Resource<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Type<'a> {
+    Array(typed::arrays::Shape<'a>),
     Unit,
     Num(native::NumFamily, Domain<'a>),
     Bool,
@@ -189,21 +190,25 @@ impl<'a> VerifiedProject<'a> {
 pub fn check<'a>(
     project: &crate::project::AdmittedProject<'a>,
 ) -> Result<VerifiedProject<'a>, Diagnostic> {
-    verify(project, None)
+    if project.programs().iter().any(|p| p.arrays.is_some()) {
+        return Err(Diagnostic(
+            0,
+            1,
+            "array projects cannot issue native programs".into(),
+        ));
+    }
+    verify(project)
 }
 
-// Keep the proof projection local. In particular no VerifiedProject can
-// escape this entry point to a native or hosted producer.
+// No VerifiedProject escapes to a native or hosted producer.
 pub(crate) fn check_arrays(
     project: &crate::project::AdmittedProject<'_>,
-    source: &crate::parser::arrays::Source<'_>,
 ) -> Result<(), Diagnostic> {
-    verify(project, Some(source)).map(drop)
+    verify(project).map(drop)
 }
 
 fn verify<'a>(
     project: &crate::project::AdmittedProject<'a>,
-    arrays: Option<&crate::parser::arrays::Source<'_>>,
 ) -> Result<VerifiedProject<'a>, Diagnostic> {
     let programs = project.programs();
     let imports = project.imports();
@@ -238,10 +243,6 @@ fn verify<'a>(
         }
     }
     let typed = typed::TypedProject::resolve(programs, imports, project.source_digest())?;
-    if let Some(source) = arrays {
-        let values = typed::arrays::resolve(source, &programs[0], &typed)?;
-        crate::council::arrays::replay(source, &programs[0], &typed, &values)?;
-    }
     let mut numeric = crate::council::semantic::numeric::check(&typed)?;
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
     let checker = Checker {
@@ -317,14 +318,10 @@ fn verify<'a>(
                 .error("reachable function fallthrough requires an explicit return"));
         }
     }
-    numeric.require_binding_proofs()?;
-    if let Some(source) = arrays {
-        if !numeric.fully_replayed() {
-            return Err(source
-                .function
-                .error("Council cannot establish every array program numerical obligation"));
-        }
+    if programs[0].arrays.is_some() {
+        numeric.require_complete()?;
     }
+    numeric.require_binding_proofs()?;
     crate::council::semantic::replay(&typed, project, &trusted)?;
     let flows = flow::summaries(&typed);
     crate::council::semantic::verify_flows(&typed, &flows)?;
@@ -575,6 +572,7 @@ fn collect<'a>(
         }
     }
     Ok(Module {
+        arrays: program.arrays.as_ref(),
         types,
         functions,
         imports,
@@ -583,6 +581,7 @@ fn collect<'a>(
 
 #[derive(Clone)]
 enum Value<'a> {
+    Array(typed::arrays::Shape<'a>, usize),
     Unit,
     Num(native::NumFamily, String),
     Bool(String),
@@ -614,9 +613,11 @@ impl Type<'_> {
 
     fn ownership(self) -> Ownership {
         match self {
-            Self::Num(..) | Self::Bool | Self::Unit | Self::Reference(_, BorrowKind::Shared) => {
-                Ownership::Copy
-            }
+            Self::Array(_)
+            | Self::Num(..)
+            | Self::Bool
+            | Self::Unit
+            | Self::Reference(_, BorrowKind::Shared) => Ownership::Copy,
             Self::Reference(_, BorrowKind::Exclusive) | Self::Secret(..) | Self::SecretBool => {
                 Ownership::Affine
             }
@@ -640,6 +641,7 @@ impl Type<'_> {
             _ => ("F1203", "ownership"),
         };
         let actual = match self {
+            Self::Array(a) => format!("array of length {}", a.count),
             Self::Num(f, _) => f.name().into(),
             Self::Secret(f, _) => format!("Unseen<{}>", f.name()),
             Self::SecretSource(r) => format!("UnseenSource<{}>", r.name.text),
@@ -655,6 +657,10 @@ impl Type<'_> {
     }
     fn base_mismatch(self, ty: Type<'_>) -> Option<String> {
         match (self, ty) {
+            (Type::Array(a), Type::Array(b)) if a.matches(b) => None,
+            (Type::Array(_), _) | (_, Type::Array(_)) => {
+                Some("array argument requires identical length and element identity".into())
+            }
             (Type::Secret(a, _), Type::Secret(b, _)) if a == b => None,
             (Type::Secret(a, _), Type::Secret(b, _)) => Some(format!(
                 "protected '{}' cannot be used as protected '{}'",
@@ -725,6 +731,7 @@ impl Type<'_> {
 impl<'a> Value<'a> {
     fn base_type(&self) -> Type<'a> {
         match self {
+            Self::Array(shape, _) => Type::Array(*shape),
             Self::Num(f, _) => Type::Num(*f, None),
             Self::Resource(r) => Type::Resource(*r),
             Self::Reference(r, k) => Type::Reference(*r, *k),
@@ -814,6 +821,8 @@ impl std::fmt::Display for Facts {
 
 #[derive(Clone, Default)]
 struct State<'a> {
+    // Calls supply postconditions, not necessarily every reachable result.
+    abstract_call: bool,
     budget: std::rc::Rc<crate::budget::Verification>,
     locals: HashMap<usize, Binding<'a>>,
     // Owner binding offsets borrowed by calls whose arguments are still being evaluated.
@@ -830,6 +839,17 @@ impl<'a> State<'a> {
         inferred: Option<native::Bounds>,
     ) -> Value<'a> {
         match ty {
+            Type::Array(shape) => {
+                let sort = if matches!(shape.element, typed::arrays::Element::Boolean) {
+                    "Bool"
+                } else {
+                    "Int"
+                };
+                self.facts
+                    .declarations
+                    .push(format!("(declare-fun arr{} (Int) {sort})", site.offset));
+                Value::Array(shape, site.offset)
+            }
             Type::Unit => Value::Unit,
             Type::Resource(name) => Value::Resource(name),
             Type::SecretSource(r) => Value::SecretSource(r),
@@ -978,7 +998,7 @@ impl<'a> State<'a> {
             Type::Reference(_, BorrowKind::Shared) => {
                 return Err(site.error("a shared reference cannot grant exclusive access"))
             }
-            Type::Num(..) | Type::Bool | Type::Unit => {
+            Type::Num(..) | Type::Bool | Type::Unit | Type::Array(_) => {
                 return Err(site.error("borrowing currently requires a linear resource"))
             }
             Type::Secret(..) | Type::SecretBool => {
@@ -1098,6 +1118,7 @@ impl<'a> Expression<'a> {
 }
 
 struct Module<'a> {
+    arrays: Option<&'a crate::parser::arrays::Syntax<'a>>,
     types: HashMap<&'a str, Type<'a>>,
     functions: HashMap<&'a str, &'a Function<'a>>,
     imports: &'a HashMap<String, usize>,
@@ -1105,6 +1126,9 @@ struct Module<'a> {
 
 impl<'a> Module<'a> {
     fn signature_type(&self, ty: SignatureType<'_>) -> Result<Type<'a>, Diagnostic> {
+        if let Some(array) = self.array_type(ty)? {
+            return Ok(array);
+        }
         if ty.name.text == "UnseenSource" {
             if ty.borrow.is_some() {
                 return Err(ty.name.error("UnseenSource must be owned"));
@@ -1414,6 +1438,7 @@ impl<'a> Checker<'a, '_> {
                                     "incompatible ownership or binding state at conditional join",
                                 ));
                             }
+                            first.abstract_call |= second.abstract_call;
                             first.facts.join(second.facts, *site)?;
                             first
                         }
@@ -1603,6 +1628,78 @@ help: return a value satisfying the declared result type '{result}'"
     ) -> Result<Value<'a>, Diagnostic> {
         let site = expr.site;
         match &expr.kind {
+            TermKind::Array(items) => {
+                let Type::Array(shape) = expr.ty else {
+                    return Err(site.error("invalid collection type"));
+                };
+                let array = state.fresh(site, expr.ty, None);
+                for (i, (start, item)) in items.iter().enumerate() {
+                    let value = self.eval(function, item, state)?;
+                    if let Some(reason) = state.violation(&value, shape.element.ty(), item.site)? {
+                        return Err(start.property(
+                            "F1104",
+                            "refinement",
+                            format!("array element {i} violates its declared contract: {reason}"),
+                        ));
+                    }
+                    let (Value::Num(_, term) | Value::Bool(term)) = value else {
+                        return Err(start.error("expected public scalar"));
+                    };
+                    state
+                        .facts
+                        .assume(format!("(= (arr{} {i}) {term})", site.offset));
+                }
+                Ok(array)
+            }
+            TermKind::Length(owner, _) => {
+                let Value::Array(shape, _) = state.take(*owner)? else {
+                    return Err(site.error("expected array"));
+                };
+                Ok(Value::Num(
+                    native::NumFamily::Natural,
+                    shape.count.to_string(),
+                ))
+            }
+            TermKind::Select(read) => {
+                let Value::Array(shape, id) = state.take(read.owner)? else {
+                    return Err(site.error("expected array"));
+                };
+                let index = self.eval(function, &read.index, state)?;
+                let at = read.index.site;
+                let (_, i) = index.number(at)?;
+                let query=crate::budget::smt(format_args!("{}(define-fun position () Int {i})\n(assert (or (< position 0) (>= position {})))",state.facts,shape.count))
+                    .map_err(|e|at.property("F1502","resource-limit",e))?;
+                if let Some(model) = solver::model(&state.budget, &query, &["position"])
+                    .map_err(|e| at.property("F1103", "solver", e))?
+                {
+                    let n = model[0];
+                    let reason = if n < 0 {
+                        format!("array index {n} must be nonnegative")
+                    } else {
+                        format!("array index {n} outside length {}", shape.count)
+                    };
+                    let (code, message) = if state.abstract_call {
+                        ("F1105",format!("cannot establish safe access to '{}' from call contracts ({reason})", site.text))
+                    } else {
+                        (
+                            "F1102",
+                            format!("invalid access to '{}' ({reason})", site.text),
+                        )
+                    };
+                    return Err(at
+                        .property(code, "bounds", message)
+                        .evidence(serde_json::json!({
+                            "owner":read.owner.version,"access":site.offset,
+                            "index":n.to_string(),"length":shape.count.to_string()
+                        })));
+                }
+                let result = state.fresh(site, expr.ty, None);
+                let (Value::Bool(v) | Value::Num(_, v)) = &result else {
+                    return Err(site.error("invalid element"));
+                };
+                state.facts.assume(format!("(= {v} (arr{id} {i}))"));
+                Ok(result)
+            }
             TermKind::Bool(value) => Ok(Value::Bool(value.to_string())),
             TermKind::Unit => Ok(Value::Unit),
             TermKind::Literal(value) => {
@@ -1756,6 +1853,7 @@ help: use a callee whose effects fit the caller's contract",
                     }
                 }
                 let inferred = self.inferred_returns.get(&callee.name.offset).copied();
+                state.abstract_call = true;
                 let result = state.fresh(site, callee.result, inferred);
                 // Containment was proved above without using the result.
                 // Keep each input product paired with its own postcondition.

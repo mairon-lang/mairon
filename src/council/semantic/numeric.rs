@@ -12,6 +12,7 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
+mod arrays;
 mod identities;
 mod relations;
 mod residues;
@@ -43,11 +44,36 @@ pub(crate) struct Coverage {
     inferred_returns: HashMap<usize, crate::check::native::Bounds>,
     #[serde(skip)]
     unproved_binding: Option<Diagnostic>,
+    #[serde(skip)]
+    unproved_index: Option<(usize, usize)>,
 }
 
 impl Coverage {
-    pub(crate) fn fully_replayed(&self) -> bool {
-        self.forge_checked.is_empty() && self.trusted_returns.is_empty()
+    pub(crate) fn require_complete(&self) -> Result<(), Diagnostic> {
+        if let Some((offset, width)) = self.unproved_index {
+            return Err(Diagnostic(
+                offset,
+                width,
+                crate::Message {
+                    code: "F1105",
+                    category: "bounds",
+                    details: None,
+                    text: "Council cannot independently establish array index bounds".into(),
+                },
+            ));
+        }
+        if let Some(o) = self.forge_checked.first().or(self.trusted_returns.first()) {
+            return Err(Diagnostic(
+                o.offset,
+                1,
+                format!(
+                    "Council cannot independently establish {} in array module",
+                    o.kind
+                )
+                .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn inferred_returns(&self) -> &HashMap<usize, crate::check::native::Bounds> {
@@ -63,6 +89,7 @@ type Locals = ValueFacts<Word>;
 
 #[derive(Clone, Copy)]
 enum Guard {
+    Known(bool),
     Literal(usize, Comparison, i128),
     Difference(Difference, Comparison),
 }
@@ -88,6 +115,7 @@ impl Difference {
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Origin {
+    Element(usize),
     Header(usize, usize),
     Local(usize),
     Arithmetic(usize),
@@ -302,6 +330,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
         }
     }
     let mut replay = Replay {
+        collections: arrays::Collections::default(),
         exhausted: false,
         budget: InputBudget::default(),
         fields: HashMap::new(),
@@ -347,6 +376,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
             let mut values = row.iter();
             let mut locals = Locals::default();
             replay.arithmetic_origins = ArithmeticOrigins::default();
+            replay.collections = arrays::Collections::default();
             let before = replay.coverage.evidence.0.len();
             let used = replay.coverage.proved.len() + replay.coverage.forge_checked.len();
             for (p, _) in &c.parameters {
@@ -445,6 +475,7 @@ struct Replay<'a, 'r> {
     inferred_returns: HashMap<usize, Range>,
     relations: Relations,
     arithmetic_origins: ArithmeticOrigins,
+    collections: arrays::Collections,
     coverage: Coverage,
 }
 
@@ -525,6 +556,20 @@ impl Replay<'_, '_> {
 
     fn term(&mut self, term: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Word> {
         match &term.kind {
+            TermKind::Array(_) => {
+                self.exhausted = true;
+                None
+            }
+            TermKind::Length(owner, _) => {
+                let Type::Array(shape) = owner.declaration.ty else {
+                    return None;
+                };
+                Some(Word::literal(
+                    NumFamily::Natural,
+                    i128::from(u64::try_from(shape.count).ok()?),
+                ))
+            }
+            TermKind::Select(r) => self.select(term.site, r, c, locals),
             TermKind::Literal(value) => {
                 let family = match term.ty {
                     Type::Num(f, _) => f,
@@ -630,13 +675,28 @@ impl Replay<'_, '_> {
         }
     }
 
-    fn guard(&mut self, condition: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Guard> {
+    fn guard(
+        &mut self,
+        condition: &Term<'_>,
+        c: &Contract<'_>,
+        locals: &mut Locals,
+    ) -> Option<Guard> {
         let TermKind::Compare(op, left, right) = &condition.kind else {
             self.term(condition, c, locals);
             return None;
         };
         let a = self.term(left, c, locals);
         let b = self.term(right, c, locals);
+        if self.ir.array_source {
+            let (x, y) = (a?, b?);
+            for (lhs, rhs, operation) in [(x, y, *op), (y, x, op.swapped())] {
+                if let Some(k) = rhs.range.singleton() {
+                    if let Some(g) = arrays::comparison(locals, lhs, operation, k) {
+                        return Some(g);
+                    }
+                }
+            }
+        }
         match (&left.kind, &right.kind) {
             (TermKind::Read(l), TermKind::Literal(k)) => Some(Guard::Literal(l.version, *op, *k)),
             _ => Some(Guard::Difference(Difference::between(a?, b?)?, *op)),
@@ -731,7 +791,7 @@ impl Replay<'_, '_> {
                     if let Some(mut invariant) =
                         self.induction(site.offset, condition, body, carried, locals)
                     {
-                        self.guard(condition, c, &invariant);
+                        self.guard(condition, c, &mut invariant);
                         self.block(body, c, &mut invariant, ret_range);
                     } else {
                         self.coverage.unproved_binding.get_or_insert_with(|| {
@@ -755,6 +815,9 @@ impl Replay<'_, '_> {
                     match &edges {
                         [None, None] => return false,
                         [Some(edge), None] | [None, Some(edge)] => locals.retain_refinements(edge),
+                        [Some(a), Some(b)] if self.ir.array_source => {
+                            locals.join_refinements(a, b, |w, x, y| w.range = x.range.join(y.range))
+                        }
                         _ => {}
                     }
                     for join in joins {
@@ -801,6 +864,10 @@ impl Replay<'_, '_> {
                 }
             };
             let before = self.coverage.forge_checked.len();
+            if let TermKind::Array(items) = &value.kind {
+                self.construct(id, binding.ty, items, c, locals);
+                continue;
+            }
             let word = self.term(value, c, locals);
             if let Some((site, kind)) = obligation {
                 let mut checked = word;
@@ -886,7 +953,7 @@ impl Replay<'_, '_> {
         &mut self,
         branch: &End<'_>,
         c: &Contract<'_>,
-        locals: &Locals,
+        locals: &mut Locals,
         ret_range: &mut Option<Range>,
     ) -> [Option<Locals>; 2] {
         let Some(arms) = branch.arms() else {
@@ -909,6 +976,14 @@ impl Replay<'_, '_> {
         let mut edges = [None, None];
         for (index, arm) in arms.into_iter().enumerate() {
             let outcome = index == 0;
+            if self.ir.array_source
+                && (branch.literal_arm().is_some_and(|taken| taken != index)
+                    || matches!(guard,Some(Guard::Known(b)) if b!=outcome)
+                    || narrowed
+                        .is_some_and(|(_, op, k, w)| w.range.branch(op, k, outcome).is_none()))
+            {
+                continue;
+            }
             let mut locals = locals.clone();
             if let Some((id, op, k, original)) = narrowed {
                 let range = original
@@ -933,8 +1008,37 @@ impl Replay<'_, '_> {
                     excluded,
                     ..original
                 };
+                if self.ir.array_source {
+                    arrays::refine_aliases(&mut locals, original.offset, range);
+                }
             }
             let outer = self.relations.len();
+            if self.ir.array_source {
+                if let End::When { condition, .. } = branch {
+                    if let TermKind::Compare(op, x, y) = &condition.kind {
+                        let comparison = if outcome { *op } else { op.negated() };
+                        if comparison == Comparison::Equal {
+                            if let (TermKind::Read(a), TermKind::Read(b)) = (&x.kind, &y.kind) {
+                                if let (Some(&p), Some(&q)) =
+                                    (locals.get(&a.version), locals.get(&b.version))
+                                {
+                                    let range =
+                                        Range(p.range.0.max(q.range.0), p.range.1.min(q.range.1));
+                                    if range.0 > range.1 {
+                                        continue;
+                                    }
+                                    for version in [a.version, b.version] {
+                                        if let Some(w) = locals.get_mut(&version) {
+                                            w.range = range;
+                                            w.offset = p.offset.or(q.offset);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(Guard::Difference(difference, op)) = guard {
                 let op = if outcome { op } else { op.negated() };
                 self.relations.assume(difference, op);

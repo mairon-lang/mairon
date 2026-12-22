@@ -94,6 +94,9 @@ fn require(condition: bool, site: Token<'_>, message: &str) -> Result<()> {
 
 fn same(a: Type<'_>, b: Type<'_>) -> bool {
     match (a, b) {
+        (Type::Array(x), Type::Array(y)) => {
+            x.count == y.count && same(x.element.ty(), y.element.ty())
+        }
         (Type::Num(fa, Some(a)), Type::Num(fb, Some(b))) => fa == fb && std::ptr::eq(a, b),
         (Type::Num(fa, None), Type::Num(fb, None)) => fa == fb,
         (Type::Secret(fa, Some(a)), Type::Secret(fb, Some(b))) => fa == fb && std::ptr::eq(a, b),
@@ -271,6 +274,15 @@ impl<'a> Validator<'a, '_> {
                 effects.push(effect);
             }
             for &(binding, _) in &c.parameters {
+                if let Type::Array(shape) = binding.ty {
+                    if let Type::Num(_, d) = shape.element.ty() {
+                        require(
+                            d.and_then(crate::council::interval::domain).is_some(),
+                            binding.name,
+                            "unbounded array element parameter",
+                        )?;
+                    }
+                }
                 self.signature_type(binding.ty, c.module, binding.name)?;
                 let writable = matches!(binding.ty, Type::Reference(_, BorrowKind::Exclusive));
                 require(
@@ -310,6 +322,7 @@ impl<'a> Validator<'a, '_> {
                         && std::ptr::eq(*found, r)
                         && crate::check::native::NumFamily::from_name(r.base.text) == Some(family)
                 }),
+            Type::Array(a) => self.signature_type(a.element.ty(), module, site).is_ok(),
             Type::SecretSource(r) => {
                 self.refinements
                     .get(&r.name.offset)
@@ -367,9 +380,24 @@ impl<'a> Validator<'a, '_> {
             match instruction {
                 Instruction::Bind(declaration, value) => {
                     let ty = self.term(value, c, &mut frame)?;
+                    if let Type::Array(shape) = ty {
+                        let TermKind::Array(items) = &value.kind else {
+                            return Err(value.site.error("expected array construction"));
+                        };
+                        require(
+                            !declaration.writable
+                                && (declaration.annotation.is_some()
+                                    || (!items.is_empty()
+                                        && items
+                                            .iter()
+                                            .all(|(_, v)| same(v.ty, shape.element.ty())))),
+                            value.site,
+                            "invalid inferred array identity",
+                        )?;
+                    }
                     let valid = if declaration.annotation.is_some() {
                         self.signature_type(declaration.ty, c.module, declaration.name)?;
-                        matches!(declaration.ty, Type::Num(..) | Type::Bool)
+                        matches!(declaration.ty, Type::Num(..) | Type::Bool | Type::Array(_))
                             && compatible(ty, declaration.ty)
                     } else {
                         same(ty, declaration.ty)
@@ -744,7 +772,56 @@ impl<'a> Validator<'a, '_> {
         frame: &mut Frame<'a>,
     ) -> Result<Type<'a>> {
         let ty = match &term.kind {
+            TermKind::Array(items) => {
+                let Type::Array(shape) = term.ty else {
+                    return Err(term.site.error("expected array type"));
+                };
+                require(
+                    shape.count == items.len() as u128,
+                    term.site,
+                    "invalid construction count",
+                )?;
+                for (start, e) in items {
+                    let actual = self.term(e, c, frame)?;
+                    require(
+                        compatible(actual, shape.element.ty()),
+                        *start,
+                        "invalid array initializer type",
+                    )?;
+                }
+                term.ty
+            }
+            TermKind::Length(owner, _) => {
+                let Type::Array(shape) = read(frame, *owner)? else {
+                    return Err(term.site.error("invalid length owner"));
+                };
+                require(
+                    u64::try_from(shape.count).is_ok(),
+                    term.site,
+                    "unrepresentable length",
+                )?;
+                Type::Num(crate::check::native::NumFamily::Natural, None)
+            }
+            TermKind::Select(selection) => {
+                let Type::Array(shape) = read(frame, selection.owner)? else {
+                    return Err(term.site.error("invalid array owner"));
+                };
+                let index = self.term(&selection.index, c, frame)?;
+                require(
+                    matches!(index, Type::Num(..)) && selection.required == (0, shape.count),
+                    term.site,
+                    "invalid index type or required interval",
+                )?;
+                shape.element.ty()
+            }
             TermKind::Literal(value) => {
+                if self.ir.array_source {
+                    require(
+                        i64::try_from(*value).is_ok() || u64::try_from(*value).is_ok(),
+                        term.site,
+                        "unrepresentable scalar literal",
+                    )?;
+                }
                 let Type::Num(family, None) = term.ty else {
                     return Err(term
                         .site

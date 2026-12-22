@@ -6538,11 +6538,8 @@ fn arrays_reject_invalid_or_unproved_sources() {
             "bind a:Array<bool,0> to [] bind x to a[0]",
             "outside length",
         ),
-        ("bind a to [1] bind x to a[true]", "literal array index"),
-        (
-            "bind i to 0 bind a to [1] bind x to a[i]",
-            "literal array index",
-        ),
+        ("bind a to [1] bind x to a[true]", "public whole number"),
+        ("bind i to 1 bind a to [1] bind x to a[i]", "outside length"),
         ("bind a:Array<bool,-1> to []", "decimal array length"),
         ("bind a:Array<bool,1.0> to []", "decimal array length"),
         (
@@ -6552,9 +6549,9 @@ fn arrays_reject_invalid_or_unproved_sources() {
         ("bind a:Array<bool,18446744073709551615> to []", "differs"),
         ("bind a:Array<Array<bool,0>,0> to []", "nested arrays"),
         ("bind a:Array<FileHandle,0> to []", "public scalar"),
-        ("bind a to [Unseen(1)]", "without calls"),
+        ("bind a to [Unseen(1)]", "public scalar"),
         ("bind a to [1] bind b to a", "whole-array"),
-        ("bind a to [1] set a to [2]", "expected return"),
+        ("bind a to [1] set a to [2]", "immutable"),
         ("bind a to [1 / 0]", "zero"),
         ("bind p:P to 1 bind q:Q to 1 bind a to [p,q]", "identity"),
     ] {
@@ -6621,5 +6618,121 @@ fn arrays_source_only_receipt_and_original_locations() {
         assert_eq!(error["byte_offset"], invalid.find(token).unwrap());
         assert_eq!(error["byte_width"], token.len());
     }
+    let symbolic =
+        format!("{ARRAY_TYPES}function f(a:Array<P,4>,candidate:C)->P {{return a[candidate]}}");
+    fs::write(&path, &symbolic).unwrap();
+    let result = check();
+    assert!(!result.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(error["code"], "F1102");
+    assert_eq!(error["byte_offset"], symbolic.rfind("candidate").unwrap());
+    assert_eq!(error["byte_width"], 9);
+    assert_eq!(error["details"]["length"], "4");
     fs::remove_dir_all(dir).unwrap();
+}
+
+const ARRAY_TYPES: &str = "type P = natural where itself <= 255
+type Q = natural where itself <= 255
+type I = natural where itself < 4
+type C = natural where itself <= 100
+type S = integer where itself >= -100 && itself <= 100
+type Z = natural where itself == 0
+";
+
+#[test]
+fn arrays_symbolic_paths() {
+    for body in [
+        "return a[i]",
+        "bind k to i bind m to k+0 return a[m]",
+        "return a[(i+j)/2]",
+        "if a[i] < a.length {return a[a[i]]} return 0",
+        "bind v to a[i] if v >= a.length {return 0} return a[a[i]]",
+        "if 1 < 0 {return empty[i]} return 0",
+        "return a[a.length-1]",
+        "if x < a.length {return a[x]} return 0",
+        "bind k to x+1 if k < a.length {return a[k]} return 0",
+        "if a.length > x {return a[x]} return 0",
+        "if x <= a.length-1 {return a[x]} return 0",
+        "if x >= a.length {return 0} return a[x]",
+        "if x < 3 {return a[x+1]} return 0",
+        "if x > 0 {if x <= 4 {return a[x-1]}} return 0",
+        "if s < 0 {return 0} if s >= 4 {return 0} return a[s]",
+        "if s >= 0 {if s < 4 {return a[s]}} return 0",
+        "if flag {if x >= 4 {return 0}} else {if x > 3 {return 0}} return a[x]",
+        "if x < b.length {return a[x]} return 0",
+        "if x < empty.length {return empty[x]} return 0",
+    ] {
+        eprintln!("{body}");
+        forge("check",&format!("{ARRAY_TYPES}function f(a:Array<P,4>, b:Array<P,2>, empty:Array<P,0>, i:I,j:I,x:C,s:S,flag:bool)->P {{ {body} }}"),None);
+    }
+}
+
+#[test]
+fn arrays_symbolic_values_and_calls() {
+    for s in [
+        "function f(a:Array<bool,4>,i:I)->bool {return a[i]}",
+        "function f(a:Array<P,1000000000000>,i:C)->P {return a[i]}",
+        "function f(a:Array<P,4>,i:I)->Z {bind x to a[i] bind y to a[i+0] return x-y}",
+        "function f(a:Array<P,4>,i:I,j:I)->Z {if i == j {return a[i]-a[j]} return 0}",
+        "function f(i:I)->P {bind a to [1,3,7,9] return a[i]}",
+        "function f(a:Array<P,4>,b:Array<I,4>,i:I)->P {return a[b[i]]}",
+        "function get(a:Array<P,4>,i:I)->P {return a[i]} function f(b:Array<P,4>,j:I)->P {return get(b,j)} function main()->P {bind a:Array<P,4> to [1,2,3,4] return f(a,1)}",
+        "function pos(i:I)->I {return i} function f(a:Array<P,4>,i:I)->P {return a[pos(i)]}",
+    ]{
+        eprintln!("{s}");
+        forge("check",&format!("{ARRAY_TYPES}{s}"),None);
+    }
+}
+
+#[test]
+fn arrays_symbolic_rejections() {
+    for (body, reason) in [
+        ("return a[x]", "outside length"),
+        (
+            "if a[i] < a.length {return a[a[0]]} return 0",
+            "outside length",
+        ),
+        ("if s < 4 {return a[s]} return 0", "nonnegative"),
+        ("if x < 4 {return a[y]} return 0", "outside length"),
+        ("if x < a.length {return b[x]} return 0", "outside length"),
+        ("if x < 4 {bind v to a[x]} return a[x]", "outside length"),
+        ("return empty[x]", "outside length"),
+        ("return a[(i-1)+1]", "below zero"),
+        ("return a[a.length / i]", "zero"),
+        ("return a[a]", "public whole number"),
+        ("return a[Unseen(1)]", "public whole number"),
+        ("if x < 0 {return a[false]} return 0", "public whole number"),
+    ] {
+        eprintln!("{body}");
+        forge("check",&format!("{ARRAY_TYPES}function f(a:Array<P,4>,b:Array<P,2>,empty:Array<P,0>,i:I,x:C,y:C,s:S)->P {{ {body} }}"),Some(reason));
+    }
+}
+#[test]
+fn arrays_symbolic_identity_rejections() {
+    for s in ["a[i]", "a[i]-a[j]", "a[i]-b[i]"] {
+        forge(
+            "check",
+            &format!(
+                "{ARRAY_TYPES}function f(a:Array<P,4>,b:Array<P,4>,i:I,j:I)->Z {{return {s}}}"
+            ),
+            Some(if s == "a[i]" {
+                "violates"
+            } else {
+                "below zero"
+            }),
+        );
+    }
+    for kind in ["P,3", "Q,4"] {
+        forge("check",&format!("{ARRAY_TYPES}function get(a:Array<P,4>)->P {{return a[0]}} function f(b:Array<{kind}>)->P {{return get(b)}}"),Some("identical length"));
+    }
+    forge(
+        "check",
+        &format!("{ARRAY_TYPES}function f(a:Array<natural,4>,i:I)->natural {{return a[i]}}"),
+        Some("finite named"),
+    );
+    forge(
+        "build",
+        &format!("{ARRAY_TYPES}function f(a:Array<P,4>,i:I)->P {{return a[i]}}"),
+        Some("single-module source checking"),
+    );
 }

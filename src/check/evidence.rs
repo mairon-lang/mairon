@@ -106,7 +106,19 @@ fn source_sites(
                     Expression::Field(..) | Expression::Construct(..) => {
                         return Err(expr.site().error("unresolved composite expression"))
                     }
-                    Expression::Atom(_) | Expression::Borrow(..) => (),
+                    Expression::Atom(t) => {
+                        if let Some(s) = &p.arrays {
+                            if let Some(items) = s.literals.get(&t.offset) {
+                                expressions.extend(items.iter().map(|(_, e)| e))
+                            }
+                            if let Some(crate::parser::arrays::Access::Index(_, index)) =
+                                s.accesses.get(&t.offset)
+                            {
+                                expressions.push(index)
+                            }
+                        }
+                    }
+                    Expression::Borrow(..) => (),
                     Expression::Acquire(_, source) | Expression::Negate(_, source) => {
                         expressions.push(source)
                     }

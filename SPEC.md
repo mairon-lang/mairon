@@ -82,7 +82,7 @@ function main() -> natural {
 
 #### Immutable fixed-length arrays (source checking only)
 
-`forge parse` and `forge check` accept an array module consisting of optional whole-number refinements followed by one parameterless, unexported function with no effects. Its body contains immutable bindings followed by a public scalar return. Expressions can use public scalars, arithmetic, comparisons and array reads. Calls, imports, generic declarations, composites, resources, loans, protected or trusted operations, control flow and mutation are unavailable in this module form.
+`forge parse` and `forge check` support a single module of whole-number refinements and local, effect-free functions with public scalar returns. Array functions use immutable bindings, ordinary scalar expressions, acyclic local calls, conditionals and early returns. Imports, exports, generic declarations, composites, resources, loans, protected or trusted operations, loops and mutation are unavailable in this module form.
 
 ```mairon
 type Percentage = natural where itself <= 100
@@ -96,11 +96,24 @@ function main() -> natural {
 
 An array initializer is a bracketed, comma-separated list. Its elements are evaluated once each in written order before the binding becomes available. The type consists of the exact count and one element identity. An explicit `Array<T, N>` requires exactly N elements and applies the ordinary scalar binding rules for T to every initializer, including intermediate arithmetic checks and all declared predicates. T must be `natural`, `integer`, `bool` or a named whole-number refinement. Without an annotation each element is typed independently and all identities must match, including the refinement declaration. Numerical membership alone never introduces a refinement. Use an annotation for an empty list or to supply a common context such as `integer` for both positive and negative literals.
 
-For a preceding array binding `a`, `a.length` has the exact public `natural` value N. `a[i]` reads the element initialized at zero-based position i, with its element type. N and i are unsigned decimal whole-number literals. An inferred N is the number of initializers. Access requires i < N, so every access to an empty array fails. Reads can occur inside scalar expressions. Whole-array transfers, array parameters or returns, nested arrays and computed indices are unsupported. The constructor spelling is contextual because the second argument is a count rather than a type argument. Neither `Array` nor `length` is reserved. Existing bundle field selection is unchanged.
+The count N is a decimal literal or the inferred initializer count. For a preceding binding or parameter `a`, `a.length` has the exact public `natural` value N. Neither `Array` nor `length` is reserved. The type constructor takes a count as its second argument. Local calls accept an immutable array name with exactly the parameter's length and element identity. Parameter elements must be Boolean or have a finite named whole-number refinement. Primitive numerical array parameters lack element-domain inference. Whole-array copies, returns and nested arrays are unsupported.
 
-Forge associates each array with ordered initializer sites. Council checks the original declarations, the scalar proof expressions and their order, and the precise owner and selected site of every read, including equal-valued elements. Scalar semantic and numerical replay must cover the projection without outstanding solver-only obligations. The abstract list model in [Arrays.v](proofs/Arrays.v) starts with evaluated initializer results and a predicate. Its construction relation preserves order, count and the predicate under valid selection. The parser, evaluation and Rust correspondence remain implementation responsibilities.
+```mairon
+type Pixel = natural where itself <= 255
+type Candidate = natural where itself <= 100
+function select(values: Array<Pixel, 4>, index: Candidate) -> Pixel {
+    if index >= values.length { return 0 }
+    return values[index]
+}
+```
 
-The compiler represents a declared count compactly and checks it against the supplied count before projecting elements. Decimal count and index conversion has a 128-bit unsigned compiler capacity. Type nesting is limited to 64 levels. The scalar projection charges four units per proof binding (including one length binding per array) against 65,536 units, repeated annotation widths against 1 MiB and repeated predicate comparisons against 524,288 units. These checks supplement project and solver budgets. No native storage or Inscription is produced. Builds, source-aware artifact verification, shadow configuration and certificate commands reject this module form.
+A read `a[i]` evaluates the public whole-number expression i once in ordinary expression order. Each reachable read requires mathematical bounds 0 ≤ i < N. Arithmetic, calls and other reads inside the index retain all intermediate obligations. A signed index requires proof of nonnegativity and the strict upper bound in its own family. There is no implicit family conversion. No position exists for N = 0, and `a.length - 1` itself requires a positive length. A failed or inconclusive check rejects the module without a runtime fallback.
+
+Forge models each immutable value as a function of position, with equations for explicit initializers. A read establishes the element contract. A domain alone supplies no particular element value. Council independently checks source sites, types, versions, call arguments and control flow, then requires complete numerical replay. It uses ranges, constant offsets, guard complements and joins, exact initializer positions where known, and common identities for reads of a single owner at established equal positions. Equal ranges alone do not identify positions. Some valid programs require stronger relational reasoning than replay supplies and are rejected even if the solver succeeds.
+
+Declared counts use unsigned 128-bit compiler capacity. Using a length as a scalar requires the ordinary numerical representation. Parameter storage and read evidence do not expand with N. Explicit initializers are processed in order and summarized per input row. Project limits include four units per binding and explicit element against 65,536 units, repeated annotation widths against 1 MiB, and predicate, read and branch work against 524,288 units, alongside ordinary expression, call and solver budgets.
+
+[Arrays.v](proofs/Arrays.v) models evaluated initializer lists, signed positions, predicate preservation, transport across equalities and selection under path-specific intervals. Source correspondence and interval extraction remain checker responsibilities. No native storage or Inscription is produced. Builds, hosted execution, source-aware artifact verification, shadow configuration and certificate commands reject this module form.
 
 ### 3.4 Conditional control flow and explicit exits
 

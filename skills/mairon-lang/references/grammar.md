@@ -1,18 +1,15 @@
 # Grammar accepted by the prototype
 
-For arrays, use this self-contained source-checking grammar. It reuses the scalar expression precedence below with only public scalar literals, immutable local names, parentheses and array reads as primary expressions. Use a scalar result and scalar element types (`bool`, `natural`, `integer` or a named whole-number refinement). Omit calls, effects, imports, generic declarations and control flow.
+Use these additions to the ordinary grammar for source-only array modules. Keep one file of refinements and pure local functions with scalar returns, immutable bindings, conditional branches and acyclic calls. Omit imports, generics, composites, loops and effects.
 
 ```ebnf
-array_file = { refinement } "function" name "(" ")" "->" scalar "{"
-             { local } "return" expr "}" ;
-local      = "bind" name [ ":" scalar ] "to" expr
-           | "bind" name [ ":" "Array" "<" scalar "," digits ">" ] "to"
-             "[" [ expr { "," expr } ] "]" ;
-array_read = name "." "length" | name "[" digits "]" ;
+array_type = "Array" "<" scalar "," digits ">" ;
+array_bind = "bind" name [ ":" array_type ] "to" "[" [ expr { "," expr } ] "]" ;
+array_read = name "." "length" | name "[" expr "]" ;
 digits     = digit { digit } ;
 ```
 
-Count the initializers exactly. Use decimal digits for counts and zero-based literal indices. An empty list requires an explicit array type. For inference each initializer must independently have the same type, including any named refinement. An annotation supplies the element context. Read a preceding array by name and select an element or its length. Whole-array values cannot be copied or returned. Use `forge check` only for verification of this form.
+Use exactly the declared count of public scalar elements. An empty list requires an annotation. Inference requires matching element identities. Pass an array name to a parameter of identical length and Boolean or finite named numerical element type. Do not copy or return arrays. Reads use ordinary expression precedence. Establish 0 ≤ index < length on every reachable path using public whole-number expressions, refinements and guards. Verify with `forge check`.
 
 Count each distinct generic application once across the project. An ordinary bundle containing a field of type `Box<bool>` consumes one slot for `Box<bool>` if this is its first use. Both declarations contribute to the project’s token and verification budgets.
 

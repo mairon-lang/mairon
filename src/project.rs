@@ -291,10 +291,10 @@ fn load_sources(
     while imports.len() < sources.len() {
         let count = sources.len();
         let source = &mut sources[imports.len()];
-        if source.text.contains('[') {
+        if source.text.contains('[') || source.text.contains("Array") {
             let input = lexer::lex(&source.text)
                 .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
-            if let Some(site) = input.iter().find(|t| t.text == "[") {
+            if let Some(site) = parser::arrays::detect(&input) {
                 if array_check && !native_evidence && imports.is_empty() {
                     return Ok((sources, vec![HashMap::new()]));
                 }
@@ -494,16 +494,15 @@ pub fn verify_record(
 pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Result<(), Report> {
     let (sources, imports) = load_sources(entry, output.is_some(), true)?;
     let entry_source = &sources[0];
-    if entry_source.text.contains('[') {
+    if entry_source.text.contains('[') || entry_source.text.contains("Array") {
         let render = |e| entry_source.render(e);
         let tokens = lexer::lex(&entry_source.text).map_err(render)?;
-        if tokens.iter().any(|t| t.text == "[") {
+        if parser::arrays::detect(&tokens).is_some() {
             if output.is_some() || config.is_some() {
                 return Err("arrays require source checking without shadow configuration".into());
             }
-            let syntax = parser::arrays::parse(&tokens, entry_source.text.len()).map_err(render)?;
-            let symbols = check::typed::arrays::Symbols::new(&syntax);
-            let programs = [check::typed::arrays::project(&syntax, &symbols).map_err(render)?];
+            let programs =
+                [parser::arrays::parse(&tokens, entry_source.text.len()).map_err(render)?];
             let project = AdmittedProject::new(
                 &programs,
                 &imports,
@@ -511,13 +510,7 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
                 project_digest(&sources, &imports),
             )
             .map_err(render)?;
-            check::check_arrays(&project, &syntax).map_err(|mut error| {
-                let internal = format!("'#{}'", error.0);
-                if error.2.text.contains(&internal) {
-                    error.2.text = error.2.text.replace(&internal, "for array element");
-                }
-                render(error)
-            })?;
+            check::check_arrays(&project).map_err(render)?;
             if crate::json_errors() {
                 println!(
                     "{}",

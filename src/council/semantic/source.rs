@@ -14,6 +14,9 @@ use crate::{
 use std::collections::HashSet;
 
 pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<()> {
+    if ir.array_source != programs.iter().any(|p| p.arrays.is_some()) {
+        return Err(project_error("array module status differs from source"));
+    }
     for source in programs {
         let mut names = HashSet::from([
             "natural",
@@ -64,6 +67,7 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
         return Err(project_error("declarations differ from admitted source"));
     }
     let mut matched = SourceMatch {
+        arrays: programs.first().and_then(|p| p.arrays.as_ref()),
         ir,
         sites: Vec::new(),
     };
@@ -79,7 +83,7 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
                 |((binding, spelling), (name, declared))| {
                     binding.name == *name
                         && spelling == declared
-                        && type_matches(binding.ty, *declared)
+                        && matched.type_matches(binding.ty, *declared)
                 },
             );
         let effects_match = c.effects.len() == source.effects.len()
@@ -140,11 +144,33 @@ fn local_matches(resolved: Local<'_>, source: Token<'_>) -> bool {
 }
 
 struct SourceMatch<'ir, 'a> {
+    arrays: Option<&'ir crate::parser::arrays::Syntax<'a>>,
     ir: &'ir TypedProject<'a>,
     sites: Vec<(usize, usize, usize)>,
 }
 
 impl SourceMatch<'_, '_> {
+    fn type_matches(&self, ty: Type<'_>, source: SignatureType<'_>) -> bool {
+        if let Some((element, n)) = self
+            .arrays
+            .and_then(|s| s.annotations.get(&source.name.offset))
+        {
+            let Type::Array(shape) = ty else { return false };
+            return source.name.text == "Array"
+                && source.borrow.is_none()
+                && source.inner.is_none()
+                && n.text.parse::<u128>() == Ok(shape.count)
+                && type_matches(
+                    shape.element.ty(),
+                    SignatureType {
+                        name: *element,
+                        borrow: None,
+                        inner: None,
+                    },
+                );
+        }
+        type_matches(ty, source)
+    }
     fn block(
         &mut self,
         ir: &Body<'_>,
@@ -170,8 +196,11 @@ impl SourceMatch<'_, '_> {
                 ) if binding.name == *name
                     && binding.writable == *mutable
                     && binding.annotation == *annotation
-                    && annotation.is_none_or(|ty| type_matches(binding.ty, ty)) =>
+                    && annotation.is_none_or(|ty| self.type_matches(binding.ty, ty)) =>
                 {
+                    if self.arrays.is_some() && annotation.is_none() {
+                        default_family(term)?;
+                    }
                     self.term(term, value, module, function)?
                 }
                 (Instruction::Set(target, term), Statement::Set { name, value })
@@ -334,6 +363,40 @@ impl SourceMatch<'_, '_> {
             site,
             "expression location differs from admitted source",
         )?;
+        if let (Some(s), Expression::Atom(t)) = (self.arrays, source) {
+            use crate::parser::arrays::Access;
+            if let Some(access) = s.accesses.get(&t.offset) {
+                return match (access, &ir.kind) {
+                    (Access::Length(field), TermKind::Length(owner, actual))
+                        if field == actual && local_matches(*owner, *t) =>
+                    {
+                        Ok(())
+                    }
+                    (Access::Index(open, index), TermKind::Select(r))
+                        if *open == r.open && local_matches(r.owner, *t) =>
+                    {
+                        default_family(&r.index)?;
+                        self.term(&r.index, index, module, function)
+                    }
+                    _ => Err(site.error("Council array access differs from source")),
+                };
+            }
+            if let Some(items) = s.literals.get(&t.offset) {
+                let TermKind::Array(terms) = &ir.kind else {
+                    return Err(site.error("missing array construction"));
+                };
+                require(
+                    items.len() == terms.len(),
+                    site,
+                    "wrong array initializer count",
+                )?;
+                for ((start, e), (actual, v)) in items.iter().zip(terms) {
+                    require(start == actual, *start, "array position mismatch")?;
+                    self.term(v, e, module, function)?;
+                }
+                return Ok(());
+            }
+        }
         match (&ir.kind, source) {
             (TermKind::Literal(value), Expression::Atom(word))
                 if word.kind == "number" && word.integer()? == *value => {}
@@ -372,6 +435,10 @@ impl SourceMatch<'_, '_> {
             (TermKind::Compare(op, left, right), Expression::Binary(token, a, b))
                 if token.comparison() && Comparison::resolve(*token)? == *op =>
             {
+                if self.arrays.is_some() && unsigned_literals(left) && unsigned_literals(right) {
+                    default_family(left)?;
+                    default_family(right)?;
+                }
                 self.term(left, a, module, function)?;
                 self.term(right, b, module, function)?;
             }
@@ -407,4 +474,33 @@ impl SourceMatch<'_, '_> {
         }
         Ok(())
     }
+}
+
+// A context-free expression made solely of unsigned literals and binary
+// arithmetic has no operand supplying an integer family. A folded -0 still
+// has a minus site. Each inferred initializer has its own context.
+fn unsigned_literals(t: &Term<'_>) -> bool {
+    match &t.kind {
+        TermKind::Literal(_) => t.site.kind == "number",
+        TermKind::Arithmetic(_, a, b) => unsigned_literals(a) && unsigned_literals(b),
+        _ => false,
+    }
+}
+
+fn default_family(t: &Term<'_>) -> Result<()> {
+    if let TermKind::Array(items) = &t.kind {
+        for (_, item) in items {
+            default_family(item)?;
+        }
+    } else if unsigned_literals(t) {
+        require(
+            matches!(
+                t.ty,
+                Type::Num(crate::check::native::NumFamily::Natural, None)
+            ),
+            t.site,
+            "wrong default numerical family",
+        )?;
+    }
+    Ok(())
 }

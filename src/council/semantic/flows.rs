@@ -172,6 +172,14 @@ fn trace(
             }
         };
         match &term.kind {
+            TermKind::Array(items) => {
+                work.extend(items.iter().map(|(_, v)| Dependency::Expression(v)))
+            }
+            TermKind::Length(..) => (),
+            TermKind::Select(r) => {
+                work.push(Dependency::Local(r.owner.version));
+                work.push(Dependency::Expression(&r.index));
+            }
             TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Unit => (),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => work.push(Dependency::Expression(arg)),
             TermKind::Read(local) | TermKind::Borrow(local, _) => {

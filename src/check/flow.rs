@@ -57,6 +57,11 @@ impl Analysis<'_, '_> {
 
     fn expr(&self, expr: &Term<'_>) -> Origins {
         match &expr.kind {
+            TermKind::Array(items) => items
+                .iter()
+                .fold(Origins::default(), |acc, (_, t)| acc.join(self.expr(t))),
+            TermKind::Length(..) => Origins::default(),
+            TermKind::Select(r) => self.local(r.owner).join(self.expr(&r.index)),
             TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Unit => Origins::default(),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => self.expr(arg),
             TermKind::Read(local) | TermKind::Borrow(local, _) => self.local(*local),

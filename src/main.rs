@@ -213,7 +213,7 @@ fn run() -> Result<(), Report> {
         for token in tokens {
             println!("{}\t{}\t{:?}", token.offset, token.kind, token.text);
         }
-    } else if tokens.iter().any(|t| t.text == "[") {
+    } else if parser::arrays::detect(&tokens).is_some() {
         let syntax = parser::arrays::parse(&tokens, source.len()).map_err(report)?;
         println!("{syntax:#?}");
     } else if parser::has_templates(&tokens) {

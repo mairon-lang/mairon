@@ -117,6 +117,23 @@ impl<T> ValueFacts<T> {
         }
     }
 
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.facts.values_mut()
+    }
+
+    pub(crate) fn join_refinements(
+        &mut self,
+        left: &Self,
+        right: &Self,
+        mut merge: impl FnMut(&mut T, &T, &T),
+    ) {
+        for (slot, fact) in &mut self.facts {
+            if let (Some(a), Some(b)) = (left.facts.get(slot), right.facts.get(slot)) {
+                merge(fact, a, b)
+            }
+        }
+    }
+
     pub(crate) fn define(&mut self, version: usize, source: Option<usize>, value: T) {
         if let Some((other, _)) = self.partners.remove(&version) {
             self.partners.remove(&other);

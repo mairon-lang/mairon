@@ -14,6 +14,6 @@ function main() -> natural {
 }
 ```
 
-The existing bracket matching also covers array literals and index reads. In source-only array modules, use `Array<T, N>` for an explicit element type and decimal count. `Array` and `length` remain ordinary identifiers outside their array contexts. Use `forge check` to validate element contracts and literal indices. Array programs cannot be built.
+The existing bracket matching also covers array literals and index reads. In source-only array modules, use `Array<T, N>` for an explicit element type and decimal count. `Array` and `length` remain ordinary identifiers outside their array contexts. Use `forge check` to validate element contracts and zero-based public whole-number indices. Bounds may follow from refinements or conditional guards. Array parameters require Boolean or finite named numerical elements. Array programs cannot be built.
 
 Highlighting follows the draft Mairon syntax. Checking whether a value satisfies a refinement is a compiler responsibility.

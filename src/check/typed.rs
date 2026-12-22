@@ -41,6 +41,7 @@ pub(crate) fn scalar_exports(p: &Program) -> BTreeMap<String, &'static str> {
 
 /// Resolved program. Only the source checker can promote it to a VerifiedProject.
 pub(crate) struct TypedProject<'a> {
+    pub(crate) array_source: bool,
     pub outputs: HashMap<usize, Vec<usize>>,
     pub source_digest: [u8; 32],
     pub bounds: HashMap<usize, (usize, usize)>,
@@ -192,6 +193,9 @@ pub(crate) struct Term<'a> {
 }
 
 pub(crate) enum TermKind<'a> {
+    Array(Vec<(Token<'a>, Term<'a>)>),
+    Length(Local<'a>, Token<'a>),
+    Select(Box<arrays::Selection<'a>>),
     Unit,
     Literal(i128),
     Bool(bool),
@@ -248,10 +252,15 @@ impl<'a> TypedProject<'a> {
                     .parameters
                     .iter()
                     .map(|&(name, spelling)| {
+                        let ty = modules[i].signature_type(spelling)?;
+                        if p.arrays.is_some() {
+                            arrays::check_parameter(ty, name)?;
+                        }
+
                         Ok((
                             BindingDecl {
                                 name,
-                                ty: modules[i].signature_type(spelling)?,
+                                ty,
                                 writable: spelling.borrow == Some(BorrowKind::Exclusive),
                                 annotation: None,
                             },
@@ -259,12 +268,19 @@ impl<'a> TypedProject<'a> {
                         ))
                     })
                     .collect::<Result<_, Diagnostic>>()?;
+                let result = modules[i].signature_type(f.result)?;
+                if p.arrays.is_some() && !matches!(result, Type::Num(..) | Type::Bool) {
+                    return Err(f
+                        .result
+                        .name
+                        .error("array modules require public scalar returns"));
+                }
                 contracts.push(Contract {
                     module: i,
                     name: f.name,
                     exported: f.public,
                     effects: effects(f)?,
-                    result: modules[i].signature_type(f.result)?,
+                    result,
                     result_spelling: f.result,
                     parameters,
                 });
@@ -315,6 +331,7 @@ impl<'a> TypedProject<'a> {
             }
         }
         Ok(Self {
+            array_source: programs.iter().any(|p| p.arrays.is_some()),
             outputs,
             source_digest,
             bounds,
@@ -354,6 +371,13 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
         sites: &mut HashMap<usize, (usize, usize)>,
     ) {
         match &t.kind {
+            TermKind::Array(items) => {
+                for (_, item) in items {
+                    term(item, caller, functions, sites)
+                }
+            }
+            TermKind::Length(..) => {}
+            TermKind::Select(read) => term(&read.index, caller, functions, sites),
             TermKind::Compare(_, left, right) | TermKind::Arithmetic(_, left, right) => {
                 term(left, caller, functions, sites);
                 term(right, caller, functions, sites);
@@ -506,15 +530,29 @@ impl<'a> Resolver<'a, '_> {
                     let annotated = annotation
                         .map(|spelling| self.modules[function.module].signature_type(spelling))
                         .transpose()?;
-                    if annotated.is_some_and(|ty| !matches!(ty, Type::Num(..) | Type::Bool)) {
+                    if annotated.is_some_and(|ty| !matches!(ty, Type::Num(..) | Type::Bool | Type::Array(_))) {
                         return Err(name.error("binding annotations require a public whole number or bool"));
                     }
-                    let value = self.expr(
-                        function.module,
-                        value,
-                        &scope,
-                        annotated.and_then(Type::num_family),
-                    )?;
+                    let arrays = self.modules[function.module].arrays;
+                    let value = if let Some(items) =
+                        arrays.and_then(|s| s.literals.get(&value.site().offset))
+                    {
+                        self.construction(
+                            function.module, value.site(), items, annotated, *annotation, &scope,
+                        )?
+                    } else {
+                        let term = self.expr(
+                            function.module, value, &scope, annotated.and_then(Type::num_family),
+                        )?;
+                        if matches!(term.ty, Type::Array(_)) {
+                            return Err(term.site.error("whole-array transfer requires a function parameter"));
+                        }
+                        if arrays.is_some() && !matches!(term.ty, Type::Bool | Type::Num(..)) {
+                            return Err(term.site.error("array modules require public scalar bindings"));
+                        }
+                        term
+                    };
+
                     let declaration = BindingDecl {
                         name: *name,
                         ty: annotated.unwrap_or(value.ty),
@@ -773,7 +811,13 @@ impl<'a> Resolver<'a, '_> {
             Expression::Atom(t) if t.kind == "number" || t.boolean() => None,
             Expression::Field(..) | Expression::Construct(..) => None,
             Expression::Negate(..) => Some(native::NumFamily::Integer),
-            Expression::Atom(t) => scope.get(t.text).and_then(|(d, _)| d.ty.num_family()),
+            Expression::Atom(t) => scope.get(t.text).and_then(|(d, _)| match d.ty {
+                Type::Array(a) => match self.modules[module].arrays?.accesses.get(&t.offset)? {
+                    crate::parser::arrays::Access::Length(_) => Some(native::NumFamily::Natural),
+                    _ => a.element.ty().num_family(),
+                },
+                ty => ty.num_family(),
+            }),
             Expression::Acquire(..) => Some(native::NumFamily::Natural),
             Expression::Borrow(..) => None,
             Expression::Binary(op, a, b) if !op.comparison() => self
@@ -850,6 +894,12 @@ impl<'a> Resolver<'a, '_> {
                 }
             }
             Expression::Atom(t) => {
+                if let Some(access) = self.modules[module]
+                    .arrays
+                    .and_then(|s| s.accesses.get(&t.offset))
+                {
+                    return self.access(module, *t, access, scope);
+                }
                 let local = Self::local(*t, scope)?;
                 (local.declaration.ty, TermKind::Read(local))
             }

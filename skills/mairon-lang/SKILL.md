@@ -5,14 +5,17 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
-For source checking only, use immutable arrays in a file with optional refinements and one parameterless, effect-free function. Use only `bind` and a final scalar return. Keep expressions free of calls. Elements must agree on their public whole-number or Boolean type. Annotate named refinements, signed arrays containing positive literals and empty arrays. Index from zero with a decimal literal. Array programs cannot be built or used with certificate commands.
+Use immutable arrays with `forge check` in one file of pure local functions. Use Boolean or finite named whole-number elements for parameters. Calls require identical counts and element types. Annotate empty lists and supply a common element context where needed. Use a public whole-number index and establish both bounds through refinements or guards. Signed indices need a nonnegative lower bound. Keep every intermediate calculation valid. Array modules cannot be built or certified.
 
 ```mairon
 type Percentage = natural where itself <= 100
-function main() -> natural {
+function score(scores: Array<Percentage, 3>, i: Percentage) -> Percentage {
+    if i >= scores.length { return 0 }
+    return scores[i]
+}
+function main() -> Percentage {
     bind scores: Array<Percentage, 3> to [10, 20, 15 + 15]
-    bind first to scores[0]
-    return first + scores.length
+    return score(scores, 2)
 }
 ```
 
