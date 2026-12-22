@@ -26,6 +26,7 @@ This document defines the long-term direction, governing design principles and a
 8. **Defense in depth.** Use independent protections where they materially strengthen assurance; do not remove a working protection merely because another mechanism is intended to prevent the same failure.
 9. **Evidence over claims.** State only the guarantees that are actually established, and distinguish proofs, runtime enforcement, trusted assumptions and testing.
 10. **Accessibility.** The secure path should be the simplest ordinary path. Verification must be designed for humans and coding agents, not solely for formal-methods specialists.
+11. **Derive rather than assume.** Neither human authors nor autonomous agents are infallible. Mairon must automatically establish every required guarantee that can be soundly derived from its semantics and available evidence. It must reject unestablished mandatory obligations and explicitly acknowledge what lies beyond its authority. Speculation, probability and partial assurance must never substitute for correctness.
 
 ## 3. Universal security, not security profiles
 
@@ -44,6 +45,27 @@ Not all properties can be decided statically. Mandatory runtime enforcement is a
 Mairon should prefer simple, auditable verification mechanisms when they suffice, and more expressive proof systems when necessary. Automatic inference, modular contracts, compositional reasoning and actionable diagnostics must allow application authors to express their intended functionality without being responsible for mathematical proof construction. Insufficient automated reasoning capabilities must be addressed through compiler development rather than mandatory application-level proof annotations.
 
 Resource exhaustion, solver uncertainty, unsupported semantics and missing evidence must prevent successful verification of the affected operation. Verification must remain sound even when this requires conservatively rejecting a safe program. Improving acceptance of safe programs is a usability objective, not a justification for accepting unproven ones.
+
+### 4.1 Deterministic verification and its boundaries
+
+Neither human authors nor autonomous coding agents are assumed to express, implement or verify intended behavior without error.
+
+Information that can be soundly derived from program semantics, types, mathematical relationships, control flow and verified dependencies must be derived automatically wherever necessary to establish the applicable guarantees. Authors must not be required to restate information that Forge can establish independently. Redundant declarations and manually maintained relationships introduce additional opportunities for inconsistency and error.
+
+Application intent that cannot be established from the defined semantics lies outside Mairon's verification scope. Requiring additional representations of that intent does not eliminate the possibility that the author has expressed it incorrectly.
+
+Mairon must not infer application intent through naming conventions, heuristics, statistical likelihood, common programming patterns or other speculative mechanisms. It must not issue speculative correctness warnings, recommend alternative business behavior or qualify successful compilation with uncertainty about what an author might have intended.
+
+Compilation has exactly two outcomes:
+
+- **Accepted.** Every applicable mandatory verification obligation has been established.
+- **Rejected.** At least one mandatory verification obligation has been violated or could not be established.
+
+Demonstrated violations and an inability to establish required guarantees must be distinguished accurately through diagnostics. Neither permits successful compilation.
+
+Limitations in verification capability must be addressed through sound improvements to the language and its verification mechanisms or acknowledged as documented limitations. Partial solutions, probabilistic confidence and heuristic acceptance must never substitute for an established guarantee.
+
+Successful compilation establishes precisely the guarantees defined by Mairon, subject to its documented trust assumptions. It makes no claim that an application fulfills unstated intentions or correctly represents external business requirements.
 
 ## 5. Long-term security properties
 
@@ -251,7 +273,7 @@ As maturity justifies the investment, progressively reduce remaining trust throu
 
 Mairon should enable ordinary developers and agents to concentrate on intended functionality. Secure standard-library interfaces, useful inference and verified abstractions should make ordinary code straightforward without requiring detailed knowledge of exploit classes or theorem proving.
 
-Forge diagnostics should explain the violated property, relevant types and authority, source location, and counterexample when available. They should be machine-readable and recommend satisfying the requirement rather than disabling it.
+Forge diagnostics must explain the violated or unestablished obligation, relevant types and authority, source location and counterexample when available. Diagnostics must be factual, actionable and machine-readable. They must distinguish established violations from limitations in verification capability and must never speculate about application intent, recommend weakening a guarantee or prescribe changes to intended application behavior.
 
 Coding agents are subject to the same security rules as human authors. Their ability to edit application code must not imply the ability to weaken policy, approve `shadow`, modify trusted toolchains, forge evidence or publish unverified artifacts as verified. Deployment and build infrastructure must enforce these trust boundaries where needed.
 
@@ -289,6 +311,41 @@ Evaluate proposed features by asking:
 - Are the verification semantics and execution semantics consistent, including at trusted boundaries?
 - Are the claimed guarantees backed by appropriate evidence, with limitations clearly documented?
 - Does this work improve Mairon's own foundations, or does it prematurely optimize temporary trusted infrastructure?
+
+### 14.1 Evaluation of proposed guarantees
+
+Every proposed correctness or security guarantee must be evaluated according to the following decision process. The inability to establish a guarantee with current technology does not justify weakening it or abandoning research into its enforcement.
+
+```mermaid
+flowchart TD
+    A["Proposed guarantee"] --> B{"Does the property depend on information fundamentally beyond Mairon's authority?"}
+
+    B -->|Yes| C["Acknowledge the fundamental limitation"]
+    B -->|No| L{"Are its semantics precisely defined?"}
+
+    L -->|No| M["Develop the required semantics"]
+    L -->|Yes| D{"Can the property be established statically?"}
+
+    D -->|Yes| E{"Can Forge derive the required evidence automatically?"}
+    D -->|No| F{"Can sound mandatory runtime enforcement be established?"}
+
+    F -->|Yes| E
+    F -->|No| G["Continue research or defer support"]
+
+    E -->|No| H["Improve automatic reasoning"]
+    E -->|Yes| I{"Can Council independently verify the required evidence?"}
+
+    I -->|No| J["Improve verification mechanisms"]
+    I -->|Yes| K["Implement and enforce the guarantee completely"]
+
+    H --> G
+    J --> G
+    M --> G
+```
+
+A fundamental limitation lies beyond the information or authority available to the language. An implementation limitation reflects the current capabilities of the toolchain. The latter must never be misrepresented as the former.
+
+Unsupported behavior must remain unavailable wherever its admission would compromise a mandatory guarantee. Development may proceed incrementally, but every supported subset must completely enforce its applicable guarantees.
 
 Prefer a smaller sound language over a larger language with superficial guarantees. Do not preserve backward compatibility at the expense of security or architectural correctness during experimental development. Introduce features incrementally, document the actual supported subset in `SPEC.md`, and defer unsupported behavior rather than silently accepting it.
 
