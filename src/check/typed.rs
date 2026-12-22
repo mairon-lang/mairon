@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod arrays;
 pub(crate) mod generics;
 use native::{Arithmetic, CallKind, Comparison};
 use std::{cell::Cell, collections::BTreeMap};

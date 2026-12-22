@@ -80,6 +80,28 @@ function main() -> natural {
 }
 ```
 
+#### Immutable fixed-length arrays (source checking only)
+
+`forge parse` and `forge check` accept an array module consisting of optional whole-number refinements followed by one parameterless, unexported function with no effects. Its body contains immutable bindings followed by a public scalar return. Expressions can use public scalars, arithmetic, comparisons and array reads. Calls, imports, generic declarations, composites, resources, loans, protected or trusted operations, control flow and mutation are unavailable in this module form.
+
+```mairon
+type Percentage = natural where itself <= 100
+function main() -> natural {
+    bind samples: Array<Percentage, 3> to [10, 20, 10 + 20]
+    bind flags to [true, false]
+    bind empty: Array<natural, 0> to []
+    return samples[2] + flags.length + empty.length
+}
+```
+
+An array initializer is a bracketed, comma-separated list. Its elements are evaluated once each in written order before the binding becomes available. The type consists of the exact count and one element identity. An explicit `Array<T, N>` requires exactly N elements and applies the ordinary scalar binding rules for T to every initializer, including intermediate arithmetic checks and all declared predicates. T must be `natural`, `integer`, `bool` or a named whole-number refinement. Without an annotation each element is typed independently and all identities must match, including the refinement declaration. Numerical membership alone never introduces a refinement. Use an annotation for an empty list or to supply a common context such as `integer` for both positive and negative literals.
+
+For a preceding array binding `a`, `a.length` has the exact public `natural` value N. `a[i]` reads the element initialized at zero-based position i, with its element type. N and i are unsigned decimal whole-number literals. An inferred N is the number of initializers. Access requires i < N, so every access to an empty array fails. Reads can occur inside scalar expressions. Whole-array transfers, array parameters or returns, nested arrays and computed indices are unsupported. The constructor spelling is contextual because the second argument is a count rather than a type argument. Neither `Array` nor `length` is reserved. Existing bundle field selection is unchanged.
+
+Forge associates each array with ordered initializer sites. Council checks the original declarations, the scalar proof expressions and their order, and the precise owner and selected site of every read, including equal-valued elements. Scalar semantic and numerical replay must cover the projection without outstanding solver-only obligations. The abstract list model in [Arrays.v](proofs/Arrays.v) starts with evaluated initializer results and a predicate. Its construction relation preserves order, count and the predicate under valid selection. The parser, evaluation and Rust correspondence remain implementation responsibilities.
+
+The compiler represents a declared count compactly and checks it against the supplied count before projecting elements. Decimal count and index conversion has a 128-bit unsigned compiler capacity. Type nesting is limited to 64 levels. The scalar projection charges four units per proof binding (including one length binding per array) against 65,536 units, repeated annotation widths against 1 MiB and repeated predicate comparisons against 524,288 units. These checks supplement project and solver budgets. No native storage or Inscription is produced. Builds, source-aware artifact verification, shadow configuration and certificate commands reject this module form.
+
 ### 3.4 Conditional control flow and explicit exits
 
 An `if` evaluates its public Boolean condition before selecting an arm. If `else` is absent, the false edge continues with the state immediately after evaluating the condition. Arms can contain nested conditionals and can return from the function or continue. A continuing arm passes its current values to the common continuation. Branch-local bindings end at the closing brace. Continuing states must agree about ownership, availability and borrowing for outer bindings. Branch-local linear resources must be consumed before continuation.
@@ -495,4 +517,4 @@ Forge limits a checked project to 1 MiB of source, 128 modules, and 65,536 token
 
 Forge authenticates Z3 for each launch. Linux launches through the measured descriptor and requests termination on parent death. Windows holds the executable open against writes and deletion. The loader, dynamic libraries, kernel, and tool installation remain trusted. Resource containment leaves host-user filesystem authority; on Windows the Job Object also leaves host-user network authority. Linux restricts new sockets and selected cross-process syscalls. A hostile solver running under the same identity requires additional OS isolation.
 
-Successful `forge --json check` commands emit a `forge.check.v1` record on stdout. The outcome is `verified` or `verified-with-trusted-assumptions`. The latter includes each site that trusts a return refinement. Failed checks emit diagnostics on stderr with the `rejected` outcome.
+Successful `forge --json check` commands emit a `forge.check.v1` record on stdout except for array modules, which emit a source-only `forge.array-check.v1` receipt containing the module manifest, `verified` outcome and empty trusted operations list. That receipt carries no standalone certificate. The ordinary outcome is `verified` or `verified-with-trusted-assumptions`. The latter includes each site that trusts a return refinement. Failed checks emit diagnostics on stderr with the `rejected` outcome.

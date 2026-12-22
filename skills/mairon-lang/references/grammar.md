@@ -1,5 +1,19 @@
 # Grammar accepted by the prototype
 
+For arrays, use this self-contained source-checking grammar. It reuses the scalar expression precedence below with only public scalar literals, immutable local names, parentheses and array reads as primary expressions. Use a scalar result and scalar element types (`bool`, `natural`, `integer` or a named whole-number refinement). Omit calls, effects, imports, generic declarations and control flow.
+
+```ebnf
+array_file = { refinement } "function" name "(" ")" "->" scalar "{"
+             { local } "return" expr "}" ;
+local      = "bind" name [ ":" scalar ] "to" expr
+           | "bind" name [ ":" "Array" "<" scalar "," digits ">" ] "to"
+             "[" [ expr { "," expr } ] "]" ;
+array_read = name "." "length" | name "[" digits "]" ;
+digits     = digit { digit } ;
+```
+
+Count the initializers exactly. Use decimal digits for counts and zero-based literal indices. An empty list requires an explicit array type. For inference each initializer must independently have the same type, including any named refinement. An annotation supplies the element context. Read a preceding array by name and select an element or its length. Whole-array values cannot be copied or returned. Use `forge check` only for verification of this form.
+
 Count each distinct generic application once across the project. An ordinary bundle containing a field of type `Box<bool>` consumes one slot for `Box<bool>` if this is its first use. Both declarations contribute to the project’s token and verification budgets.
 
 Nested finite applications such as `Box<Box<bool>>` are permitted. A recursive call that grows an argument from `T` to `Box<T>` is invalid, even through an ordinary helper. Different literal values of a single inferred type share the same application. Distinct named refinements consume distinct slots even when their widths match.

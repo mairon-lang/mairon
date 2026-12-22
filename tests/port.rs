@@ -6503,3 +6503,123 @@ fn cl04_rehashed_native_cells_and_induction_are_checked() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn arrays_replay_order_bounds_and_contracts() {
+    for s in [
+        "type Exact = natural where itself == 46 function main()->Exact {bind values to [10, 4*5, 30+3] bind count to values.length bind first to values[0] return first + values[2] + count}",
+        "function flags()->bool {bind values:Array<bool,2> to [true,false] return values[1]}",
+        "function f()->bool {bind values to [true] return values[0]}",
+        "function f()->integer {bind signed:Array<integer,2> to [-5,2] return signed[0] / signed[1]}",
+        "type Percentage = natural where itself <= 100 function f()->Percentage {bind p:Array<Percentage,3> to [10,20,30] bind copy to [p[1],p[0]] return copy[1]}",
+        "type Zero = natural where itself == 0 function f()->Zero {bind empty:Array<natural,0> to [] return empty.length}",
+        "type Wide = integer where itself >= -170141183460469231731687303715884105727 && itself <= 170141183460469231731687303715884105727 function f()->natural { bind a:Array<Wide,0> to [] return a.length }",
+        "function f()->natural {bind Array to [7,7] bind length to Array[1] return length}",
+        "bundle Record { length:natural } function main()->natural {bind r to Record {length:2} return r.length}",
+    ]{
+        forge("check",s,None);
+    }
+    let body = "function main()->natural {bind a to [1] return a[0]}";
+    forge("parse", body, None);
+    forge("build", body, Some("single-module source checking"));
+}
+
+#[test]
+fn arrays_reject_invalid_or_unproved_sources() {
+    for (bindings, reason) in [
+        ("bind a:Array<natural,3> to [1,2]", "differs"),
+        ("bind a to [1,true]", "incompatible"),
+        ("bind a:Array<P,1> to [101]", "violates"),
+        ("bind a to []", "explicit Array"),
+        ("bind a to [1] bind x to a[-1]", "nonnegative"),
+        ("bind a to [1] bind x to a[1]", "outside length"),
+        ("bind a to [1] bind x to a[2]", "outside length"),
+        (
+            "bind a:Array<bool,0> to [] bind x to a[0]",
+            "outside length",
+        ),
+        ("bind a to [1] bind x to a[true]", "literal array index"),
+        (
+            "bind i to 0 bind a to [1] bind x to a[i]",
+            "literal array index",
+        ),
+        ("bind a:Array<bool,-1> to []", "decimal array length"),
+        ("bind a:Array<bool,1.0> to []", "decimal array length"),
+        (
+            "bind a:Array<bool,340282366920938463463374607431768211456> to []",
+            "capacity",
+        ),
+        ("bind a:Array<bool,18446744073709551615> to []", "differs"),
+        ("bind a:Array<Array<bool,0>,0> to []", "nested arrays"),
+        ("bind a:Array<FileHandle,0> to []", "public scalar"),
+        ("bind a to [Unseen(1)]", "without calls"),
+        ("bind a to [1] bind b to a", "whole-array"),
+        ("bind a to [1] set a to [2]", "expected return"),
+        ("bind a to [1 / 0]", "zero"),
+        ("bind p:P to 1 bind q:Q to 1 bind a to [p,q]", "identity"),
+    ] {
+        forge("check",&format!("type P = natural where itself <= 100 type Q = natural where itself <= 100 function main()->natural {{ {bindings} return 0 }}"),Some(reason));
+    }
+    let deep = format!(
+        "function main()->natural {{bind a:{}bool{} to [] return 0}}",
+        "Array<".repeat(80),
+        ",0>".repeat(80)
+    );
+    forge("check", &deep, Some("nesting"));
+    let wide = format!(
+        "function main()->natural {{bind a to [{}0] return a.length}}",
+        "0,".repeat(16_383)
+    );
+    forge(
+        "check",
+        &wide,
+        Some("array proof expansion budget exhausted"),
+    );
+}
+
+#[test]
+fn arrays_source_only_receipt_and_original_locations() {
+    let dir = std::env::temp_dir().join(format!("forge-array-source-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("sample.mai");
+    let artifact = dir.join("sample.exe");
+    let source = "// λ\nfunction main()->natural { bind a to [7,7] return a[1] }";
+    fs::write(&path, source).unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "check"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let result = check();
+    assert!(result.status.success());
+    let record: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(record["schema"], "forge.array-check.v1");
+    assert_eq!(record["outcome"], "verified");
+    let output = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg("build")
+        .arg(&path)
+        .arg("-o")
+        .arg(&artifact)
+        .output()
+        .unwrap();
+    assert!(!output.status.success() && !artifact.exists());
+    for (invalid, token) in [
+        (source.replace("[1]", "[22]"), "22"),
+        (source.replace("a to", "a:Array<natural,33> to"), "33"),
+        // Keep the selected element numerical to isolate homogeneity.
+        (
+            source.replace("7,7", "7,false").replace("[1]", "[0]"),
+            "false",
+        ),
+    ] {
+        fs::write(&path, &invalid).unwrap();
+        let result = check();
+        assert!(!result.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["byte_offset"], invalid.find(token).unwrap());
+        assert_eq!(error["byte_width"], token.len());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

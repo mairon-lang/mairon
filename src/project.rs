@@ -93,7 +93,7 @@ pub(crate) fn verify_with_source(
     artifact: &Path,
     source: &Path,
 ) -> Result<serde_json::Value, Report> {
-    let (sources, imports) = load_sources(source, true)?;
+    let (sources, imports) = load_sources(source, true, false)?;
     let mut budget = crate::budget::TOKENS;
     let programs = sources
         .iter()
@@ -269,7 +269,11 @@ impl Source {
 
 type Imports = Vec<HashMap<String, usize>>;
 
-fn load_sources(entry: &Path, native_evidence: bool) -> Result<(Vec<Source>, Imports), Report> {
+fn load_sources(
+    entry: &Path,
+    native_evidence: bool,
+    array_check: bool,
+) -> Result<(Vec<Source>, Imports), Report> {
     let path = entry
         .canonicalize()
         .map_err(|error| format!("{}: {error}", entry.display()))?;
@@ -287,6 +291,16 @@ fn load_sources(entry: &Path, native_evidence: bool) -> Result<(Vec<Source>, Imp
     while imports.len() < sources.len() {
         let count = sources.len();
         let source = &mut sources[imports.len()];
+        if source.text.contains('[') {
+            let input = lexer::lex(&source.text)
+                .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
+            if let Some(site) = input.iter().find(|t| t.text == "[") {
+                if array_check && !native_evidence && imports.is_empty() {
+                    return Ok((sources, vec![HashMap::new()]));
+                }
+                return Err(render(&source.path.to_string_lossy(),&source.text,site.error("arrays support only single-module source checking, without artifact or certificate issuance")));
+            }
+        }
         source.generic =
             check::typed::generics::specialize_module(&source.text, tokens, &mut specializations)
                 .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
@@ -455,7 +469,7 @@ pub fn verify_record(
     certificate: &Path,
     intervals: bool,
 ) -> Result<serde_json::Value, Report> {
-    let (sources, imports) = load_sources(entry, false)?;
+    let (sources, imports) = load_sources(entry, false, false)?;
     let path = certificate.canonicalize().map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err("certificate must be a regular file".into());
@@ -478,7 +492,41 @@ pub fn verify_record(
 }
 
 pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Result<(), Report> {
-    let (sources, imports) = load_sources(entry, output.is_some())?;
+    let (sources, imports) = load_sources(entry, output.is_some(), true)?;
+    let entry_source = &sources[0];
+    if entry_source.text.contains('[') {
+        let render = |e| entry_source.render(e);
+        let tokens = lexer::lex(&entry_source.text).map_err(render)?;
+        if tokens.iter().any(|t| t.text == "[") {
+            if output.is_some() || config.is_some() {
+                return Err("arrays require source checking without shadow configuration".into());
+            }
+            let syntax = parser::arrays::parse(&tokens, entry_source.text.len()).map_err(render)?;
+            let symbols = check::typed::arrays::Symbols::new(&syntax);
+            let programs = [check::typed::arrays::project(&syntax, &symbols).map_err(render)?];
+            let project = AdmittedProject::new(
+                &programs,
+                &imports,
+                &[false],
+                project_digest(&sources, &imports),
+            )
+            .map_err(render)?;
+            check::check_arrays(&project, &syntax).map_err(|mut error| {
+                let internal = format!("'#{}'", error.0);
+                if error.2.text.contains(&internal) {
+                    error.2.text = error.2.text.replace(&internal, "for array element");
+                }
+                render(error)
+            })?;
+            if crate::json_errors() {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema":"forge.array-check.v1","outcome":"verified","trusted_operations":[],"modules":module_manifest(&sources,&imports)})
+                );
+            }
+            return Ok(());
+        }
+    }
     let approvals = read_approvals(
         sources[0].path.parent().ok_or("missing entry directory")?,
         config,

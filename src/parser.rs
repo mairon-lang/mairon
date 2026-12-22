@@ -1,6 +1,7 @@
 use crate::{lexer::Token, Diagnostic};
+pub(crate) mod arrays;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refinement<'a> {
     pub name: Token<'a>,
     pub base: Token<'a>,
@@ -165,7 +166,7 @@ impl<'a> Exit<'a> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expression<'a> {
     Field(Box<Self>, Token<'a>),
     Construct(Box<Self>, Vec<(Token<'a>, Self)>),
@@ -210,6 +211,7 @@ pub(crate) struct Templates<'a> {
 }
 
 struct Parser<'a, 't> {
+    accesses: Option<std::collections::BTreeMap<usize, arrays::Access<'a>>>,
     templates: Option<Templates<'a>>,
     owner: Option<Token<'a>>,
     tokens: std::iter::Peekable<std::iter::Copied<std::slice::Iter<'t, Token<'a>>>>,
@@ -699,6 +701,9 @@ impl<'a> Parser<'a, '_> {
             inner
         } else {
             let mut t = self.atom()?;
+            if self.accesses.is_some() && t.kind == "identifier" {
+                self.array_access(t)?;
+            }
             // Only consume angle brackets in expression position when a
             // complete application is followed by constructor or call syntax.
             if self.templates.is_some()
@@ -899,6 +904,7 @@ pub(crate) fn parse_module(
         .map(|w| w[1].text)
         .collect();
     let mut p = Parser {
+        accesses: None,
         templates: generic.then(Templates::default),
         owner: None,
         qualified_calls: tokens

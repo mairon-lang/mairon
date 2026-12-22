@@ -109,7 +109,8 @@ fn inhabited(family: native::NumFamily, ty: &Refinement<'_>) -> bool {
                 .into_iter()
                 .filter(|n| (lo..=hi).contains(n))
                 .count() as u128;
-            let span = (hi - lo) as u128;
+            // Endpoints fit i128 individually, but their distance may not.
+            let span = hi.abs_diff(lo);
             span >= count
         }
         _ => true, // Unbounded above or below with finitely many exclusions is inhabited.
@@ -188,6 +189,22 @@ impl<'a> VerifiedProject<'a> {
 pub fn check<'a>(
     project: &crate::project::AdmittedProject<'a>,
 ) -> Result<VerifiedProject<'a>, Diagnostic> {
+    verify(project, None)
+}
+
+// Keep the proof projection local. In particular no VerifiedProject can
+// escape this entry point to a native or hosted producer.
+pub(crate) fn check_arrays(
+    project: &crate::project::AdmittedProject<'_>,
+    source: &crate::parser::arrays::Source<'_>,
+) -> Result<(), Diagnostic> {
+    verify(project, Some(source)).map(drop)
+}
+
+fn verify<'a>(
+    project: &crate::project::AdmittedProject<'a>,
+    arrays: Option<&crate::parser::arrays::Source<'_>>,
+) -> Result<VerifiedProject<'a>, Diagnostic> {
     let programs = project.programs();
     let imports = project.imports();
     let mut trusted = Vec::new();
@@ -221,6 +238,10 @@ pub fn check<'a>(
         }
     }
     let typed = typed::TypedProject::resolve(programs, imports, project.source_digest())?;
+    if let Some(source) = arrays {
+        let values = typed::arrays::resolve(source, &programs[0], &typed)?;
+        crate::council::arrays::replay(source, &programs[0], &typed, &values)?;
+    }
     let mut numeric = crate::council::semantic::numeric::check(&typed)?;
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
     let checker = Checker {
@@ -297,6 +318,13 @@ pub fn check<'a>(
         }
     }
     numeric.require_binding_proofs()?;
+    if let Some(source) = arrays {
+        if !numeric.fully_replayed() {
+            return Err(source
+                .function
+                .error("Council cannot establish every array program numerical obligation"));
+        }
+    }
     crate::council::semantic::replay(&typed, project, &trusted)?;
     let flows = flow::summaries(&typed);
     crate::council::semantic::verify_flows(&typed, &flows)?;

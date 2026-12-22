@@ -1,6 +1,7 @@
 //! Recognize only the canonical Rust translation of this verified program.
 //! Consume exact bytes so comments, attributes and trailing items cannot hide
 //! additional Rust syntax. This checker does not invoke the source emitter.
+pub(crate) mod arrays;
 pub(crate) mod correspondence;
 pub(crate) mod generic;
 pub(crate) mod generic_requirements;

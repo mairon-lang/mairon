@@ -46,6 +46,10 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
+    pub(crate) fn fully_replayed(&self) -> bool {
+        self.forge_checked.is_empty() && self.trusted_returns.is_empty()
+    }
+
     pub(crate) fn inferred_returns(&self) -> &HashMap<usize, crate::check::native::Bounds> {
         &self.inferred_returns
     }

@@ -5,6 +5,17 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
+For source checking only, use immutable arrays in a file with optional refinements and one parameterless, effect-free function. Use only `bind` and a final scalar return. Keep expressions free of calls. Elements must agree on their public whole-number or Boolean type. Annotate named refinements, signed arrays containing positive literals and empty arrays. Index from zero with a decimal literal. Array programs cannot be built or used with certificate commands.
+
+```mairon
+type Percentage = natural where itself <= 100
+function main() -> natural {
+    bind scores: Array<Percentage, 3> to [10, 20, 15 + 15]
+    bind first to scores[0]
+    return first + scores.length
+}
+```
+
 Let Forge infer numerical families across nested arithmetic and generic calls. A typed operand on either side can supply the family for a literal expression. Bounds from different calls stay separate when checking their results.
 
 Use ordinary calls for local pure generic functions. Forge infers type arguments and collects operation requirements even in unused templates. Use `forge parse` to inspect `requirements_v1`. Follow calls in a requirement diagnostic to the operation imposing the constraint. Each concrete instance must still satisfy its numerical and structural contracts. Use the same named type for established arguments sharing a parameter. Numerical literals can adapt to that type. Write concrete arguments on bundle constructors and Either alternatives, as in `Box<bool> { value: true }` and `Choice<bool>.Empty`. Check the active alternative before accessing a payload. Use a qualified alternative on the right of the guard. Repeat the check after a loop for mutable values. Keep generic modules free of imports, exports, protected operations and effects.
@@ -205,4 +216,4 @@ function service_port() -> natural ! {Env} { return configured_port() }
 
 Read [the grammar](references/grammar.md) for supported argument forms and capability names. Use checked code by default. Forge rejects `shadow` and `Shadow` unless the operator supplies a project approval file matching a snapshot authorized by the toolchain distributor. A declared refinement must admit at least one value of its underlying mathematical family, and every whole-number parameter requires finite bounds.
 
-Forge checks the resolved call graph across modules (acyclic calls, maximum static depth 64, maximum static call expansion of 1,000,000 sites including the entry, with no bound on repeated runtime calls). `forge --json check file.mai` emits a `forge.check.v1` record on stdout on success and JSON diagnostics on stderr on failure. Council checks that the resolved program matches admitted source and replays resource moves, loans, effects, authority, return provenance, and numeric obligations. Native publication requires separate Council verification.
+Forge checks the resolved call graph across modules (acyclic calls, maximum static depth 64, maximum static call expansion of 1,000,000 sites including the entry, with no bound on repeated runtime calls). `forge --json check file.mai` emits a `forge.check.v1` record (a source-only `forge.array-check.v1` receipt for arrays) on stdout on success and JSON diagnostics on stderr on failure. Council checks that the resolved program matches admitted source and replays resource moves, loans, effects, authority, return provenance, and numeric obligations. Native publication requires separate Council verification.
