@@ -1158,7 +1158,7 @@ fn calls_check_both_sides_of_the_contract() {
         &format!(
             "{WORD}{PORT}function any(x: Word) -> Word {{ return x }} function f(x: Word) -> Port {{ return any(x) }}"
         ),
-        Some("cannot return 'Port'"),
+        Some("cannot establish refinement 'Port' from call contracts"),
     );
 }
 
@@ -2469,7 +2469,7 @@ fn interval_replay_validates_declarations_in_every_module() {
 
 #[test]
 fn public_and_protected_comparison_results() {
-    forge("check","type Max = natural where itself <= 18446744073709551615 function guard(b: bool) -> bool { return b == false } function f(n:Max)->natural { bind fits to n < 100 if guard(fits) {return 1} else {return n+1} }",Some("exceeds supported 64-bit native integer representation"));
+    forge("check","type Max = natural where itself <= 18446744073709551615 function guard(b: bool) -> bool { return b == false } function f(n:Max)->natural { bind fits to n < 100 if guard(fits) {return 1} else {return n+1} }",Some("cannot establish arithmetic safety from call contracts"));
     forge(
         "check",
         &format!("{WORD}function f(n:Word)->natural {{ bind fits to n < 100 if fits {{return n+1}} else {{return 1}} }}"),
@@ -5917,7 +5917,7 @@ function main() -> natural {
 #[test]
 fn cl04_ordinary_operations_and_composite_boundaries() {
     let post="type N=natural where itself<=10 bundle P{x:N y:N}where itself.x+itself.y==10 function relay(p:P)->P{return p}";
-    forge("check",&format!("{post} function wrong(a:P,b:P)->P{{bind p to relay(a) bind q to relay(b) return P{{x:p.x y:q.y}}}}"),Some("proof"));
+    forge("check",&format!("{post} function wrong(a:P,b:P)->P{{bind p to relay(a) bind q to relay(b) return P{{x:p.x y:q.y}}}}"),Some("from call contracts"));
     forge(
         "check",
         &format!("{post} function wrong(a:P)->P{{return P{{x:a.x y:a.x}}}}"),
@@ -6735,4 +6735,167 @@ fn arrays_symbolic_identity_rejections() {
         &format!("{ARRAY_TYPES}function f(a:Array<P,4>,i:I)->P {{return a[i]}}"),
         Some("single-module source checking"),
     );
+}
+
+fn rejected_array_json(command: &str, source: &str) -> serde_json::Value {
+    let path =
+        std::env::temp_dir().join(format!("forge-array-{command}-{}.mai", std::process::id()));
+    fs::write(&path, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["--json", command])
+        .arg(&path)
+        .output()
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(report["outcome"], "rejected");
+    report
+}
+
+#[test]
+fn arithmetic_and_refinement_models_distinguish_call_dependencies() {
+    let prefix = format!(
+        "{ARRAY_TYPES}
+        type Signed = integer where itself >= -9223372036854775808 && itself <= 0
+        function identity(i:I)->I {{return i}}
+        function signed(x:Signed)->Signed {{return x}}
+        function zero(z:Z)->Z {{return z}}
+        function f(a:Array<P,4>, b:Array<P,2>, i:I)"
+    );
+    for (body, token, code) in [
+        ("->P {return a[identity(i) - i]}", "-", "F1105"),
+        ("->P {return b[identity(0)]}", "identity", "F1105"),
+        (
+            "->P {bind k to identity(i)+0 return a[k - i]}",
+            "-",
+            "F1105",
+        ),
+        ("->P {return 1 / identity(1)}", "/", "F1105"),
+        ("->integer {return -signed(0)}", "-", "F1105"),
+        ("->Z {return identity(0)}", "identity", "F1105"),
+        (
+            "->Z {bind k:Z to identity(0) return k}",
+            "identity",
+            "F1105",
+        ),
+        ("->Z {return zero(identity(0))}", "identity", "F1105"),
+        (
+            "->Z {bind x:Array<Z,1> to [identity(0)] return x[0]}",
+            "identity",
+            "F1105",
+        ),
+        (
+            "->Z {bind x:Array<I,2> to [identity(0),0] return x[0]}",
+            "x",
+            "F1105",
+        ),
+        (
+            "->P {if identity(0) > 0 {return a[4]} return 0}",
+            "4",
+            "F1105",
+        ),
+        (
+            "->P {if identity(0) == 0 {return 0} return a[4]}",
+            "4",
+            "F1105",
+        ),
+        ("->P {bind k to identity(i) return 0 - 1}", "-", "F1102"),
+        ("->P {bind k to identity(i) return a[4]}", "4", "F1102"),
+        (
+            "->P {if identity(i) == 0 {bind k to i} return a[4]}",
+            "4",
+            "F1102",
+        ),
+        ("->Z {bind k to identity(i) return 1}", "1", "F1104"),
+        (
+            "->Z {bind x:Array<I,2> to [identity(0),1] return x[1]}",
+            "x",
+            "F1104",
+        ),
+        ("->P {return a[0 - 1]}", "-", "F1102"),
+        (
+            "->integer {bind k:Signed to -9223372036854775808 return -k}",
+            "-",
+            "F1102",
+        ),
+        ("->Z {return 1}", "1", "F1104"),
+    ] {
+        let source = format!("{prefix}{body}");
+        let d = rejected_array_json("check", &source);
+        assert_eq!(d["code"], code, "{body} {d}");
+        assert_eq!(d["byte_offset"], source.rfind(token).unwrap(), "{body} {d}");
+        assert_eq!(d["byte_width"], token.len(), "{body} {d}");
+        if code == "F1105" {
+            assert_eq!(d["details"]["abstraction"], "call-contract");
+            if body.contains("b[identity") {
+                assert_eq!(d["details"]["obligation"], "index");
+                assert_eq!(d["details"]["length"], "2");
+                assert!(d["details"].get("index").is_none());
+            }
+            assert!(d["details"].get("counterexample").is_none());
+            let message = d["message"].as_str().unwrap();
+            assert!(
+                message.contains("cannot establish")
+                    && !message.contains("violates")
+                    && !message.contains("counterexample")
+            );
+        } else if body.contains("0 - 1") {
+            assert_eq!(d["details"]["counterexample"]["left"], 0);
+        }
+    }
+}
+
+#[test]
+fn arrays_branch_work_is_shared_by_all_conditional_forms() {
+    fn function(name: &str, scope: usize, steps: usize, extra: &str, tail: &str) -> String {
+        let args = (0..scope - 1)
+            .map(|i| format!("p{i}:bool"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "function {name}(a:Array<bool,1000000000000>,{args})->natural {{ {} {extra} {tail} }}",
+            "if p0 {return 0} ".repeat(steps)
+        )
+    }
+    let reject = |source: &str| {
+        let d = rejected_array_json("parse", source);
+        assert_eq!(d["code"], "F1502", "{d}");
+        assert_eq!(d["category"], "resource-limit");
+        let offset = d["byte_offset"].as_u64().unwrap() as usize;
+        assert!(source[offset..].starts_with("if ") || source[offset..].starts_with("p0 "));
+    };
+    // 512 * 767 + sum(1..=512) + 256 = 524288. The extra local
+    // contributes one slot at each of the last 256 forks.
+    for (steps, tail) in [
+        (255, "if p0 {return 1} return 0"),
+        (255, "if p0 {return 1} else {return 0}"),
+        (
+            254,
+            "if p0 {if p0 {return 1} else {return 2}} else {return 0}",
+        ),
+    ] {
+        let body = format!(
+            "bind k to true {} {tail}",
+            "if p0 {return 0} ".repeat(steps)
+        );
+        let valid = function("f", 767, 256, "", &body);
+        forge("parse", &valid, None);
+        reject(&valid.replace("bind k to true", "bind k to a[0]"));
+    }
+    // A retained initializer adds one equation alongside the binding.
+    let first = function("first", 895, 256, "", "return 0");
+    let second = function(
+        "second",
+        895,
+        0,
+        "bind k to true",
+        &format!(
+            "{} if p0 {{return 1}} else {{return 0}}",
+            "if p0 {return 0} ".repeat(255)
+        ),
+    );
+    let both = format!("{first} {second}");
+    forge("parse", &both, None);
+    reject(&both.replace("bind k to true", "bind k to [true]"));
 }

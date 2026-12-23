@@ -206,13 +206,20 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
         }
         blocks.push((&function.body, function.parameters.len()));
     }
-    for (site, access) in &s.accesses {
-        if matches!(access, Access::Index(..)) {
-            relations = relations
-                .checked_sub(1)
-                .ok_or_else(|| Diagnostic(*site, 1, "array read budget exhausted".into()))?;
+    for access in s.accesses.values() {
+        if let Access::Index(open, _) = access {
+            relations = relations.checked_sub(1).ok_or_else(|| exhausted(*open))?;
         }
     }
+    // Both representations fork one retained frame. Reserve one fact for
+    // the comparison and carry it into the arms and any continuation.
+    let fork = |scope: &mut usize, remaining: &mut usize, site: Token<'_>| {
+        *scope = scope.checked_add(1).ok_or_else(|| exhausted(site))?;
+        *remaining = remaining
+            .checked_sub(*scope)
+            .ok_or_else(|| exhausted(site))?;
+        Ok::<_, Diagnostic>(())
+    };
     while let Some((block, mut scope)) = blocks.pop() {
         for stmt in &block.statements {
             match stmt {
@@ -243,14 +250,15 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
                             .checked_sub(cost.checked_mul(uses).ok_or_else(|| exhausted(*name))?)
                             .ok_or_else(|| exhausted(*name))?;
                     }
-                    scope += 1;
+                    // Explicit initializer equations are retained in solver
+                    // frames. A parameter never expands into individual slots.
+                    scope = scope
+                        .checked_add(1)
+                        .and_then(|v| v.checked_add(n))
+                        .ok_or_else(|| exhausted(*name))?;
                 }
                 Statement::Branch { site, branch } => {
-                    // A comparison can retain one additional selection fact.
-                    scope = scope.checked_add(1).ok_or_else(|| exhausted(*site))?;
-                    relations = relations
-                        .checked_sub(scope)
-                        .ok_or_else(|| exhausted(*site))?;
+                    fork(&mut scope, &mut relations, *site)?;
                     if let Some(arms) = branch.arms() {
                         blocks.extend(arms.map(|b| (b, scope)))
                     }
@@ -259,6 +267,13 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
             }
         }
         if let Some(arms) = block.exit.arms() {
+            let site = match &block.exit {
+                Exit::When { condition, .. } => condition.site(),
+                Exit::If { name, .. } => *name,
+                Exit::Open { disk, .. } => *disk,
+                _ => return Err(Diagnostic(0, 1, "unsupported array conditional".into())),
+            };
+            fork(&mut scope, &mut relations, site)?;
             blocks.extend(arms.map(|b| (b, scope)))
         }
     }

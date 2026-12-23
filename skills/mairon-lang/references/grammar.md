@@ -11,6 +11,8 @@ digits     = digit { digit } ;
 
 Use exactly the declared count of public scalar elements. An empty list requires an annotation. Inference requires matching element identities. Pass an array name to a parameter of identical length and Boolean or finite named numerical element type. Do not copy or return arrays. Reads use ordinary expression precedence. Establish 0 ≤ index < length on every reachable path using public whole-number expressions, refinements and guards. Verify with `forge check`.
 
+Array functions share a work budget for predicates, indexed reads and branches. Both terminal and continuing conditionals charge for retained scope and comparison facts. Explicit initializer positions count toward that scope. A large array parameter consumes one parameter slot regardless of its count.
+
 Count each distinct generic application once across the project. An ordinary bundle containing a field of type `Box<bool>` consumes one slot for `Box<bool>` if this is its first use. Both declarations contribute to the project’s token and verification budgets.
 
 Nested finite applications such as `Box<Box<bool>>` are permitted. A recursive call that grows an argument from `T` to `Box<T>` is invalid, even through an ordinary helper. Different literal values of a single inferred type share the same application. Distinct named refinements consume distinct slots even when their widths match.

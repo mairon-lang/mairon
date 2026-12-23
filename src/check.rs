@@ -765,10 +765,84 @@ struct Binding<'a> {
 
 #[derive(Clone, Default)]
 struct Facts {
+    // Diagnostic provenance only. These sets never enter the solver query.
+    calls: CallDependencies,
     // A satisfying model may describe an overapproximation of a loop state.
     inductive: bool,
     declarations: Vec<String>,
     assertions: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct CallDependencies {
+    // Generated scalar symbols, including derived expressions and join versions.
+    terms: HashSet<String>,
+    elements: HashMap<usize, HashSet<usize>>,
+    path: bool,
+    // Did an inner exit restrict the paths that can reach this continuation?
+    partial: bool,
+}
+
+enum Obligation<'a> {
+    Arithmetic,
+    Negation,
+    Refinement(&'a str),
+    Index {
+        array: Token<'a>,
+        owner: usize,
+        length: u128,
+    },
+}
+
+impl CallDependencies {
+    fn depends(&self, operands: &[&str]) -> bool {
+        operands.iter().any(|term| self.terms.contains(*term))
+    }
+
+    fn derive(&mut self, result: &str, operands: &[&str]) {
+        if self.depends(operands) {
+            self.terms.insert(result.to_owned());
+        }
+    }
+
+    fn check_model(
+        &self,
+        site: Token<'_>,
+        operands: &[&str],
+        obligation: Obligation<'_>,
+    ) -> Result<(), Diagnostic> {
+        if !self.path && !self.depends(operands) {
+            return Ok(());
+        }
+        let mut details = serde_json::json!({
+            "abstraction":"call-contract",
+            "path_dependent":self.path
+        });
+        // Only the rendered message goes through source-name reconstruction.
+        // Keep internal symbols and unconfirmed model values out of the evidence.
+        let (kind, requirement) = match obligation {
+            Obligation::Arithmetic => ("arithmetic", "arithmetic safety".to_owned()),
+            Obligation::Negation => ("negation", "safe negation".to_owned()),
+            Obligation::Refinement(name) => ("refinement", format!("refinement '{name}'")),
+            Obligation::Index {
+                array,
+                owner,
+                length,
+            } => {
+                details["owner"] = owner.into();
+                details["access"] = array.offset.into();
+                details["length"] = length.to_string().into();
+                (
+                    "index",
+                    format!("safe access to '{}' of length {length}", array.text),
+                )
+            }
+        };
+        details["obligation"] = kind.into();
+        let reason =
+            format!("cannot establish {requirement} from call contracts (reachability unknown)");
+        Err(site.property("F1105", "bounds", reason).evidence(details))
+    }
 }
 
 impl Facts {
@@ -821,8 +895,6 @@ impl std::fmt::Display for Facts {
 
 #[derive(Clone, Default)]
 struct State<'a> {
-    // Calls supply postconditions, not necessarily every reachable result.
-    abstract_call: bool,
     budget: std::rc::Rc<crate::budget::Verification>,
     locals: HashMap<usize, Binding<'a>>,
     // Owner binding offsets borrowed by calls whose arguments are still being evaluated.
@@ -1058,6 +1130,11 @@ impl<'a> State<'a> {
                 let n = model[0];
                 let reason = failure(expected_family, Some(domain), n)
                     .ok_or_else(|| t.error("Z3 returned an inconsistent counterexample"))?;
+                self.facts.calls.check_model(
+                    t,
+                    &[term],
+                    Obligation::Refinement(domain.name.text),
+                )?;
                 Ok(Some(if self.facts.inductive {
                     format!("cannot establish the contract under the loop invariant ({reason}, reachability unknown)")
                 } else if t.kind == "number" {
@@ -1417,6 +1494,11 @@ impl<'a> Checker<'a, '_> {
                                 }
                             };
                             let joined = format!("j{}", join.version);
+                            if edge.facts.calls.path {
+                                edge.facts.calls.terms.insert(joined.clone());
+                            } else {
+                                edge.facts.calls.derive(&joined, &[term]);
+                            }
                             edge.facts.assume(format!("(= {joined} {term})"));
                             *term = joined;
                             binding.version = join.version;
@@ -1425,7 +1507,10 @@ impl<'a> Checker<'a, '_> {
                     let [yes, no] = edges;
                     state = match (yes, no) {
                         (None, None) => return Ok(None),
-                        (Some(state), None) | (None, Some(state)) => state,
+                        (Some(mut edge), None) | (None, Some(mut edge)) => {
+                            edge.facts.calls.partial = true;
+                            edge
+                        }
                         (Some(mut first), Some(second)) => {
                             if first.loans != second.loans
                                 || first.locals.iter().any(|(id, binding)| {
@@ -1438,7 +1523,14 @@ impl<'a> Checker<'a, '_> {
                                     "incompatible ownership or binding state at conditional join",
                                 ));
                             }
-                            first.abstract_call |= second.abstract_call;
+                            let calls = &mut first.facts.calls;
+                            calls.terms.extend(second.facts.calls.terms.iter().cloned());
+                            // Both arms rejoin. A guard no longer restricts reachability
+                            // unless a nested exit filtered one of the incoming paths.
+                            calls.partial |= second.facts.calls.partial;
+                            calls.path = state.facts.calls.path
+                                || (calls.partial && (calls.path || second.facts.calls.path));
+                            calls.partial |= state.facts.calls.partial;
                             first.facts.join(second.facts, *site)?;
                             first
                         }
@@ -1531,6 +1623,7 @@ help: return a value satisfying the declared result type '{result}'"
         branch: &End<'a>,
         mut state: State<'a>,
     ) -> Result<[Option<State<'a>>; 2], Diagnostic> {
+        state.facts.calls.partial = false;
         let (guard, yes, no) = match branch {
             End::Open {
                 site,
@@ -1571,6 +1664,7 @@ help: return a value satisfying the declared result type '{result}'"
                 let Value::Num(_, term) = state.take(*local)? else {
                     return Err(local.site.error("guard requires a whole number"));
                 };
+                state.facts.calls.path |= state.facts.calls.depends(&[&term]);
                 (
                     format!("({} {term} {})", comparison.smt(), solver::smt_int(*bound)),
                     yes,
@@ -1579,6 +1673,7 @@ help: return a value satisfying the declared result type '{result}'"
             }
             _ => return Err(function.name.error("expected a conditional branch")),
         };
+        state.facts.calls.path |= state.facts.calls.depends(&[&guard]);
         let mut then_state = state.clone();
         then_state.facts.assume(guard.clone());
         state.facts.assume(format!("(not {guard})"));
@@ -1645,6 +1740,15 @@ help: return a value satisfying the declared result type '{result}'"
                     let (Value::Num(_, term) | Value::Bool(term)) = value else {
                         return Err(start.error("expected public scalar"));
                     };
+                    if state.facts.calls.depends(&[&term]) {
+                        state
+                            .facts
+                            .calls
+                            .elements
+                            .entry(site.offset)
+                            .or_default()
+                            .insert(i);
+                    }
                     state
                         .facts
                         .assume(format!("(= (arr{} {i}) {term})", site.offset));
@@ -1678,16 +1782,21 @@ help: return a value satisfying the declared result type '{result}'"
                     } else {
                         format!("array index {n} outside length {}", shape.count)
                     };
-                    let (code, message) = if state.abstract_call {
-                        ("F1105",format!("cannot establish safe access to '{}' from call contracts ({reason})", site.text))
-                    } else {
-                        (
+                    state.facts.calls.check_model(
+                        at,
+                        &[i],
+                        Obligation::Index {
+                            array: site,
+                            owner: read.owner.version,
+                            length: shape.count,
+                        },
+                    )?;
+                    return Err(at
+                        .property(
                             "F1102",
+                            "bounds",
                             format!("invalid access to '{}' ({reason})", site.text),
                         )
-                    };
-                    return Err(at
-                        .property(code, "bounds", message)
                         .evidence(serde_json::json!({
                             "owner":read.owner.version,"access":site.offset,
                             "index":n.to_string(),"length":shape.count.to_string()
@@ -1697,6 +1806,15 @@ help: return a value satisfying the declared result type '{result}'"
                 let (Value::Bool(v) | Value::Num(_, v)) = &result else {
                     return Err(site.error("invalid element"));
                 };
+                let calls = &mut state.facts.calls;
+                if calls.depends(&[i])
+                    || calls.elements.get(&id).is_some_and(|slots| {
+                        i.parse::<usize>()
+                            .map_or(true, |index| slots.contains(&index))
+                    })
+                {
+                    calls.terms.insert(v.clone());
+                }
                 state.facts.assume(format!("(= {v} (arr{id} {i}))"));
                 Ok(result)
             }
@@ -1727,6 +1845,10 @@ help: return a value satisfying the declared result type '{result}'"
                     .map_err(|e| site.property("F1103", "solver", e))?
                 {
                     let a = values[0];
+                    state
+                        .facts
+                        .calls
+                        .check_model(site, &[term], Obligation::Negation)?;
                     if state.facts.inductive {
                         return Err(site.property(
                             "F1105",
@@ -1742,6 +1864,7 @@ help: return a value satisfying the declared result type '{result}'"
                 }
                 let var = format!("v{}", site.offset);
                 state.facts.declare(&var, "Int");
+                state.facts.calls.derive(&var, &[term]);
                 state.facts.assume(format!("(= {var} {neg_term})"));
                 Ok(Value::Num(native::NumFamily::Integer, var))
             }
@@ -1853,8 +1976,10 @@ help: use a callee whose effects fit the caller's contract",
                     }
                 }
                 let inferred = self.inferred_returns.get(&callee.name.offset).copied();
-                state.abstract_call = true;
                 let result = state.fresh(site, callee.result, inferred);
+                if let Value::Num(_, symbol) | Value::Bool(symbol) = &result {
+                    state.facts.calls.terms.insert(symbol.clone());
+                }
                 // Containment was proved above without using the result.
                 // Keep each input product paired with its own postcondition.
                 if let (Value::Num(_, symbol), Some(summaries)) =
@@ -1880,6 +2005,7 @@ help: use a callee whose effects fit the caller's contract",
                 let cmp = comparison.smt();
                 let var = format!("v{}", site.offset);
                 state.facts.declare(&var, "Bool");
+                state.facts.calls.derive(&var, &[a, b]);
                 state.facts.assume(format!("(= {var} ({cmp} {a} {b}))"));
                 Ok(Value::Bool(var))
             }
@@ -1945,6 +2071,10 @@ help: use a callee whose effects fit the caller's contract",
                 if let Some(values) = solver::model(&state.budget, &query, &["a", "b"])
                     .map_err(|e| site.property("F1103", "solver", e))?
                 {
+                    state
+                        .facts
+                        .calls
+                        .check_model(site, &[a, b], Obligation::Arithmetic)?;
                     let (a, b) = (values[0], values[1]);
                     let reason = match operation {
                         Divide | Remainder if b == 0 => Some("divisor is zero".into()),
@@ -1984,6 +2114,7 @@ help: use a callee whose effects fit the caller's contract",
                 }
                 let var = format!("v{}", site.offset);
                 state.facts.declare(&var, "Int");
+                state.facts.calls.derive(&var, &[a, b]);
                 state.facts.assume(format!("(= {var} {term})"));
                 Ok(Value::Num(fa, var))
             }
