@@ -232,7 +232,11 @@ pub fn model(
     assertions: &str,
     names: &[&str],
 ) -> Result<Option<Vec<i128>>, String> {
-    let logic = if assertions.contains("(Array Int ") {
+    // Z3 4.8.12 (Ubuntu 24.04) only exposes the constant-array extension
+    // used by dependency tags outside the restricted array logic.
+    let logic = if assertions.contains("(as const (Array Int Bool))") {
+        "ALL"
+    } else if assertions.contains("(Array Int ") {
         "QF_AUFNIA"
     } else {
         "QF_NIA"
