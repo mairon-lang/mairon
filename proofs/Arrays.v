@@ -135,3 +135,139 @@ Proof.
   rewrite Z.leb_gt, Z.ltb_ge. lia.
 Qed.
 End Symbolic.
+
+(* Mathematical versions share immutable values. No storage layout or
+   extraction of assignments from source is assumed here. *)
+Section Updates.
+Variable A : Type.
+Variable P : A -> Prop.
+
+Fixpoint replace_at (xs : list A) (p : nat) (v : A) :=
+  match xs, p with
+  | [], _ => []
+  | _ :: tail, O => v :: tail
+  | x :: tail, S k => x :: replace_at tail k v
+  end.
+
+Definition update (xs : list A) (i : Z) (v : A) :=
+  if admits (length xs) i i then Some (replace_at xs (Z.to_nat i) v) else None.
+
+Lemma update_domain : forall xs i v,
+  (exists ys, update xs i v = Some ys) <-> 0 <= i < Z.of_nat (length xs).
+Proof.
+  intros. unfold update, admits.
+  destruct (0 <=? i) eqn:L, (i <? Z.of_nat (length xs)) eqn:H;
+    simpl; try apply Z.leb_le in L; try apply Z.leb_gt in L;
+    try apply Z.ltb_lt in H; try apply Z.ltb_ge in H.
+  - split; [intros; lia|intros; eexists; reflexivity].
+  - split; [intros [ys E]; discriminate|lia].
+  - split; [intros [ys E]; discriminate|lia].
+  - split; [intros [ys E]; discriminate|lia].
+Qed.
+
+Lemma invalid_update : forall xs i v,
+  i < 0 \/ Z.of_nat (length xs) <= i -> update xs i v = None.
+Proof.
+  intros xs i v H. destruct (update xs i v) as [ys|] eqn:E; auto.
+  assert (K : 0 <= i < Z.of_nat (length xs)).
+  { apply (proj1 (update_domain xs i v)). now exists ys. } lia.
+Qed.
+
+Lemma empty_update : forall i v, update [] i v = None.
+Proof. intros. apply invalid_update. simpl. lia. Qed.
+
+Lemma replace_length : forall xs p v, length (replace_at xs p v) = length xs.
+Proof.
+  induction xs; intros [|p] v; simpl; auto.
+Qed.
+
+Lemma replace_predicate : forall xs p v, Forall P xs -> P v ->
+  Forall P (replace_at xs p v).
+Proof.
+  intros xs p v F H. revert p. induction F; intros [|p]; simpl; constructor; auto.
+Qed.
+
+Lemma update_preserves : forall xs i v ys,
+  Forall P xs -> P v -> update xs i v = Some ys ->
+  length ys = length xs /\ Forall P ys.
+Proof.
+  intros xs i v ys F H E. unfold update in E.
+  destruct (admits (length xs) i i); inversion E; subst.
+  split; [apply replace_length|now apply replace_predicate].
+Qed.
+
+Lemma at_position : forall xs p v, (p < length xs)%nat ->
+  nth_error (replace_at xs p v) p = Some v.
+Proof.
+  induction xs; intros [|p] v H; simpl in *; try lia; try reflexivity.
+  apply IHxs. lia.
+Qed.
+
+Lemma off_position : forall xs p q v, p <> q ->
+  nth_error (replace_at xs p v) q = nth_error xs q.
+Proof.
+  induction xs; intros [|p] [|q] v H; simpl; try reflexivity; try congruence.
+  apply IHxs. congruence.
+Qed.
+
+Lemma read_update : forall xs i v ys j, update xs i v = Some ys ->
+  read_at A ys j = if Z.eq_dec j i then Some v else read_at A xs j.
+Proof.
+  intros xs i v ys j E.
+  assert (B : 0 <= i < Z.of_nat (length xs)).
+  { apply (proj1 (update_domain xs i v)). now exists ys. }
+  unfold update in E. destruct (admits (length xs) i i); inversion E; subst.
+  unfold read_at. destruct (Z.eq_dec j i) as [->|N].
+  - destruct (i <? 0) eqn:L; [apply Z.ltb_lt in L; lia|].
+    apply at_position. lia.
+  - destruct (j <? 0) eqn:L; auto. apply Z.ltb_ge in L.
+    apply off_position. lia.
+Qed.
+
+Lemma latest : forall xs i v ys j w zs k,
+  update xs i v = Some ys -> update ys j w = Some zs -> i = j -> k = i ->
+  read_at A zs k = Some w /\ read_at A ys k = Some v.
+Proof.
+  intros xs i v ys j w zs k E F H K. subst j k.
+  rewrite (read_update _ _ _ _ i F), (read_update _ _ _ _ i E).
+  destruct (Z.eq_dec i i); [auto|contradiction].
+Qed.
+
+Lemma independent_updates : forall xs i v ys j w zs k,
+  update xs i v = Some ys -> update ys j w = Some zs -> i <> j -> k = i ->
+  read_at A zs k = Some v /\ read_at A zs j = Some w.
+Proof.
+  intros xs i v ys j w zs k E F N K. subst k.
+  rewrite (read_update _ _ _ _ i F), (read_update _ _ _ _ j F).
+  destruct (Z.eq_dec i j); [contradiction|].
+  rewrite (read_update _ _ _ _ i E).
+  destruct (Z.eq_dec i i), (Z.eq_dec j j); auto; congruence.
+Qed.
+
+Definition commit (xs : list A) (i : Z) (v : A) :=
+  option_map (fun ys => (xs, ys)) (update xs i v).
+
+Lemma captured_value : forall xs i v old current,
+  commit xs i v = Some (old, current) ->
+  old = xs /\ read_at A current i = Some v.
+Proof.
+  intros xs i v old current H. unfold commit in H.
+  destruct (update xs i v) as [ys|] eqn:E; inversion H; subst.
+  split; auto. rewrite (read_update _ _ _ _ i E).
+  destruct (Z.eq_dec i i); auto; congruence.
+Qed.
+
+(* Select a whole frame, including the index, on one continuing edge. *)
+Definition observe (frame : option (list A * Z)) :=
+  match frame with Some (xs,i) => read_at A xs i | None => None end.
+
+Lemma joined_read : forall (flag : bool) xs i v ys zs j w ts,
+  update xs i v = Some ys -> update zs j w = Some ts ->
+  observe (if flag then Some (ys,i) else Some (ts,j)) =
+  Some (if flag then v else w).
+Proof.
+  intros flag xs i v ys zs j w ts E F. destruct flag; unfold observe.
+  - rewrite (read_update _ _ _ _ i E). destruct (Z.eq_dec i i); congruence.
+  - rewrite (read_update _ _ _ _ j F). destruct (Z.eq_dec j j); congruence.
+Qed.
+End Updates.

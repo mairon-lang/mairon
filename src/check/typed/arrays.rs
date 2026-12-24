@@ -1,4 +1,4 @@
-//! Immutable collections and selection obligations in resolved source IR.
+//! Persistent collection values, selections and updates in resolved source IR.
 use super::*;
 use crate::parser::arrays::Access;
 use native::NumFamily;
@@ -51,6 +51,13 @@ pub(crate) struct Selection<'a> {
     pub required: (i128, u128),
 }
 
+pub(crate) struct Update<'a> {
+    pub set: Token<'a>,
+    pub position: Selection<'a>,
+    pub start: Token<'a>,
+    pub value: Term<'a>,
+}
+
 impl<'a> Module<'a> {
     pub(in crate::check) fn array_type(
         &self,
@@ -73,6 +80,77 @@ impl<'a> Module<'a> {
 }
 
 impl<'a> Resolver<'a, '_> {
+    // Charge inherited contracts after resolving the target, including
+    // mutable copies initialized directly from array parameters.
+    pub(super) fn charge_assignment(
+        &self,
+        site: Token<'_>,
+        ty: Type<'_>,
+        value: &Term<'_>,
+    ) -> Result<(), Diagnostic> {
+        let (contract, count) = match (ty, &value.kind) {
+            (Type::Array(shape), TermKind::Array(items)) => (shape.element.ty(), items.len()),
+            (Type::Array(shape), TermKind::Update(_)) => (shape.element.ty(), 1),
+            _ => (ty, 1),
+        };
+        let Type::Num(_, Some(domain)) = contract else {
+            return Ok(());
+        };
+        let remaining = count
+            .checked_mul(domain.conditions.len())
+            .and_then(|n| self.update_work.get().checked_sub(n))
+            .ok_or_else(|| {
+                site.property(
+                    "F1502",
+                    "resource-limit",
+                    "assignment predicate budget exhausted",
+                )
+            })?;
+        self.update_work.set(remaining);
+        Ok(())
+    }
+
+    pub(super) fn assignment(
+        &self,
+        module: usize,
+        target: Local<'a>,
+        source: &Expression<'a>,
+        scope: &Scope<'a>,
+    ) -> Result<Term<'a>, Diagnostic> {
+        let site = target.site;
+        let ty = target.declaration.ty;
+        if let Some(s) = self.modules[module].arrays {
+            if let Some(access) = s.accesses.get(&site.offset) {
+                let selected = self.access(module, site, access, scope)?;
+                let TermKind::Select(position) = selected.kind else {
+                    return Err(site.error("expected indexed assignment"));
+                };
+                if s.literals.contains_key(&source.site().offset) {
+                    return Err(source.site().error("replacement requires a public scalar"));
+                }
+                let value = self.expr(module, source, scope, selected.ty.num_family())?;
+                Self::binding_value(value.site, &value, selected.ty)?;
+                let &(set, start) = s
+                    .assignments
+                    .get(&site.offset)
+                    .ok_or_else(|| site.error("missing assignment source"))?;
+                return Ok(Term {
+                    site,
+                    ty,
+                    kind: TermKind::Update(Box::new(Update {
+                        set,
+                        position: *position,
+                        start,
+                        value,
+                    })),
+                });
+            }
+            if let Some(items) = s.literals.get(&source.site().offset) {
+                return self.construction(module, source.site(), items, Some(ty), None, scope);
+            }
+        }
+        self.expr(module, source, scope, ty.num_family())
+    }
     pub(super) fn construction(
         &self,
         module: usize,
@@ -133,7 +211,7 @@ impl<'a> Resolver<'a, '_> {
     ) -> Result<Term<'a>, Diagnostic> {
         let owner = Self::local(t, scope)?;
         let Type::Array(shape) = owner.declaration.ty else {
-            return Err(t.error("expected an immutable array"));
+            return Err(t.error("expected an array"));
         };
         let (ty, kind) = match access {
             Access::Length(field) => {

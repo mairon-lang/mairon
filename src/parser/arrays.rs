@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
 pub(crate) struct Syntax<'a> {
+    pub assignments: BTreeMap<usize, (Token<'a>, Token<'a>)>,
     pub annotations: BTreeMap<usize, (Token<'a>, Token<'a>)>,
     pub literals: BTreeMap<usize, Vec<(Token<'a>, Expression<'a>)>>,
     pub accesses: BTreeMap<usize, Access<'a>>,
@@ -116,8 +117,6 @@ pub(crate) fn parse<'a>(tokens: &[Token<'a>], end: usize) -> Result<Program<'a>,
             && matches!(
                 t.text,
                 "while"
-                    | "start"
-                    | "set"
                     | "lend"
                     | "show"
                     | "shadow"
@@ -129,7 +128,7 @@ pub(crate) fn parse<'a>(tokens: &[Token<'a>], end: usize) -> Result<Program<'a>,
             )
         {
             return Err(
-                t.error("array modules require immutable public locals and pure local functions")
+                t.error("array modules require public scalar elements and pure local functions")
             );
         }
     }
@@ -256,6 +255,17 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
                         .checked_add(1)
                         .and_then(|v| v.checked_add(n))
                         .ok_or_else(|| exhausted(*name))?;
+                }
+                Statement::Set { name, value } => {
+                    let n = s.literals.get(&value.site().offset).map_or(0, Vec::len);
+                    let work = n.checked_add(1).ok_or_else(|| exhausted(*name))?;
+                    budget = budget
+                        .checked_sub(work.checked_mul(4).ok_or_else(|| exhausted(*name))?)
+                        .ok_or_else(|| exhausted(*name))?;
+                    relations = relations
+                        .checked_sub(work)
+                        .ok_or_else(|| exhausted(*name))?;
+                    scope = scope.checked_add(work).ok_or_else(|| exhausted(*name))?;
                 }
                 Statement::Branch { site, branch } => {
                     fork(&mut scope, &mut relations, *site)?;

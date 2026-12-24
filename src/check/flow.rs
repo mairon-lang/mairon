@@ -62,6 +62,10 @@ impl Analysis<'_, '_> {
                 .fold(Origins::default(), |acc, (_, t)| acc.join(self.expr(t))),
             TermKind::Length(..) => Origins::default(),
             TermKind::Select(r) => self.local(r.owner).join(self.expr(&r.index)),
+            TermKind::Update(w) => self
+                .local(w.position.owner)
+                .join(self.expr(&w.position.index))
+                .join(self.expr(&w.value)),
             TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Unit => Origins::default(),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => self.expr(arg),
             TermKind::Read(local) | TermKind::Borrow(local, _) => self.local(*local),

@@ -490,8 +490,14 @@ impl<'a> Parser<'a, '_> {
                     value: self.initializer()?,
                     mutable,
                 });
-            } else if self.take_if("set") {
+            } else if let Some(set) = self
+                .tokens
+                .next_if(|t| t.text == "set" && t.kind == "keyword")
+            {
                 let name = self.name()?;
+                if self.accesses.is_some() && self.tokens.peek().is_some_and(|t| t.text == "[") {
+                    self.array_access(name, 0)?;
+                }
                 let mut fields = vec![];
                 while self.structural && self.take_if(".") {
                     fields.push(self.name()?);
@@ -501,9 +507,17 @@ impl<'a> Parser<'a, '_> {
                     statements.push(Statement::FieldSet(name, fields, self.expression(0, 0)?));
                     continue;
                 }
+                if let Some(s) = &mut self.accesses {
+                    let start = self
+                        .tokens
+                        .peek()
+                        .copied()
+                        .ok_or_else(|| name.error("missing replacement"))?;
+                    s.assignments.insert(name.offset, (set, start));
+                }
                 statements.push(Statement::Set {
                     name,
-                    value: self.expression(0, 0)?,
+                    value: self.initializer()?,
                 });
             } else if let Some(disk) = self.tokens.next_if(|t| t.text == "Disk") {
                 self.symbol(".")?;

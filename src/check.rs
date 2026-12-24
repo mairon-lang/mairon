@@ -246,6 +246,7 @@ fn verify<'a>(
     let mut numeric = crate::council::semantic::numeric::check(&typed)?;
     let budget = std::rc::Rc::new(crate::budget::Verification::default());
     let checker = Checker {
+        fork_bytes: std::cell::Cell::new(32 * crate::budget::SOURCE_BYTES),
         inputs: &numeric.inputs,
         summaries: &numeric.summaries,
         typed: &typed,
@@ -777,7 +778,7 @@ struct Facts {
 struct CallDependencies {
     // Generated scalar symbols, including derived expressions and join versions.
     terms: HashSet<String>,
-    elements: HashMap<usize, HashSet<usize>>,
+    arrays: HashSet<usize>,
     path: bool,
     // Did an inner exit restrict the paths that can reach this continuation?
     partial: bool,
@@ -795,6 +796,13 @@ enum Obligation<'a> {
 }
 
 impl CallDependencies {
+    fn tags(&self, id: usize) -> String {
+        if self.arrays.contains(&id) {
+            format!("dep{id}")
+        } else {
+            "((as const (Array Int Bool)) false)".to_owned()
+        }
+    }
     fn depends(&self, operands: &[&str]) -> bool {
         operands.iter().any(|term| self.terms.contains(*term))
     }
@@ -846,6 +854,20 @@ impl CallDependencies {
 }
 
 impl Facts {
+    fn array(&mut self, shape: typed::arrays::Shape<'_>, id: usize) {
+        let sort = if matches!(shape.element, typed::arrays::Element::Boolean) {
+            "Bool"
+        } else {
+            "Int"
+        };
+        self.declare(&format!("arr{id}"), &format!("(Array Int {sort})"));
+    }
+
+    fn tags(&mut self, id: usize, expression: String) {
+        self.calls.arrays.insert(id);
+        self.declare(&format!("dep{id}"), "(Array Int Bool)");
+        self.assume(format!("(= dep{id} {expression})"));
+    }
     fn is_empty(&self) -> bool {
         self.declarations.is_empty() && self.assertions.is_empty()
     }
@@ -912,14 +934,7 @@ impl<'a> State<'a> {
     ) -> Value<'a> {
         match ty {
             Type::Array(shape) => {
-                let sort = if matches!(shape.element, typed::arrays::Element::Boolean) {
-                    "Bool"
-                } else {
-                    "Int"
-                };
-                self.facts
-                    .declarations
-                    .push(format!("(declare-fun arr{} (Int) {sort})", site.offset));
+                self.facts.array(shape, site.offset);
                 Value::Array(shape, site.offset)
             }
             Type::Unit => Value::Unit,
@@ -1306,6 +1321,7 @@ fn domain_formula(
 }
 
 struct Checker<'a, 'r> {
+    fork_bytes: std::cell::Cell<usize>,
     summaries: &'r HashMap<usize, crate::council::semantic::numeric::Returns>,
     inputs: &'r crate::council::semantic::numeric::Inputs,
     typed: &'r typed::TypedProject<'a>,
@@ -1352,6 +1368,18 @@ impl<'a> Checker<'a, '_> {
                         value.site,
                         &evaluated,
                     )?;
+                    let mut evaluated = evaluated;
+                    if let Value::Array(shape, id) = &mut evaluated {
+                        if state.facts.calls.path && !matches!(value.kind, TermKind::Update(_)) {
+                            let next = target.site.offset;
+                            state.facts.array(*shape, next);
+                            state.facts.assume(format!("(= arr{next} arr{id})"));
+                            state
+                                .facts
+                                .tags(next, "((as const (Array Int Bool)) true)".to_owned());
+                            *id = next;
+                        }
+                    }
                     state.replace(*target, evaluated)?;
                 }
                 Instruction::Loop {
@@ -1486,6 +1514,18 @@ impl<'a> Checker<'a, '_> {
                                     site.error("joined binding disagrees with the incoming value")
                                 );
                             }
+                            if let Value::Array(_, id) = &mut binding.value {
+                                let out = join.version;
+                                let tags = edge.facts.calls.tags(*id);
+                                edge.facts.assume(format!("(= arr{out} arr{id})"));
+                                edge.facts.assume(format!("(= dep{out} {tags})"));
+                                if edge.facts.calls.arrays.contains(id) {
+                                    edge.facts.calls.arrays.insert(out);
+                                }
+                                *id = out;
+                                binding.version = out;
+                                continue;
+                            }
                             let term = match &mut binding.value {
                                 Value::Bool(term) | Value::Num(_, term) => term,
                                 _ => {
@@ -1525,6 +1565,9 @@ impl<'a> Checker<'a, '_> {
                             }
                             let calls = &mut first.facts.calls;
                             calls.terms.extend(second.facts.calls.terms.iter().cloned());
+                            calls
+                                .arrays
+                                .extend(second.facts.calls.arrays.iter().copied());
                             // Both arms rejoin. A guard no longer restricts reachability
                             // unless a nested exit filtered one of the incoming paths.
                             calls.partial |= second.facts.calls.partial;
@@ -1537,6 +1580,13 @@ impl<'a> Checker<'a, '_> {
                     };
                     for join in joins {
                         let sort = match state.locals[&join.binding].value {
+                            Value::Array(shape, _) => {
+                                state.facts.array(shape, join.version);
+                                state
+                                    .facts
+                                    .declare(&format!("dep{}", join.version), "(Array Int Bool)");
+                                continue;
+                            }
                             Value::Bool(_) => "Bool",
                             _ => "Int",
                         };
@@ -1623,6 +1673,23 @@ help: return a value satisfying the declared result type '{result}'"
         branch: &End<'a>,
         mut state: State<'a>,
     ) -> Result<[Option<State<'a>>; 2], Diagnostic> {
+        if self.typed.array_source {
+            // Count retained equations, including previously joined arms.
+            let remaining = state
+                .facts
+                .declarations
+                .iter()
+                .chain(&state.facts.assertions)
+                .try_fold(self.fork_bytes.get(), |left, e| left.checked_sub(e.len()))
+                .ok_or_else(|| {
+                    function.name.property(
+                        "F1502",
+                        "resource-limit",
+                        "array branch equation budget exhausted",
+                    )
+                })?;
+            self.fork_bytes.set(remaining);
+        }
         state.facts.calls.partial = false;
         let (guard, yes, no) = match branch {
             End::Open {
@@ -1728,6 +1795,7 @@ help: return a value satisfying the declared result type '{result}'"
                     return Err(site.error("invalid collection type"));
                 };
                 let array = state.fresh(site, expr.ty, None);
+                let mut tags = Vec::new();
                 for (i, (start, item)) in items.iter().enumerate() {
                     let value = self.eval(function, item, state)?;
                     if let Some(reason) = state.violation(&value, shape.element.ty(), item.site)? {
@@ -1740,18 +1808,20 @@ help: return a value satisfying the declared result type '{result}'"
                     let (Value::Num(_, term) | Value::Bool(term)) = value else {
                         return Err(start.error("expected public scalar"));
                     };
-                    if state.facts.calls.depends(&[&term]) {
-                        state
-                            .facts
-                            .calls
-                            .elements
-                            .entry(site.offset)
-                            .or_default()
-                            .insert(i);
-                    }
+                    tags.push(state.facts.calls.depends(&[&term]));
                     state
                         .facts
-                        .assume(format!("(= (arr{} {i}) {term})", site.offset));
+                        .assume(format!("(= (select arr{} {i}) {term})", site.offset));
+                }
+                if tags.contains(&true) {
+                    let id = site.offset;
+                    state.facts.declare(&format!("dep{id}"), "(Array Int Bool)");
+                    state.facts.calls.arrays.insert(id);
+                    for (i, tag) in tags.into_iter().enumerate() {
+                        state
+                            .facts
+                            .assume(format!("(= (select dep{id} {i}) {tag})"));
+                    }
                 }
                 Ok(array)
             }
@@ -1764,7 +1834,12 @@ help: return a value satisfying the declared result type '{result}'"
                     shape.count.to_string(),
                 ))
             }
-            TermKind::Select(read) => {
+            TermKind::Select(_) | TermKind::Update(_) => {
+                let (read, write) = match &expr.kind {
+                    TermKind::Select(r) => (r.as_ref(), None),
+                    TermKind::Update(w) => (&w.position, Some(w)),
+                    _ => return Err(site.error("invalid collection operation")),
+                };
                 let Value::Array(shape, id) = state.take(read.owner)? else {
                     return Err(site.error("expected array"));
                 };
@@ -1802,20 +1877,54 @@ help: return a value satisfying the declared result type '{result}'"
                             "index":n.to_string(),"length":shape.count.to_string()
                         })));
                 }
+                if let Some(w) = write {
+                    let value = self.eval(function, &w.value, state)?;
+                    if let Some(reason) =
+                        state.violation(&value, shape.element.ty(), w.value.site)?
+                    {
+                        return Err(w.start.property(
+                            "F1104",
+                            "refinement",
+                            format!("replacement violates element contract: {reason}"),
+                        ));
+                    }
+                    let (Value::Bool(v) | Value::Num(_, v)) = value else {
+                        return Err(w.start.error("expected scalar replacement"));
+                    };
+                    let next = site.offset;
+                    let result = state.fresh(site, expr.ty, None);
+                    state
+                        .facts
+                        .assume(format!("(= arr{next} (store arr{id} {i} {v}))"));
+                    let calls = &state.facts.calls;
+                    let tag = calls.path || calls.depends(&[i, &v]);
+                    if tag || calls.arrays.contains(&id) {
+                        let tags = calls.tags(id);
+                        state.facts.tags(next, format!("(store {tags} {i} {tag})"));
+                    }
+                    return Ok(result);
+                }
                 let result = state.fresh(site, expr.ty, None);
                 let (Value::Bool(v) | Value::Num(_, v)) = &result else {
                     return Err(site.error("invalid element"));
                 };
-                let calls = &mut state.facts.calls;
-                if calls.depends(&[i])
-                    || calls.elements.get(&id).is_some_and(|slots| {
-                        i.parse::<usize>()
-                            .map_or(true, |index| slots.contains(&index))
-                    })
-                {
-                    calls.terms.insert(v.clone());
+                let calls = &state.facts.calls;
+                let tagged = if calls.arrays.contains(&id) {
+                    let query = crate::budget::smt(format_args!(
+                        "{}(define-fun position () Int {i})\n(assert (select dep{id} position))",
+                        state.facts
+                    ))
+                    .map_err(|e| at.property("F1502", "resource-limit", e))?;
+                    solver::model(&state.budget, &query, &["position"])
+                        .map_err(|e| at.property("F1103", "solver", e))?
+                        .is_some()
+                } else {
+                    false
+                };
+                if tagged || calls.depends(&[i]) {
+                    state.facts.calls.terms.insert(v.clone());
                 }
-                state.facts.assume(format!("(= {v} (arr{id} {i}))"));
+                state.facts.assume(format!("(= {v} (select arr{id} {i}))"));
                 Ok(result)
             }
             TermKind::Bool(value) => Ok(Value::Bool(value.to_string())),

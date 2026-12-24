@@ -6550,7 +6550,7 @@ fn arrays_reject_invalid_or_unproved_sources() {
         ("bind a:Array<Array<bool,0>,0> to []", "nested arrays"),
         ("bind a:Array<FileHandle,0> to []", "public scalar"),
         ("bind a to [Unseen(1)]", "public scalar"),
-        ("bind a to [1] bind b to a", "whole-array"),
+        ("bind a to [1] bind b to a set b[0] to 2", "immutable"),
         ("bind a to [1] set a to [2]", "immutable"),
         ("bind a to [1 / 0]", "zero"),
         ("bind p:P to 1 bind q:Q to 1 bind a to [p,q]", "identity"),
@@ -6738,8 +6738,12 @@ fn arrays_symbolic_identity_rejections() {
 }
 
 fn rejected_array_json(command: &str, source: &str) -> serde_json::Value {
-    let path =
-        std::env::temp_dir().join(format!("forge-array-{command}-{}.mai", std::process::id()));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "forge-array-{command}-{}-{}.mai",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&path, source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_forge"))
         .args(["--json", command])
@@ -6898,4 +6902,116 @@ fn arrays_branch_work_is_shared_by_all_conditional_forms() {
     let both = format!("{first} {second}");
     forge("parse", &both, None);
     reject(&both.replace("bind k to true", "bind k to [true]"));
+}
+
+#[test]
+fn arrays_mutable_versions_and_paths() {
+    for s in [
+        "function f()->T {start a at [40,2] set a[0] to a[0]+a[1] return a[0]}",
+        "function f()->T {start a at [40,2] set a[a.length-1] to 42 return a[1]}",
+        "function f(i:I)->bool {start a at [false,false,true,true] set a[i] to a[0] return a[i]}",
+        "function f(i:I)->T {start a:Array<P,4> at [1,2,3,4] set a[i] to 42 return a[i+0]}",
+        "function f(b:Array<P,4>,i:I,j:I)->T {start a at b bind k to i set a[k] to 0 set a[i] to 42 return a[k]}",
+        "function f(b:Array<P,4>,i:I,j:I)->T {start a at b set a[i] to 42 if i==j {return a[j]} return 42}",
+        "function f(b:Array<P,4>,i:I)->T {start a at b set a[i] to 42 if i==0 {return a[0]} return 42}",
+        "function f(b:Array<P,4>,i:I)->Z {start a at b bind old to a[0] set a[i] to 42 if i!=0 {return a[0]-old} return 0}",
+        "function f(i:I)->T {start a at [40,40,40,40] set a[i] to a[i]+2 return a[i]}",
+        "function f(s:S)->integer {start a:Array<integer,2> at [-1,0] if s<0 {return 0} if s>=2 {return 0} set a[s] to -2 return a[s]}",
+        "function f(b:Array<P,4>,i:I,j:I)->T {start a at b set a[i] to 42 if i!=j {set a[j] to 9 return a[i]} return 42}",
+        "function f(b:Array<P,4>,i:I,j:I)->T {start a at b if i==j {set a[i] to 42} else {set a[j] to 42} return a[j]}",
+        "function f(b:Array<P,4>,i:I,j:I)->Z {start a at b bind old to a[j] set a[i] to 42 if i==j {return 0} return a[j]-old}",
+        "function f(b:Array<P,4>,i:I,j:I)->Z {start a at b set a[i] to a[j] return a[i]-b[j]}",
+        "function f(i:I,j:I)->P {start a at [1,2,3,4] set a[i] to 42 return a[j]}",
+        "function f(i:I)->T {start a at [2,2,2,2] bind old to a set a[i] to 10 bind mid to a set a[i] to 30 return old[i]+mid[i]+a[i]}",
+        "function f()->T {start a at [2,9] start b at a set b[0] to 40 return a[0]+b[0]}",
+        "function f()->T {start a:Array<P,2> at [1,42] bind b to a set a to [3,4] set a to b set a to a return a[1]}",
+        "function f()->T {start i at 0 start a at [2,40] bind prev to i set a[i] to 2 set i to i+1 return a[i]+a[prev]}",
+        "function f(flag:bool)->T {start a at [42,0] if flag {set a[1] to 30} return a[0]}",
+        "function f(flag:bool)->Pair {start a at [1,2] if flag {set a[0] to 10} else {set a[0] to 20} return a[0]}",
+        "function f(flag:bool)->T {start a at [1,2] start i at 0 if flag {set a[0] to 42} else {set i to 1 set a[1] to 42} return a[i]}",
+        "function f(flag:bool,b:bool)->T {start a at [1] start x at a bind p to a if flag {if b {set a to [41]} else {set a[0] to 41}} else {set a to [41] set x to [8]} return a[0]+p[0]}",
+        "function f(flag:bool)->T {start a at [1] if flag {set a[0] to 2 return 42} else {set a[0] to 42} return a[0]}",
+        "function get(a:Array<P,2>)->P {return a[1]} function f()->P {start a:Array<P,2> at [1,2] bind old to a bind before to get(a) set a[1] to 9 bind after to get(a) return get(old)}",
+        "function pos(x:I)->I {return x} function f(i:I)->P {start a:Array<P,4> at [1,2,3,4] set a[pos(i)] to pos(i) return a[i]}",
+        "function f(a:Array<P,1000000000000>,i:C)->T {start b at a bind snapshot to b set b[i] to 42 return b[i]}",
+    ]{
+        eprintln!("{s}");
+        forge("check",&format!("{ARRAY_TYPES}type T=natural where itself==42 type Pair=natural where itself>=10 && itself<=20 {s}"),None);
+    }
+}
+
+#[test]
+fn arrays_mutation_requires_current_bounds_and_identity() {
+    for (body, reason) in [
+        ("set b[0] to 1", "immutable"),
+        ("bind snap to a set snap[0] to 1", "immutable"),
+        ("set a[-1] to 0", "nonnegative"),
+        ("set a[4] to 0", "outside length"),
+        ("set a[5] to 0", "outside length"),
+        ("set a[x] to 0", "outside length"),
+        (
+            "start empty:Array<P,0> at [] set empty[0] to 0",
+            "outside length",
+        ),
+        ("set a[false] to 0", "public whole number"),
+        ("set a[0] to true", "incompatible"),
+        ("set a[0] to 256", "violates element"),
+        ("set a[0] to 0 - 1", "below zero"),
+        ("set a[0] to a[0]+1", "violates element"),
+        ("set a[4] to 0 / 0", "outside length"),
+        ("set a to [1,2]", "differs"),
+        ("set a to q", "identical length and element identity"),
+        ("set a to [0,0,0,300]", "violates"),
+        (
+            "start k at 0 if k < 4 {set k to 4 set a[k] to 0}",
+            "outside length",
+        ),
+        ("set a[i] to 0 bind z:Z to a[j]", "violates"),
+        (
+            "bind old to a[j] set a[i] to 0 bind z:Z to old-a[j]",
+            "violates",
+        ),
+        ("if flag {set a[i] to 0} bind z:Z to a[i]", "violates"),
+        ("bind p to a set a[i] to 0 bind z:Z to p[i]", "violates"),
+        ("set a[0] to Unseen(1)", "secret value"),
+        ("set a[0] to [1]", "scalar"),
+        ("set a[0] to lend b", "public scalar"),
+        ("start f:Array<FileHandle,0> at []", "public scalar"),
+    ] {
+        eprintln!("{body}");
+        forge("check",&format!("{ARRAY_TYPES} function f(b:Array<P,4>,q:Array<Q,4>,i:I,j:I,x:C,flag:bool)->P {{start a at b {body} return 0}}"),Some(reason));
+    }
+    forge(
+        "build",
+        "function main()->natural {start a at [1] set a[0] to 2 return a[0]}",
+        Some("single-module source checking"),
+    );
+    let source = format!(
+        "function main()->natural {{start a at [1,2] {}return 0}}",
+        "set a to [1,2] ".repeat(5461)
+    );
+    forge("parse", &source, Some("budget exhausted"));
+}
+
+#[test]
+fn arrays_mutation_call_uncertainty_tracks_surviving_values() {
+    for (actions, code) in [
+        ("set a[0] to id(0)", "F1105"),
+        (
+            "set a[0] to id(0) bind p to a set a[0] to 0 set a to p",
+            "F1105",
+        ),
+        ("if flag {set a[0] to id(0)}", "F1105"),
+        ("set a to [id(0),0]", "F1105"),
+        ("start x at 0 set x to id(0) set a[0] to x", "F1105"),
+        ("set a[0] to id(0) set a[0] to 3", "F1102"),
+        ("set a[1] to id(0) set a[0] to 3", "F1102"),
+        ("set a to [id(0),0] set a to [3,0]", "F1102"),
+        ("if flag {set a[0] to id(0)} set a[0] to 3", "F1102"),
+    ] {
+        let source=format!("{ARRAY_TYPES} function id(x:I)->I {{return x}} function f(flag:bool)->bool {{start a:Array<I,2> at [0,0] bind b to [true,false] {actions} return b[a[0]]}}");
+        let d = rejected_array_json("check", &source);
+        assert_eq!(d["code"], code, "{actions} {d}");
+        assert_eq!(d["byte_offset"], source.rfind("a[0]").unwrap());
+    }
 }

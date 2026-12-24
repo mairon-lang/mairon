@@ -62,9 +62,15 @@ fn source_sites(
                         Statement::FieldSet(t, ..) => {
                             return Err(t.error("unresolved field assignment"))
                         }
-                        Statement::Bind { value, .. } | Statement::Set { value, .. } => {
-                            expressions.push(value)
+                        Statement::Set { name, value } => {
+                            expressions.push(value);
+                            if let Some(crate::parser::arrays::Access::Index(_, index)) =
+                                p.arrays.as_ref().and_then(|s| s.accesses.get(&name.offset))
+                            {
+                                expressions.push(index);
+                            }
                         }
+                        Statement::Bind { value, .. } => expressions.push(value),
                         Statement::Close(..) => (),
                         Statement::Branch { branch, .. } => {
                             if let Exit::When { condition, .. } = branch.as_ref() {

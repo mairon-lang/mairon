@@ -196,6 +196,7 @@ pub(crate) enum TermKind<'a> {
     Array(Vec<(Token<'a>, Term<'a>)>),
     Length(Local<'a>, Token<'a>),
     Select(Box<arrays::Selection<'a>>),
+    Update(Box<arrays::Update<'a>>),
     Unit,
     Literal(i128),
     Bool(bool),
@@ -287,6 +288,7 @@ impl<'a> TypedProject<'a> {
             }
         }
         let resolver = Resolver {
+            update_work: Cell::new(crate::budget::GENERIC_WORK),
             modules: &modules,
             indices: &indices,
             contracts: &contracts,
@@ -378,6 +380,10 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
             }
             TermKind::Length(..) => {}
             TermKind::Select(read) => term(&read.index, caller, functions, sites),
+            TermKind::Update(write) => {
+                term(&write.position.index, caller, functions, sites);
+                term(&write.value, caller, functions, sites);
+            }
             TermKind::Compare(_, left, right) | TermKind::Arithmetic(_, left, right) => {
                 term(left, caller, functions, sites);
                 term(right, caller, functions, sites);
@@ -459,6 +465,7 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
 }
 
 struct Resolver<'a, 'r> {
+    update_work: Cell<usize>,
     modules: &'r [Module<'a>],
     indices: &'r HashMap<usize, usize>,
     contracts: &'r [Contract<'a>],
@@ -466,12 +473,13 @@ struct Resolver<'a, 'r> {
 }
 
 impl<'a> Resolver<'a, '_> {
-    fn scalar_versions(scope: &Scope<'_>) -> BTreeMap<usize, usize> {
+    fn mutable_versions(scope: &Scope<'_>) -> BTreeMap<usize, usize> {
         scope
             .values()
             .filter_map(|(binding, version)| {
-                (binding.writable && matches!(binding.ty, Type::Num(..) | Type::Bool))
-                    .then_some((binding.name.offset, *version))
+                (binding.writable
+                    && matches!(binding.ty, Type::Num(..) | Type::Bool | Type::Array(_)))
+                .then_some((binding.name.offset, *version))
             })
             .collect()
     }
@@ -544,10 +552,7 @@ impl<'a> Resolver<'a, '_> {
                         let term = self.expr(
                             function.module, value, &scope, annotated.and_then(Type::num_family),
                         )?;
-                        if matches!(term.ty, Type::Array(_)) {
-                            return Err(term.site.error("whole-array transfer requires a function parameter"));
-                        }
-                        if arrays.is_some() && !matches!(term.ty, Type::Bool | Type::Num(..)) {
+                        if arrays.is_some() && !matches!(term.ty, Type::Bool | Type::Num(..) | Type::Array(_)) {
                             return Err(term.site.error("array modules require public scalar bindings"));
                         }
                         term
@@ -572,12 +577,15 @@ impl<'a> Resolver<'a, '_> {
                             "F1202", "ownership", format!("cannot assign to immutable binding '{}'", name.text),
                         ));
                     }
-                    if !matches!(declaration.ty, Type::Num(..) | Type::Bool) {
+                    if !matches!(declaration.ty, Type::Num(..) | Type::Bool | Type::Array(_)) {
                         return Err(name.property(
                             "F1202", "ownership", format!("unsupported assignment target '{}'; set requires a public whole number or bool", name.text),
                         ));
                     }
-                    let value = self.expr(function.module, value, &scope, declaration.ty.num_family())?;
+                    let value = self.assignment(function.module, target, value, &scope)?;
+                    if self.modules[function.module].arrays.is_some(){
+                        self.charge_assignment(*name,declaration.ty,&value)?;
+                    }
                     Self::binding_value(*name, &value, declaration.ty)?;
                     scope.insert(name.text, (declaration, name.offset));
                     Instruction::Set(target, value)
@@ -601,7 +609,7 @@ impl<'a> Resolver<'a, '_> {
                     let arms = branch.arms().ok_or_else(|| site.error("expected a conditional branch"))?;
                     let mut joins = Vec::new();
                     let mut visible: Vec<_> = scope.values().filter(|(binding, _)| {
-                        binding.writable && matches!(binding.ty, Type::Num(..) | Type::Bool)
+                        binding.writable && matches!(binding.ty, Type::Num(..) | Type::Bool | Type::Array(_))
                     }).collect();
                     visible.sort_unstable_by_key(|(binding, _)| binding.name.offset);
                     for &(declaration, previous) in visible {
@@ -671,7 +679,7 @@ impl<'a> Resolver<'a, '_> {
             Exit::Unreachable(site) => End::Unreachable(*site),
             Exit::Fallthrough(site) => End::Fallthrough {
                 site: *site,
-                versions: Self::scalar_versions(scope),
+                versions: Self::mutable_versions(scope),
             },
             Exit::ReturnUnit(site) => {
                 if !matches!(function.result, Type::Unit) {
@@ -693,7 +701,7 @@ impl<'a> Resolver<'a, '_> {
                 End::Transfer {
                     site: *site,
                     leaves: matches!(exit, Exit::Break { .. }),
-                    versions: Self::scalar_versions(scope),
+                    versions: Self::mutable_versions(scope),
                 }
             }
             Exit::Return(value) | Exit::Shadow(_, value) => {

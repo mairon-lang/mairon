@@ -206,6 +206,29 @@ impl SourceMatch<'_, '_> {
                 (Instruction::Set(target, term), Statement::Set { name, value })
                     if local_matches(*target, *name) =>
                 {
+                    if let Some(s) = self.arrays {
+                        if let Some(access) = s.accesses.get(&name.offset) {
+                            let (
+                                crate::parser::arrays::Access::Index(open, index),
+                                TermKind::Update(w),
+                            ) = (access, &term.kind)
+                            else {
+                                return Err(name.error("missing indexed update"));
+                            };
+                            require(
+                                term.site == *name
+                                    && local_matches(w.position.owner, *name)
+                                    && w.position.open == *open
+                                    && s.assignments.get(&name.offset) == Some(&(w.set, w.start)),
+                                *name,
+                                "array assignment sites differ",
+                            )?;
+                            default_family(&w.position.index)?;
+                            self.term(&w.position.index, index, module, function)?;
+                            self.term(&w.value, value, module, function)?;
+                            continue;
+                        }
+                    }
                     self.term(term, value, module, function)?
                 }
                 (

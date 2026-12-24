@@ -199,3 +199,169 @@ fn numeric_replay_requires_both_bounds_even_without_solver() {
             .is_err());
     }
 }
+
+#[test]
+fn assignments_and_snapshots_replay_even_when_all_values_match() {
+    let source = "type P=natural where itself<=99 type Q=natural where itself<=99
+        function f(flag:bool)->P {
+            start a:Array<P,2> at [7,7]
+            start b:Array<P,2> at [7,7]
+            bind old to a
+            set a[0] to b[0]
+            set a[0] to b[0]
+            set b to old
+            if flag {set a[0] to 7} else {set a[0] to 7}
+            return get(a,old)
+        }
+        function get(a:Array<P,2>,b:Array<P,2>)->P {return a[0]}";
+    for change in 0..25 {
+        mutate(source, |ir| {
+            let body = &mut ir.functions[0].body;
+            let statements = &mut body.statements;
+            let Instruction::Bind(a, _) = statements[0] else {
+                panic!()
+            };
+            let Instruction::Bind(b, _) = statements[1] else {
+                panic!()
+            };
+            let Instruction::Set(first, _) = statements[3] else {
+                panic!()
+            };
+            match change {
+                0 => statements.swap(3, 4),
+                1 => {
+                    statements.remove(3);
+                }
+                2 => {
+                    let Instruction::Bind(decl, _) = &mut statements[0] else {
+                        panic!()
+                    };
+                    decl.writable = false;
+                }
+                3 | 4 => {
+                    let Instruction::Bind(_, term) = &mut statements[2] else {
+                        panic!()
+                    };
+                    let TermKind::Read(local) = &mut term.kind else {
+                        panic!()
+                    };
+                    if change == 3 {
+                        local.version = first.site.offset;
+                    } else {
+                        local.declaration = b;
+                        local.version = b.name.offset;
+                    }
+                }
+                5 => {
+                    let Instruction::Set(_, value) = &mut statements[5] else {
+                        panic!()
+                    };
+                    let TermKind::Read(local) = &mut value.kind else {
+                        panic!()
+                    };
+                    local.declaration = a;
+                    local.version = first.site.offset;
+                }
+                6..=11 => {
+                    let Instruction::Branch { joins, branch, .. } = &mut statements[6] else {
+                        panic!()
+                    };
+                    match change {
+                        6 => joins[0].incoming.swap(0, 1),
+                        7 => joins.clear(),
+                        8 => joins[0].binding = b.name.offset,
+                        9 => joins[0].version += 1,
+                        10 => joins[0].incoming[0] = None,
+                        _ => {
+                            let End::When { yes, no, .. } = branch.as_mut() else {
+                                panic!()
+                            };
+                            std::mem::swap(yes, no);
+                        }
+                    }
+                }
+                12 | 13 => {
+                    let End::Return { value, .. } = &mut body.exit else {
+                        panic!()
+                    };
+                    let TermKind::Call { arguments, .. } = &mut value.kind else {
+                        panic!()
+                    };
+                    if change == 12 {
+                        arguments.swap(0, 1)
+                    } else {
+                        let TermKind::Read(local) = &mut arguments[0].kind else {
+                            panic!()
+                        };
+                        local.version = first.site.offset;
+                    }
+                }
+                _ => {
+                    let Instruction::Set(target, term) = &mut statements[4] else {
+                        panic!()
+                    };
+                    let TermKind::Update(w) = &mut term.kind else {
+                        panic!()
+                    };
+                    match change {
+                        14 => target.declaration = b,
+                        15 => target.version = a.name.offset,
+                        16 => target.site.offset += 1,
+                        17 => w.position.index.kind = TermKind::Literal(1),
+                        18 => w.position.required.1 += 1,
+                        19 => w.position.owner.version = a.name.offset,
+                        20 => {
+                            let TermKind::Select(r) = &mut w.value.kind else {
+                                panic!()
+                            };
+                            r.owner.declaration = a;
+                            r.owner.version = first.site.offset;
+                        }
+                        21 => w.set.offset += 1,
+                        22 => {
+                            let Type::Array(shape) = &mut term.ty else {
+                                panic!()
+                            };
+                            shape.element = crate::check::typed::arrays::Element::Number(
+                                crate::check::native::NumFamily::Natural,
+                                Some(ir.refinements[1].1),
+                            );
+                        }
+                        23 => w.start.offset += 1,
+                        _ => {
+                            // Duplicate the earlier assignment and its incoming identity.
+                            *target = first;
+                            term.site = first.site;
+                            w.position.owner = first;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn replay_rejects_bad_writes_and_stale_selection_without_solver() {
+    for s in [
+        "set a[i] to 7",
+        "set a[0] to 100",
+        "set a[0] to 1 bind z:Z to a[0]",
+        "bind old to a set a[0] to 1 bind z:Z to old[0]",
+        "if flag {set a[0] to 0} bind z:Z to a[0]",
+        "set a[0] to 0 set a[1] to 1 bind z:Z to a[1]",
+    ] {
+        let text=format!("type Z=natural where itself==0 type P=natural where itself<=99 function f(flag:bool,i:P)->P {{start a:Array<P,2> at [7,7] {s} return 0}}");
+        let tokens = lexer::lex(&text).unwrap();
+        let parsed = [arrays::parse(&tokens, text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+        assert!(
+            super::semantic::numeric::check(&ir)
+                .unwrap()
+                .require_complete()
+                .is_err(),
+            "{s}"
+        );
+    }
+}

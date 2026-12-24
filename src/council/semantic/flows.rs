@@ -176,6 +176,11 @@ fn trace(
                 work.extend(items.iter().map(|(_, v)| Dependency::Expression(v)))
             }
             TermKind::Length(..) => (),
+            TermKind::Update(w) => {
+                work.push(Dependency::Local(w.position.owner.version));
+                work.push(Dependency::Expression(&w.position.index));
+                work.push(Dependency::Expression(&w.value));
+            }
             TermKind::Select(r) => {
                 work.push(Dependency::Local(r.owner.version));
                 work.push(Dependency::Expression(&r.index));

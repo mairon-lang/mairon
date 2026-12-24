@@ -232,8 +232,8 @@ pub fn model(
     assertions: &str,
     names: &[&str],
 ) -> Result<Option<Vec<i128>>, String> {
-    let logic = if assertions.contains("(declare-fun arr") {
-        "QF_UFNIA"
+    let logic = if assertions.contains("(Array Int ") {
+        "QF_AUFNIA"
     } else {
         "QF_NIA"
     };

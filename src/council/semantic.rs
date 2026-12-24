@@ -44,6 +44,7 @@ pub(crate) fn replay(
         approvals: &approvals,
         trusted: trusted.iter().map(|t| t.offset).collect(),
         identities: HashSet::new(),
+        next_join: crate::budget::SOURCE_BYTES + crate::budget::MODULES,
         refinements: HashMap::new(),
         resources: HashMap::new(),
         call_cost: 0,
@@ -79,6 +80,7 @@ struct Validator<'a, 'r> {
     approvals: &'r [bool],
     trusted: HashSet<usize>,
     identities: HashSet<usize>,
+    next_join: usize,
     refinements: HashMap<usize, (usize, &'a Refinement<'a>)>,
     resources: HashMap<usize, (usize, Resource<'a>)>,
     call_cost: usize,
@@ -380,17 +382,11 @@ impl<'a> Validator<'a, '_> {
             match instruction {
                 Instruction::Bind(declaration, value) => {
                     let ty = self.term(value, c, &mut frame)?;
-                    if let Type::Array(shape) = ty {
-                        let TermKind::Array(items) = &value.kind else {
-                            return Err(value.site.error("expected array construction"));
-                        };
+                    if let (Type::Array(shape), TermKind::Array(items)) = (ty, &value.kind) {
                         require(
-                            !declaration.writable
-                                && (declaration.annotation.is_some()
-                                    || (!items.is_empty()
-                                        && items
-                                            .iter()
-                                            .all(|(_, v)| same(v.ty, shape.element.ty())))),
+                            declaration.annotation.is_some()
+                                || (!items.is_empty()
+                                    && items.iter().all(|(_, v)| same(v.ty, shape.element.ty()))),
                             value.site,
                             "invalid inferred array identity",
                         )?;
@@ -406,6 +402,14 @@ impl<'a> Validator<'a, '_> {
                     self.bind(&mut frame, *declaration)?;
                 }
                 Instruction::Set(target, value) => {
+                    if let TermKind::Update(w) = &value.kind {
+                        require(
+                            w.position.owner.declaration.name == target.declaration.name
+                                && w.position.owner.version == target.version,
+                            target.site,
+                            "wrong update predecessor",
+                        )?;
+                    }
                     let ty = self.term(value, c, &mut frame)?;
                     let destination = slot(&mut frame, *target)?;
                     let contract = destination.declaration.ty;
@@ -413,7 +417,7 @@ impl<'a> Validator<'a, '_> {
                         destination.declaration.writable
                             && destination.shared == 0
                             && !destination.exclusive
-                            && matches!(contract, Type::Num(..) | Type::Bool)
+                            && matches!(contract, Type::Num(..) | Type::Bool | Type::Array(_))
                             && compatible(ty, contract)
                             && self.identities.insert(target.site.offset),
                         target.site,
@@ -523,15 +527,51 @@ impl<'a> Validator<'a, '_> {
                     joins,
                 } => {
                     let mut edges = self.branch(branch, c, frame.clone())?;
+                    if self.ir.array_source {
+                        let arms = branch
+                            .arms()
+                            .ok_or_else(|| site.error("missing conditional arms"))?;
+                        let mut expected = Vec::new();
+                        for (&id, slot) in &frame.slots {
+                            if !slot.declaration.writable {
+                                continue;
+                            }
+                            let incoming = arms.map(|arm| match &arm.exit {
+                                End::Fallthrough { versions, .. } => versions.get(&id).copied(),
+                                _ => None,
+                            });
+                            if incoming.iter().flatten().any(|v| *v != slot.version) {
+                                expected.push((id, incoming));
+                            }
+                        }
+                        expected.sort_unstable_by_key(|p| p.0);
+                        require(
+                            expected.len() == joins.len(),
+                            *site,
+                            "missing or extra continuation version",
+                        )?;
+                        for (join, (id, incoming)) in joins.iter().zip(expected) {
+                            require(
+                                join.binding == id
+                                    && join.incoming == incoming
+                                    && join.version == self.next_join,
+                                *site,
+                                "incorrect continuation identity",
+                            )?;
+                            self.next_join = self
+                                .next_join
+                                .checked_add(1)
+                                .ok_or_else(|| site.error("version capacity exhausted"))?;
+                        }
+                    }
                     for join in joins {
                         require(
                             self.identities.insert(join.version)
                                 && frame.slots.get(&join.binding).is_some_and(|slot| {
                                     slot.declaration.writable
-                                        && matches!(slot.declaration.ty, Type::Num(..) | Type::Bool)
                                         && match slot.declaration.ty {
                                             Type::Num(family, _) => Some(family) == join.family,
-                                            Type::Bool => join.family.is_none(),
+                                            Type::Bool | Type::Array(_) => join.family.is_none(),
                                             _ => false,
                                         }
                                 }),
@@ -628,7 +668,10 @@ impl<'a> Validator<'a, '_> {
                     .iter()
                     .filter_map(|(&id, slot)| {
                         (slot.declaration.writable
-                            && matches!(slot.declaration.ty, Type::Num(..) | Type::Bool))
+                            && matches!(
+                                slot.declaration.ty,
+                                Type::Num(..) | Type::Bool | Type::Array(_)
+                            ))
                         .then_some((id, slot.version))
                     })
                     .collect();
@@ -801,6 +844,25 @@ impl<'a> Validator<'a, '_> {
                     "unrepresentable length",
                 )?;
                 Type::Num(crate::check::native::NumFamily::Natural, None)
+            }
+            TermKind::Update(w) => {
+                let owner = read(frame, w.position.owner)?;
+                let Type::Array(shape) = owner else {
+                    return Err(term.site.error("expected array owner"));
+                };
+                let index = self.term(&w.position.index, c, frame)?;
+                require(
+                    matches!(index, Type::Num(..)) && w.position.required == (0, shape.count),
+                    w.position.open,
+                    "invalid write interval",
+                )?;
+                let replacement = self.term(&w.value, c, frame)?;
+                require(
+                    compatible(replacement, shape.element.ty()),
+                    w.start,
+                    "wrong element contract",
+                )?;
+                owner
             }
             TermKind::Select(selection) => {
                 let Type::Array(shape) = read(frame, selection.owner)? else {

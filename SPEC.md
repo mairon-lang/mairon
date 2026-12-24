@@ -67,7 +67,7 @@ Use `bind name to expression` for an immutable local and `start name at expressi
 
 `set name to expression` is a statement that evaluates the right-hand expression in the preceding state and then replaces an available mutable local. Each replacement establishes a new logical version. A binding initialized from another public scalar captures its current value. Copies of the same version share applicable guard facts, and a guard continues to describe the version it tested after reassignment. Each branch owns its current versions and path facts. A continuation uses the joined versions of outer mutable bindings. Inferred function return bounds cover the values returned along the applicable branches for the full input contract.
 
-Forge supports direct assignment of public whole numbers and Booleans. Parameters and immutable locals cannot be reassigned. Resource bindings retain their ownership and loan rules, including lending an owned resource from a `start` binding. Resource replacement, mutation through loans, protected or decimal assignment, implicit mutation, compound or chained assignment and uninitialized locals are outside this subset.
+Forge supports direct assignment of public whole numbers and Booleans, and array assignment in the source-only subset below. Parameters and immutable locals cannot be reassigned. Resource bindings retain their ownership and loan rules, including lending an owned resource from a `start` binding. Resource replacement, mutation through loans, protected or decimal assignment, implicit mutation, compound or chained assignment and uninitialized locals are outside this subset.
 
 ```mairon
 type Percentage = natural where itself <= 100
@@ -80,9 +80,9 @@ function main() -> natural {
 }
 ```
 
-#### Immutable fixed-length arrays (source checking only)
+#### Fixed-length arrays (source checking only)
 
-`forge parse` and `forge check` support a single module of whole-number refinements and local, effect-free functions with public scalar returns. Array functions use immutable bindings, ordinary scalar expressions, acyclic local calls, conditionals and early returns. Imports, exports, generic declarations, composites, resources, loans, protected or trusted operations, loops and mutation are unavailable in this module form.
+`forge parse` and `forge check` support a single module of whole-number refinements and local, effect-free functions with public scalar returns. Array functions use immutable and mutable locals, ordinary scalar expressions, acyclic local calls, conditionals and early returns. Imports, exports, generic declarations, composites, resources, loans, protected or trusted operations and loops are unavailable in this module form.
 
 ```mairon
 type Percentage = natural where itself <= 100
@@ -96,7 +96,7 @@ function main() -> natural {
 
 An array initializer is a bracketed, comma-separated list. Its elements are evaluated once each in written order before the binding becomes available. The type consists of the exact count and one element identity. An explicit `Array<T, N>` requires exactly N elements and applies the ordinary scalar binding rules for T to every initializer, including intermediate arithmetic checks and all declared predicates. T must be `natural`, `integer`, `bool` or a named whole-number refinement. Without an annotation each element is typed independently and all identities must match, including the refinement declaration. Numerical membership alone never introduces a refinement. Use an annotation for an empty list or to supply a common context such as `integer` for both positive and negative literals.
 
-The count N is a decimal literal or the inferred initializer count. For a preceding binding or parameter `a`, `a.length` has the exact public `natural` value N. Neither `Array` nor `length` is reserved. The type constructor takes a count as its second argument. Local calls accept an immutable array name with exactly the parameter's length and element identity. Parameter elements must be Boolean or have a finite named whole-number refinement. Primitive numerical array parameters lack element-domain inference. Whole-array copies, returns and nested arrays are unsupported.
+The count N is a decimal literal or the inferred initializer count. For a preceding binding or parameter `a`, `a.length` has the exact public `natural` value N. Neither `Array` nor `length` is reserved. The type constructor takes a count as its second argument. Local calls accept the current value of a mutable array or a captured immutable value with exactly the parameter's length and element identity. Parameter elements must be Boolean or have a finite named whole-number refinement. Primitive numerical array parameters lack element-domain inference. Parameters remain immutable. Array returns, lending, nesting and dynamic storage are unsupported.
 
 ```mairon
 type Pixel = natural where itself <= 255
@@ -107,15 +107,33 @@ function select(values: Array<Pixel, 4>, index: Candidate) -> Pixel {
 }
 ```
 
-A read `a[i]` evaluates the public whole-number expression i once in ordinary expression order. Each reachable read requires mathematical bounds 0 ≤ i < N. Arithmetic, calls and other reads inside the index retain all intermediate obligations. A signed index requires proof of nonnegativity and the strict upper bound in its own family. There is no implicit family conversion. No position exists for N = 0, and `a.length - 1` itself requires a positive length. A failed or inconclusive check rejects the module without a runtime fallback.
+A read `a[i]` evaluates the public whole-number expression i once in ordinary expression order. Each reachable read or write requires mathematical bounds 0 ≤ i < N. Arithmetic, calls and other reads inside the index retain all intermediate obligations. A signed index requires proof of nonnegativity and the strict upper bound in its own family. There is no implicit family conversion. No position exists for N = 0, and `a.length - 1` itself requires a positive length. A failed or inconclusive check rejects the module without a runtime fallback.
 
-Forge models each immutable value as a function of position, with equations for explicit initializers. A read establishes the element contract. A domain alone supplies no particular element value. Council independently checks source sites, types, versions, call arguments and control flow, then requires complete numerical replay. It uses ranges, constant offsets, guard complements and joins, exact initializer positions where known, and common identities for reads of a single owner at established equal positions. Equal ranges alone do not identify positions. Some valid programs require stronger relational reasoning than replay supplies and are rejected even if the solver succeeds.
+Use `start` for a mutable local. Array bindings and assignments have value semantics. A copy captures the current logical value without sharing future mutations.
 
-Declared counts use unsigned 128-bit compiler capacity. Using a length as a scalar requires the ordinary numerical representation. Parameter storage and read evidence do not expand with N. Explicit initializers are processed in order and summarized per input row. Project limits include four units per binding and explicit element against 65,536 units and repeated annotation widths against 1 MiB.
+```mairon
+type Score = natural where itself <= 100
+type Slot = natural where itself < 3
+function replace(i: Slot, value: Score) -> Score {
+    start scores: Array<Score, 3> at [10, 20, 30]
+    bind previous to scores
+    set scores[i] to value
+    return previous[i]
+}
+```
 
-All functions share 524,288 units for parameter and annotated binding predicate comparisons, indexed reads and conditional work. Each indexed read costs one unit. Each conditional, continuing or terminal, costs one unit per retained parameter, binding, explicit initializer equation and reserved comparison fact, including one new fact for that conditional. Both arms inherit the resulting scope. A continuing branch retains its comparison reservation for later statements. Arm-local bindings stay within their arm. Each fork is charged once, even if an arm is unreachable. These source-level limits supplement ordinary expression, call and solver budgets. Exhausting the shared budget rejects the module with `F1502`.
+For `set a[i] to v`, Forge resolves the current mutable owner, evaluates i once and checks both bounds, then evaluates v once in the preceding state. The replacement must satisfy the scalar element contract. Only then does the assignment produce a successor version. It has the same length and element identity. At any valid j the new value is v if i = j and the preceding element otherwise. A later write to the same position supersedes the earlier one. Whole-array replacement accepts an existing value with exactly the same element identity and count, including self-replacement, or a complete literal checked in the destination context. A snapshot retains its captured version across both forms of assignment.
 
-[Arrays.v](proofs/Arrays.v) models evaluated initializer lists, signed positions, predicate preservation, transport across equalities and selection under path-specific intervals. Source correspondence and interval extraction remain checker responsibilities. No native storage or Inscription is produced. Builds, hosted execution, source-aware artifact verification, shadow configuration and certificate commands reject this module form.
+Mutable scalar indices have their own versions. Each continuing arm supplies its current versions, including any unchanged values. A returning arm contributes no continuation. Forge uses logical arrays with selection and update equations and keeps incoming equations together on each branch. The model requires no physical copy. Call-dependent uncertainty follows the selected position through writes, snapshots and joins. A definite independent overwrite clears that position's earlier dependency. Conservative dependencies can still make a diagnostic inconclusive.
+
+Council independently checks statements against source, replays ownership, versions, call arguments and branch inputs, and requires complete numerical replay. It records persistent update and join nodes and follows the predecessor for a distinct position. When equality is unresolved, it combines the possible element bounds. It can pair an index and an array joined by the same branch. It uses exact positions, refinements, checked offsets, immutable aliases and applicable comparisons. Equal ranges alone establish no identity. Some valid programs require stronger relational reasoning than replay supplies and are rejected even if the solver succeeds.
+
+Declared counts use unsigned 128-bit compiler capacity. Using a length as a scalar requires the ordinary numerical representation. A parameter or snapshot uses one value reference regardless of length. Explicit initialization remains proportional to the written list. Bindings, assignments and explicit elements cost four units each against 65,536 units. Repeated annotation widths are limited to 1 MiB.
+
+All functions share 524,288 units for parameter and annotated binding predicates, indexed reads and writes, assignment versions, explicit replacement positions and conditional work. Each conditional charges the retained parameters, bindings, assignment versions, explicit initializer equations and reserved comparison facts, including one new comparison reservation. Both arms inherit the resulting scope. A continuing branch retains its comparison reservation. Each fork is charged once even if an arm is unreachable. Separate project limits cover 524,288 resolved assignment predicate comparisons and 32 MiB of retained solver declarations and assertions at forks. Numerical replay charges join and history visits to the shared 1,000,000-unit discovery budget across input rows and passes. These limits supplement ordinary expression, call and solver budgets.
+
+
+[Arrays.v](proofs/Arrays.v) models evaluated initializer lists, signed positions, predicate preservation, transport across equalities selection under path-specific intervals, updates, snapshots and paired branch selection. Source correspondence and interval extraction remain checker responsibilities. No native storage or Inscription is produced. Builds, hosted execution, source-aware artifact verification, shadow configuration and certificate commands reject this module form.
 
 ### 3.4 Conditional control flow and explicit exits
 

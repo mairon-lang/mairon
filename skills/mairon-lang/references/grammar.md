@@ -1,17 +1,20 @@
 # Grammar accepted by the prototype
 
-Use these additions to the ordinary grammar for source-only array modules. Keep one file of refinements and pure local functions with scalar returns, immutable bindings, conditional branches and acyclic calls. Omit imports, generics, composites, loops and effects.
+Use these additions to the ordinary grammar for source-only array modules. Keep one file of refinements and pure local functions with scalar returns, immutable and mutable bindings, conditional branches and acyclic calls. Omit imports, generics, composites, loops and effects.
 
 ```ebnf
 array_type = "Array" "<" scalar "," digits ">" ;
-array_bind = "bind" name [ ":" array_type ] "to" "[" [ expr { "," expr } ] "]" ;
+array_value = name | "[" [ expr { "," expr } ] "]" ;
+array_bind = "bind" name [ ":" array_type ] "to" array_value
+           | "start" name [ ":" array_type ] "at" array_value ;
+array_set = "set" name "to" array_value | "set" name "[" expr "]" "to" expr ;
 array_read = name "." "length" | name "[" expr "]" ;
 digits     = digit { digit } ;
 ```
 
-Use exactly the declared count of public scalar elements. An empty list requires an annotation. Inference requires matching element identities. Pass an array name to a parameter of identical length and Boolean or finite named numerical element type. Do not copy or return arrays. Reads use ordinary expression precedence. Establish 0 ≤ index < length on every reachable path using public whole-number expressions, refinements and guards. Verify with `forge check`.
+Use exactly the declared count of public scalar elements. An empty list requires an annotation. Inference requires matching element identities. Pass an array name to a parameter of identical length and Boolean or finite named numerical element type. A whole-array copy captures the current version. Only a mutable local can be replaced. The index and then the replacement evaluate once against the previous version. Use the values from the continuing arms after a branch. Do not return or lend arrays. Reads use ordinary expression precedence. Establish 0 ≤ index < length on every reachable path using public whole-number expressions, refinements and guards. Verify with `forge check`.
 
-Array functions share a work budget for predicates, indexed reads and branches. Both terminal and continuing conditionals charge for retained scope and comparison facts. Explicit initializer positions count toward that scope. A large array parameter consumes one parameter slot regardless of its count.
+Array functions share a work budget for predicates, indexed reads, writes and branches. Both terminal and continuing conditionals charge for retained scope and comparison facts. Explicit initializer positions count toward that scope. A large array parameter consumes one parameter slot regardless of its count.
 
 Count each distinct generic application once across the project. An ordinary bundle containing a field of type `Box<bool>` consumes one slot for `Box<bool>` if this is its first use. Both declarations contribute to the project’s token and verification budgets.
 
@@ -109,7 +112,7 @@ Division (`/`) and remainder (`%`) use Euclidean semantics ($a = b \cdot q + r$,
 
 A bare value name refers to a parameter or a local in scope. A name followed by parentheses calls a function declared anywhere in the same file. Arguments must satisfy the callee's parameter types, and its result type must satisfy the caller's return type.
 
-An annotation on `bind` or `start` names a public whole-number or Boolean type, including a named whole-number refinement. Without an annotation, the initializer supplies the type. The initializer is mandatory. `bind` establishes an immutable local. `set` takes an available mutable public whole number or Boolean and evaluates its expression before replacing the value. The binding's contract stays fixed. Each assignment has its own bounds and must satisfy every refinement predicate. A continuation uses the joined values established by the continuing arms. Guard facts describe the value tested, and scalar copies retain their sampled values. The grammar has no assignment expressions, compound assignments, dereferenced targets or source-level width annotations.
+In scalar code an annotation on `bind` or `start` names a public whole-number or Boolean type, including a named whole-number refinement. Without an annotation, the initializer supplies the type. The initializer is mandatory. `bind` establishes an immutable local. `set` takes an available mutable public whole number or Boolean and evaluates its expression before replacing the value. The binding's contract stays fixed. Each assignment has its own bounds and must satisfy every refinement predicate. A continuation uses the joined values established by the continuing arms. Guard facts describe the value tested, and scalar copies retain their sampled values. The grammar has no assignment expressions, compound assignments, dereferenced targets or source-level width annotations.
 
 Supported capabilities are `Console`, `Disk`, `Network`, `Clock`, `Random`, `Env`, and `Shadow`. Each may occur once in a signature. An omitted or empty list declares a pure function. `Shadow` requires module approval bound to a distributor-authorized project snapshot. In `shadow { return expr }`, Forge trusts the return refinement and still checks the expression and its underlying type.
 

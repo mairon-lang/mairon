@@ -1064,7 +1064,10 @@ impl super::typed::TypedProject<'_> {
                 .error("native secret handling requires backend support for zeroization"));
         }
         Ok(match &expr.kind {
-            TermKind::Select(_) | TermKind::Array(_) | TermKind::Length(..) => {
+            TermKind::Update(_)
+            | TermKind::Select(_)
+            | TermKind::Array(_)
+            | TermKind::Length(..) => {
                 return Err(expr.site.error("native array access is unsupported"))
             }
             TermKind::Literal(value) => Expr::Constant(*value),

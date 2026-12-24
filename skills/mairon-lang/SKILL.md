@@ -5,7 +5,7 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
-Use immutable arrays with `forge check` in one file of pure local functions. Use Boolean or finite named whole-number elements for parameters. Calls require identical counts and element types. Annotate empty lists and supply a common element context where needed. Use a public whole-number index and establish both bounds through refinements or guards. Signed indices need a nonnegative lower bound. Keep every intermediate calculation valid. Array modules cannot be built or certified.
+Use fixed-length arrays with `forge check` in one file of pure local functions. Use Boolean or finite named whole-number elements for parameters. Calls require identical counts and element types. Annotate empty lists and supply a common element context where needed. Use a public whole-number index and establish both bounds through refinements or guards. Signed indices need a nonnegative lower bound. Keep every intermediate calculation valid. Use `bind` to capture a snapshot and `start` to create an independently mutable value. `set a[i] to v` checks i before evaluating v against the old value. `set a to b` requires identical array types. Parameters remain immutable. Array modules cannot be built or certified.
 
 Calls can lose relationships between arguments and results. A rejection with `F1105` and `details.abstraction` equal to `call-contract` means Forge could not prove the obligation using the available call contracts. Do not treat it as a demonstrated failing execution.
 
@@ -16,7 +16,9 @@ function score(scores: Array<Percentage, 3>, i: Percentage) -> Percentage {
     return scores[i]
 }
 function main() -> Percentage {
-    bind scores: Array<Percentage, 3> to [10, 20, 15 + 15]
+    start scores: Array<Percentage, 3> at [10, 20, 15 + 15]
+    bind previous to scores
+    set scores[2] to previous[0] + 30
     return score(scores, 2)
 }
 ```
