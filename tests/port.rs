@@ -7014,4 +7014,88 @@ fn arrays_mutation_call_uncertainty_tracks_surviving_values() {
         assert_eq!(d["code"], code, "{actions} {d}");
         assert_eq!(d["byte_offset"], source.rfind("a[0]").unwrap());
     }
+    let prefix = "type Index = natural where itself < 2 type Z = natural where itself == 0 function identity(i:Index)->Index {return i} function cond()->bool {return true}";
+    for (body, site, code, obligation) in [
+        (
+            "start a at [2,0] bind b to [true,false] set a[identity(0)] to 0 return b[a[0]]",
+            "a[0]",
+            "F1105",
+            Some("index"),
+        ),
+        (
+            "start a at [0,2] bind b to [true,false] set a[identity(1)] to 0 return b[a[1]]",
+            "a[1]",
+            "F1105",
+            Some("index"),
+        ),
+        (
+            "start a at [0,0,2] bind b to [true,false] set a[identity(0)] to 0 return b[a[2]]",
+            "a[2]",
+            "F1102",
+            None,
+        ),
+        (
+            "start a at [2,0] bind b to [true,false] set a[identity(0)] to 0 set a[0] to 2 return b[a[0]]",
+            "a[0]",
+            "F1102",
+            None,
+        ),
+        (
+            "start a at [2,0] bind b to [true,false] bind snap to a set a[identity(0)] to 0 return b[snap[0]]",
+            "snap[0]",
+            "F1102",
+            None,
+        ),
+        (
+            "start a at [2,0] bind b to [true,false] if flag {set a[identity(0)] to 0} return b[a[0]]",
+            "a[0]",
+            "F1105",
+            Some("index"),
+        ),
+        (
+            "start a at [2,2] bind b to [true,false] if cond() {set a[0] to 0} return b[a[0]]",
+            "a[0]",
+            "F1105",
+            Some("index"),
+        ),
+        (
+            "start a at [2,2] bind b to [true,false] if cond() {set a[0] to 0} return b[a[1]]",
+            "a[1]",
+            "F1102",
+            None,
+        ),
+        (
+            "start a at [2,2] bind b to [true,false] if cond() {set a to [0,0]} return b[a[0]]",
+            "a[0]",
+            "F1105",
+            Some("index"),
+        ),
+    ] {
+        let source = format!("{prefix} function f(flag:bool)->bool {{{body}}}");
+        let d = rejected_array_json("check", &source);
+        assert_eq!(d["code"], code, "{body} {d}");
+        assert_eq!(d["byte_offset"], source.rfind(site).unwrap(), "{body} {d}");
+        if let Some(kind) = obligation {
+            assert_eq!(d["details"]["abstraction"], "call-contract", "{body} {d}");
+            assert_eq!(d["details"]["obligation"], kind, "{body} {d}");
+            assert_eq!(d["details"]["path_dependent"], false, "{body} {d}");
+        }
+    }
+    let arithmetic = format!(
+        "{prefix} function f()->natural {{start a at [0,1] set a[identity(0)] to 1 return a[0] - 1}}"
+    );
+    let d = rejected_array_json("check", &arithmetic);
+    assert_eq!(d["code"], "F1105", "{d}");
+    assert_eq!(d["details"]["abstraction"], "call-contract", "{d}");
+    assert_eq!(d["details"]["obligation"], "arithmetic", "{d}");
+    assert_eq!(d["details"]["path_dependent"], false, "{d}");
+
+    let refinement = format!(
+        "{prefix} function f()->Z {{start a at [2,0] set a[identity(0)] to 0 bind z:Z to a[0] return z}}"
+    );
+    let d = rejected_array_json("check", &refinement);
+    assert_eq!(d["code"], "F1105", "{d}");
+    assert_eq!(d["details"]["abstraction"], "call-contract", "{d}");
+    assert_eq!(d["details"]["obligation"], "refinement", "{d}");
+    assert_eq!(d["details"]["path_dependent"], false, "{d}");
 }
