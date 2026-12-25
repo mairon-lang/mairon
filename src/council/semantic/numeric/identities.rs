@@ -18,39 +18,6 @@ enum Identity {
     },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_subexpressions_stop_expanding_at_the_group_limit() {
-        let mut table = ArithmeticOrigins::default();
-        let mut operand = Offset {
-            origin: Some(Origin::Local(1)),
-            delta: 0,
-        };
-        let Origin::Arithmetic(mut id) = table.origin(Arithmetic::Add, operand, operand) else {
-            unreachable!()
-        };
-        for _ in 1..MAX_GROUP_TERMS.ilog2() {
-            operand.origin = Some(Origin::Arithmetic(id));
-            let Origin::Arithmetic(next) = table.origin(Arithmetic::Add, operand, operand) else {
-                unreachable!()
-            };
-            id = next;
-        }
-        assert!(
-            matches!(table.identities[id].identity.as_ref(), Identity::Group { terms, .. } if terms.len() == MAX_GROUP_TERMS)
-        );
-        operand.origin = Some(Origin::Arithmetic(id));
-        table.origin(Arithmetic::Add, operand, operand);
-        assert!(matches!(
-            table.identities.last().unwrap().identity.as_ref(),
-            Identity::Binary(..)
-        ));
-    }
-}
-
 struct Entry {
     identity: Rc<Identity>,
     polynomial: Option<Rc<Polynomial>>,
@@ -195,5 +162,38 @@ impl ArithmeticOrigins {
             } if *op == incoming => Some((terms, *constant)),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_subexpressions_stop_expanding_at_the_group_limit() {
+        let mut table = ArithmeticOrigins::default();
+        let mut operand = Offset {
+            origin: Some(Origin::Local(1)),
+            delta: 0,
+        };
+        let Origin::Arithmetic(mut id) = table.origin(Arithmetic::Add, operand, operand) else {
+            unreachable!()
+        };
+        for _ in 1..MAX_GROUP_TERMS.ilog2() {
+            operand.origin = Some(Origin::Arithmetic(id));
+            let Origin::Arithmetic(next) = table.origin(Arithmetic::Add, operand, operand) else {
+                unreachable!()
+            };
+            id = next;
+        }
+        assert!(
+            matches!(table.identities[id].identity.as_ref(), Identity::Group { terms, .. } if terms.len() == MAX_GROUP_TERMS)
+        );
+        operand.origin = Some(Origin::Arithmetic(id));
+        table.origin(Arithmetic::Add, operand, operand);
+        assert!(matches!(
+            table.identities.last().unwrap().identity.as_ref(),
+            Identity::Binary(..)
+        ));
     }
 }

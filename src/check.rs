@@ -457,22 +457,6 @@ fn valid_call_bounds(bounds: &HashMap<usize, (usize, usize)>, edges: &[(usize, u
     true
 }
 
-#[cfg(test)]
-mod call_bound_tests {
-    use super::*;
-
-    #[test]
-    fn checks_rank_and_cost_for_each_resolved_call_site() {
-        let bounds = HashMap::from([(0, (1, 3)), (1, (2, 1))]);
-        assert!(valid_call_bounds(&bounds, &[(0, 1), (0, 1)]));
-        assert!(!valid_call_bounds(&bounds, &[(0, 1); 3]));
-        assert!(!valid_call_bounds(&bounds, &[(0, 0)]));
-        assert!(!valid_call_bounds(&bounds, &[(0, 2)]));
-        for invalid in [(0, 1), (65, 1), (1, 0), (1, 1_000_001)] {
-            assert!(!valid_call_bounds(&HashMap::from([(0, invalid)]), &[]));
-        }
-    }
-}
 fn shadow_sites<'a>(block: &Block<'a>, sites: &mut Vec<Token<'a>>) {
     for statement in &block.statements {
         match statement {
@@ -2252,4 +2236,21 @@ fn check_literal(
         return Err(site.error(reason));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod call_bound_tests {
+    use super::*;
+
+    #[test]
+    fn checks_rank_and_cost_for_each_resolved_call_site() {
+        let bounds = HashMap::from([(0, (1, 3)), (1, (2, 1))]);
+        assert!(valid_call_bounds(&bounds, &[(0, 1), (0, 1)]));
+        assert!(!valid_call_bounds(&bounds, &[(0, 1); 3]));
+        assert!(!valid_call_bounds(&bounds, &[(0, 0)]));
+        assert!(!valid_call_bounds(&bounds, &[(0, 2)]));
+        for invalid in [(0, 1), (65, 1), (1, 0), (1, 1_000_001)] {
+            assert!(!valid_call_bounds(&HashMap::from([(0, invalid)]), &[]));
+        }
+    }
 }
