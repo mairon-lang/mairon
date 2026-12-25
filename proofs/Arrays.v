@@ -271,3 +271,65 @@ Proof.
   - rewrite (read_update _ _ _ _ j F). destruct (Z.eq_dec j j); congruence.
 Qed.
 End Updates.
+
+Section Traversal.
+Variable A : Type.
+Variables P Q : A -> Prop.
+Variable snapshot : list A.
+
+(* [l,h) is processed; all other positions still observe the entry value. *)
+Definition swept (l h : Z) (xs : list A) :=
+  length xs = length snapshot /\ Forall P xs /\
+  (forall j, l <= j < h -> exists x, read_at A xs j = Some x /\ Q x) /\
+  (forall j, j < l \/ h <= j -> read_at A xs j = read_at A snapshot j).
+
+Lemma sweep_entry : forall k, Forall P snapshot -> swept k k snapshot.
+Proof. unfold swept. intros. repeat split; auto. intros. lia. Qed.
+
+Lemma sweep_step : forall l h i xs v,
+  swept l h xs -> l <= h -> (i = h \/ i = l - 1) ->
+  0 <= i < Z.of_nat (length snapshot) -> P v -> Q v ->
+  exists old ys, commit A xs i v = Some (old,ys) /\ old = xs /\
+    swept (Z.min l i) (Z.max h (i+1)) ys.
+Proof.
+  intros l h i xs v [L [F [inside outside]]] B side valid pv qv.
+  rewrite <- L in valid.
+  destruct (proj2 (update_domain A xs i v) valid) as [ys E].
+  destruct (update_preserves A P xs i v ys F pv E) as [len pred].
+  exists xs, ys. unfold commit. rewrite E. split; [reflexivity|].
+  split; [reflexivity|]. unfold swept. split; [congruence|].
+  split; [exact pred|]. split; intros j H;
+    rewrite (read_update A xs i v ys j E); destruct (Z.eq_dec j i).
+  - exists v. auto.
+  - apply inside. lia.
+  - lia.
+  - apply outside. lia.
+Qed.
+
+Inductive visits : nat -> Z -> Z -> list A -> Prop :=
+| begin_at : forall k, Forall P snapshot -> visits 0 k k snapshot
+| extend : forall n l h xs i v ys,
+    visits n l h xs -> (i = h \/ i = l - 1) ->
+    P v -> Q v -> update A xs i v = Some ys ->
+    visits (S n) (Z.min l i) (Z.max h (i+1)) ys.
+
+Theorem every_prefix : forall n l h xs, visits n l h xs ->
+  l <= h /\ swept l h xs.
+Proof.
+  intros n l h xs run. induction run as [k F|n l h xs i v ys run IH side pv qv E].
+  - split; [lia|now apply sweep_entry].
+  - destruct IH as [B S]. assert (V : 0 <= i < Z.of_nat (length snapshot)).
+    { rewrite <- (proj1 S). apply (proj1 (update_domain A xs i v)). now exists ys. }
+    destruct (sweep_step l h i xs v S B side V pv qv) as [old [zs [C [_ K]]]].
+    unfold commit in C. rewrite E in C. inversion C; subst. split; [lia|assumption].
+Qed.
+
+Theorem read_after_visits : forall n l h xs j, visits n l h xs ->
+  0 <= j < Z.of_nat (length snapshot) ->
+  exists v, read_at A xs j = Some v /\ P v.
+Proof.
+  intros n l h xs j run bound.
+  destruct (every_prefix _ _ _ _ run) as [_ [L [F _]]].
+  apply (proj1 (symbolic A P xs _ xs j (complete A P xs F))). now rewrite L.
+Qed.
+End Traversal.

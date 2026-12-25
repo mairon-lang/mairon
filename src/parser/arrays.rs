@@ -116,15 +116,7 @@ pub(crate) fn parse<'a>(tokens: &[Token<'a>], end: usize) -> Result<Program<'a>,
         if t.kind == "keyword"
             && matches!(
                 t.text,
-                "while"
-                    | "lend"
-                    | "show"
-                    | "shadow"
-                    | "linear"
-                    | "import"
-                    | "export"
-                    | "bundle"
-                    | "either"
+                "lend" | "show" | "shadow" | "linear" | "import" | "export" | "bundle" | "either"
             )
         {
             return Err(
@@ -266,6 +258,10 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
                         .checked_sub(work)
                         .ok_or_else(|| exhausted(*name))?;
                     scope = scope.checked_add(work).ok_or_else(|| exhausted(*name))?;
+                }
+                Statement::While { site, body, .. } => {
+                    fork(&mut scope, &mut relations, *site)?;
+                    blocks.push((body, scope));
                 }
                 Statement::Branch { site, branch } => {
                     fork(&mut scope, &mut relations, *site)?;

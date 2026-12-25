@@ -13,6 +13,8 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 
 mod arrays;
+mod cycles;
+pub(crate) use cycles::{Cycle, Region};
 mod identities;
 mod relations;
 mod residues;
@@ -29,6 +31,8 @@ struct Obligation {
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Coverage {
+    #[serde(skip)]
+    pub(crate) cycles: HashMap<usize, Cycle>,
     #[serde(skip)]
     pub(crate) inputs: Inputs,
     #[serde(skip)]
@@ -405,6 +409,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
             replay.collections = arrays::Collections::default();
             replay.collections.remaining = *fuel;
             let before = replay.coverage.evidence.0.len();
+            let cycles_before = replay.coverage.cycles.len();
             let used = replay.coverage.proved.len() + replay.coverage.forge_checked.len();
             for (p, _) in &c.parameters {
                 let id = p.name.offset;
@@ -452,7 +457,10 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
                         "input domain discovery budget exhausted",
                     )
                 })?;
-            if rows.len() > 1 && replay.coverage.evidence.0.len() != before {
+            if rows.len() > 1
+                && (replay.coverage.evidence.0.len() != before
+                    || replay.coverage.cycles.len() != cycles_before)
+            {
                 return Err(c.name.property(
                     "F1105",
                     "bounds",
@@ -726,6 +734,9 @@ impl Replay<'_, '_> {
                     if let Some(g) = arrays::comparison(locals, lhs, operation, k) {
                         return Some(g);
                     }
+                    if let (TermKind::Read(local), Some(k)) = (&left.kind, y.range.singleton()) {
+                        return Some(Guard::Literal(local.version, *op, k));
+                    }
                 }
             }
         }
@@ -820,6 +831,17 @@ impl Replay<'_, '_> {
                     body,
                     carried,
                 } => {
+                    if self.ir.array_source {
+                        if self.cycle(statement, c, locals, ret_range).is_none() {
+                            self.note(c, *site, "loop induction", false);
+                            self.coverage.unproved_binding.get_or_insert_with(|| {
+                                site.property("F1105", "bounds", "cannot establish inductive bounds on every loop edge")
+                                    .evidence(serde_json::json!({"abstraction":"loop-invariant","obligation":"consecution"}))
+                            });
+                            return false;
+                        }
+                        continue;
+                    }
                     if let Some(mut invariant) =
                         self.induction(site.offset, condition, body, carried, locals)
                     {
@@ -1114,6 +1136,29 @@ impl Replay<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cyclic_replay_spends_one_shared_budget_across_functions_and_passes() {
+        let text = "function f(a:Array<bool,3>)->bool {start i at 0 while i<a.length {bind x to a[i] set i to i+1} return true}
+                    function g(a:Array<bool,3>)->bool {start i at 0 start b at a while i<a.length {set b[i] to false set i to i+1} return b[1]}";
+        let tokens = crate::lexer::lex(text).unwrap();
+        let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+        let mut remaining = 1_000_000;
+        let inputs = Inputs::new();
+        let mut coverage = pass(&ir, &inputs, &mut remaining).unwrap();
+        coverage.require_complete().unwrap();
+        coverage.require_binding_proofs().unwrap();
+        let cost = 1_000_000 - remaining;
+        let mut budget = cost * 2 - 1;
+        pass(&ir, &inputs, &mut budget).unwrap();
+        let error = pass(&ir, &inputs, &mut budget).err().unwrap();
+        assert_eq!(error.2.code, "F1502");
+        let mut exact = cost;
+        pass(&ir, &inputs, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+    }
 
     #[test]
     fn distinct_domain_limit_charges_only_insertions() {

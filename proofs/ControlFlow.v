@@ -488,3 +488,59 @@ Section EntryProperties.
     return_safe native /\ substantiated native no_prediction.
   Proof. split; [apply native_partial_correctness | exact I]. Qed.
 End EntryProperties.
+
+Require Arrays.
+Section BoundedChanges.
+Open Scope Z_scope.
+Variables initial low high : Z.
+Inductive accumulated : Z -> Z -> Prop :=
+| at_entry : accumulated 0 initial
+| advance_sum : forall k x d, accumulated k x -> low <= d <= high ->
+    accumulated (k+1) (x+d).
+
+Theorem signed_envelope : forall k x, accumulated k x ->
+  0 <= k /\ initial+k*low <= x <= initial+k*high.
+Proof. intros k x H. induction H; nia. Qed.
+
+Lemma add_selected_element : forall k x xs i,
+  accumulated k x -> Forall (fun v => low <= v <= high) xs ->
+  0 <= i < Z.of_nat (length xs) ->
+  exists v, Arrays.read_at Z xs i = Some v /\ accumulated (k+1) (x+v).
+Proof.
+  intros k x xs i A P B.
+  destruct (proj1 (Arrays.symbolic Z _ xs _ xs i (Arrays.complete Z _ xs P)) B)
+    as [v [E V]].
+  exists v. split; [exact E|now apply advance_sum].
+Qed.
+
+(* A break may follow either update independently. The counter cannot
+   determine how many additions the accumulator has observed. *)
+Lemma partial_break : forall limit k x counter result,
+  accumulated k x -> k < limit ->
+  (counter = k \/ counter = k+1) ->
+  (result = x \/ exists d, low <= d <= high /\ result = x+d) ->
+  0 <= counter <= limit /\
+  exists visits, 0 <= visits <= limit /\
+    initial+visits*low <= result <= initial+visits*high.
+Proof.
+  intros limit k x counter result A B C D.
+  destruct (signed_envelope k x A) as [K E]. split; [lia|].
+  destruct D as [D|[d [F D]]].
+  - exists k. lia.
+  - exists (k+1). nia.
+Qed.
+
+Inductive finished (limit : Z) : bool -> Z -> Z -> Prop :=
+| sum_normal_exit : forall k x, accumulated k x -> k <= limit -> ~ k < limit ->
+    finished limit false k x
+| sum_break_exit : forall k x, accumulated k x -> k < limit ->
+    finished limit true k x.
+
+Theorem exit_envelope : forall limit early k x, finished limit early k x ->
+  (if early then k < limit else k = limit) /\
+  initial+k*low <= x <= initial+k*high.
+Proof.
+  intros limit early k x H. destruct H as [k x A B C|k x A B];
+    pose proof (signed_envelope _ _ A); simpl; lia.
+Qed.
+End BoundedChanges.

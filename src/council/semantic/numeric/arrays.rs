@@ -6,6 +6,11 @@ use crate::check::typed::arrays::Selection;
 // A binding version names a persistent value. Snapshots refer directly
 // to their captured root. Neither updates nor joins duplicate prior nodes.
 enum Node {
+    Region {
+        before: usize,
+        region: Region,
+        header: Option<usize>,
+    },
     Store {
         before: usize,
         // Boolean expressions have no numerical word. Their identity and
@@ -20,6 +25,7 @@ enum Node {
 
 #[derive(Default)]
 pub(super) struct Collections {
+    allocated: usize,
     pub(super) remaining: usize,
     pub(super) roots: HashMap<usize, usize>,
     pub(super) guards: HashMap<usize, Guard>,
@@ -30,6 +36,36 @@ pub(super) struct Collections {
 }
 
 impl Collections {
+    pub(super) fn literal_range(&self, version: usize) -> Option<Range> {
+        self.literals.get(self.roots.get(&version)?)?.1
+    }
+    pub(super) fn fresh_root(&mut self) -> Option<usize> {
+        self.allocated = self.allocated.checked_add(1)?;
+        usize::MAX
+            .checked_sub(self.allocated)
+            .filter(|id| *id > usize::MAX / 2)
+    }
+
+    pub(super) fn sweep(
+        &mut self,
+        head: usize,
+        exit: usize,
+        before: usize,
+        site: usize,
+        region: Region,
+    ) {
+        for (id, header) in [(head, Some(site)), (exit, None)] {
+            self.nodes.insert(
+                id,
+                Node::Region {
+                    before,
+                    region,
+                    header,
+                },
+            );
+        }
+    }
+
     pub(super) fn join(
         &mut self,
         fork: usize,
@@ -100,6 +136,14 @@ fn refined_position(mut w: Word, locals: &Locals) -> Word {
     let Some(base) = locals.get(&version) else {
         return w;
     };
+    if base.offset
+        != Some(Offset {
+            origin: Some(Origin::Local(version)),
+            delta: 0,
+        })
+    {
+        return w;
+    }
     let shift = i128::from(delta);
     if let (Some(lo), Some(hi)) = (
         base.range.0.checked_add(shift),
@@ -282,6 +326,42 @@ impl Replay<'_, '_> {
                 continue;
             }
             let word = match self.collections.nodes.get(&id) {
+                Some(&Node::Region {
+                    before,
+                    region,
+                    header,
+                }) => {
+                    let positions = region.positions;
+                    // At the header only positions strictly behind the next
+                    // write have been visited. Unknown order needs both roots.
+                    let processed = match header {
+                        None => Some(true),
+                        Some(site) => i.offset.and_then(|p| {
+                            (p.origin == Some(Origin::Header(site, region.driver))).then(|| {
+                                let delta = i128::from(p.delta);
+                                if region.forward {
+                                    delta < region.offset
+                                } else {
+                                    delta > region.offset
+                                }
+                            })
+                        }),
+                    };
+                    if processed != Some(true) || i.range.0 < positions.0 || i.range.1 > positions.1
+                    {
+                        pending.push((before, i, edge));
+                    }
+                    if processed == Some(false)
+                        || i.range.1 < positions.0
+                        || i.range.0 > positions.1
+                    {
+                        if id == identity {
+                            identity = before;
+                        }
+                        continue;
+                    }
+                    Word::ranged(f, region.values)
+                }
                 Some(Node::Store { before, write }) => {
                     let before = *before;
                     let (written, replacement) = **write;
@@ -319,8 +399,13 @@ impl Replay<'_, '_> {
                             (*values.get(usize::try_from(k).ok()?)?)?
                         } else if let Some(contract) = d {
                             self.refined_word(f, contract.name.offset)?
+                        } else if let Some((_, Some(hull))) = literal {
+                            Word::ranged(f, *hull)
+                        } else if f == NumFamily::Natural {
+                            Word::ranged(f, Range(0, i128::from(u64::MAX)))
                         } else {
-                            Word::ranged(f, literal?.1?)
+                            self.note(c, site, "collection header element representation", false);
+                            return None;
                         };
                     if i.range.singleton().is_none() {
                         if let Some((_, Some(hull))) = literal {
@@ -375,7 +460,7 @@ impl Replay<'_, '_> {
             delta: 0,
         }) = result.offset
         {
-            if let Some(refined) = locals.get(&id) {
+            if let Some(refined) = locals.get(&id).filter(|w| w.offset == result.offset) {
                 return Some(*refined);
             }
         }

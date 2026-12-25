@@ -7,7 +7,20 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 Use fixed-length arrays with `forge check` in one file of pure local functions. Use Boolean or finite named whole-number elements for parameters. Calls require identical counts and element types. Annotate empty lists and supply a common element context where needed. Use a public whole-number index and establish both bounds through refinements or guards. Signed indices need a nonnegative lower bound. Keep every intermediate calculation valid. Use `bind` to capture a snapshot and `start` to create an independently mutable value. `set a[i] to v` checks i before evaluating v against the old value. `set a to b` requires identical array types. Parameters remain immutable. Array modules cannot be built or certified.
 
-Calls can lose relationships between arguments and results. A rejection with `F1105` and `details.abstraction` equal to `call-contract` means Forge could not prove the obligation using the available call contracts. Do not treat it as a demonstrated failing execution.
+Use a strict bound and a constant counter step on every continuing path. Forge infers per-visit accumulator bounds. A single unconditional write at each successive position can establish an exact fill. See the [grammar](references/grammar.md) for limits. `F1105` with `details.abstraction` of `call-contract` or `loop-invariant` means insufficient proof, not a demonstrated failing execution.
+
+```mairon
+type Pixel = natural where itself <= 255
+function average(values: Array<Pixel, 9>) -> Pixel {
+    start index at 0
+    start total at 0
+    while index < values.length {
+        set total to total + values[index]
+        set index to index + 1
+    }
+    return total / values.length
+}
+```
 
 ```mairon
 type Percentage = natural where itself <= 100

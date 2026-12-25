@@ -315,6 +315,46 @@ pub(crate) struct Proof<'a> {
     returns: Vec<(Range, Linear)>,
 }
 impl<'a> Proof<'a> {
+    // A bounded translation has two extremal pieces over the entire driver
+    // domain. Unlike disjoint partitions these are only for envelope proofs,
+    // never for computing an exact displacement.
+    pub(crate) fn envelopes(
+        driver: usize,
+        op: Comparison,
+        limit: Range,
+        step: i128,
+        changes: Vec<(Carry, Range)>,
+        early: bool,
+        lookup: impl Fn(usize) -> Option<(Range, NumFamily)>,
+    ) -> Option<Vec<(Carry, LoopDomain)>> {
+        let bound = Expr::Constant(limit.singleton()?);
+        let proof = Proof {
+            driver,
+            op,
+            step,
+            limit: &bound,
+            updates: changes
+                .into_iter()
+                .map(|(edge, range)| Update {
+                    edge,
+                    pieces: [range.0, range.1]
+                        .map(|offset| Piece {
+                            region: UNIVERSE,
+                            slope: 0,
+                            offset,
+                        })
+                        .into(),
+                })
+                .collect(),
+            breaks: early.then_some(UNIVERSE).into_iter().collect(),
+            returns: vec![],
+        };
+        let (initial, family) = lookup(driver)?;
+        let (_, active, _) = proof.active(initial, limit, family)?;
+        let claims = crate::check::discovery::changes(&proof, active)?;
+        proof.domains(initial, limit, &claims, lookup)
+    }
+
     pub fn establish(
         guard: &'a Expr,
         body: &Block,
@@ -915,6 +955,59 @@ pub(crate) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visit_envelopes_require_both_extremes_and_the_driver_step() {
+        let update = |input, offsets: [i128; 2]| Update {
+            edge: Carry {
+                binding: input,
+                input,
+                output: input + 2,
+            },
+            pieces: offsets
+                .map(|offset| Piece {
+                    region: UNIVERSE,
+                    slope: 0,
+                    offset,
+                })
+                .into(),
+        };
+        let mut proof = Proof {
+            driver: 1,
+            op: Comparison::Less,
+            step: 1,
+            limit: &Expr::Constant(9),
+            updates: vec![update(1, [1, 1]), update(2, [-10, 20])],
+            breaks: vec![],
+            returns: vec![],
+        };
+        let check = |proof: &Proof<'_>, claims: &[Bounds]| {
+            proof.domains(Range::literal(0), Range::literal(9), claims, |id| {
+                Some((
+                    Range::literal(0),
+                    if id == 1 {
+                        NumFamily::Natural
+                    } else {
+                        NumFamily::Integer
+                    },
+                ))
+            })
+        };
+        let claims = [Range(1, 1).bounds(), Range(-10, 20).bounds()];
+        let valid = check(&proof, &claims).unwrap();
+        assert_eq!((valid[1].1.exit.lo, valid[1].1.exit.hi), (-90, 180));
+        assert!(check(&proof, &claims[..1]).is_none());
+        for altered in [
+            [Range(2, 2).bounds(), claims[1]],
+            [claims[0], Range(-9, 20).bounds()],
+            [claims[0], Range(-10, 19).bounds()],
+        ] {
+            assert!(check(&proof, &altered).is_none());
+        }
+        proof.updates[1].pieces[1].slope = 1;
+        assert!(check(&proof, &claims).is_none());
+    }
+
     #[test]
     fn product_replay_rejects_spurious_relations_and_escaping_cells() {
         let carried = [

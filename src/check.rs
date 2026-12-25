@@ -252,6 +252,7 @@ fn verify<'a>(
         typed: &typed,
         inferred_returns: numeric.inferred_returns(),
         loops: &numeric.loops,
+        cycles: &numeric.cycles,
     };
     let mut order: Vec<_> = typed.functions.iter().collect();
     order.sort_unstable_by_key(|f| std::cmp::Reverse(typed.bounds[&f.contract.name.offset].0));
@@ -750,6 +751,14 @@ struct Binding<'a> {
 
 #[derive(Clone, Default)]
 struct Facts {
+    regions: HashMap<
+        usize,
+        (
+            usize,
+            crate::council::semantic::numeric::Region,
+            Option<usize>,
+        ),
+    >,
     // Diagnostic provenance only. These sets never enter the solver query.
     calls: CallDependencies,
     // A satisfying model may describe an overapproximation of a loop state.
@@ -760,6 +769,9 @@ struct Facts {
 
 #[derive(Clone, Default)]
 struct CallDependencies {
+    loop_path: bool,
+    loop_terms: HashSet<String>,
+    loop_arrays: HashSet<usize>,
     // Generated scalar symbols, including derived expressions and join versions.
     terms: HashSet<String>,
     arrays: HashSet<usize>,
@@ -792,9 +804,21 @@ impl CallDependencies {
     }
 
     fn derive(&mut self, result: &str, operands: &[&str]) {
+        if self.depends_on_loop(operands) {
+            self.loop_terms.insert(result.to_owned());
+        }
         if self.depends(operands) {
             self.terms.insert(result.to_owned());
         }
+    }
+
+    fn depends_on_loop(&self, operands: &[&str]) -> bool {
+        operands.iter().any(|t| self.loop_terms.contains(*t))
+    }
+
+    fn guard(&mut self, term: &str) {
+        self.loop_path |= self.depends_on_loop(&[term]);
+        self.path |= self.depends(&[term]);
     }
 
     fn check_model(
@@ -806,8 +830,9 @@ impl CallDependencies {
         if !self.path && !self.depends(operands) {
             return Ok(());
         }
+        let cyclic = self.loop_path || self.depends_on_loop(operands);
         let mut details = serde_json::json!({
-            "abstraction":"call-contract",
+            "abstraction":if cyclic {"loop-invariant"} else {"call-contract"},
             "path_dependent":self.path
         });
         // Only the rendered message goes through source-name reconstruction.
@@ -831,8 +856,12 @@ impl CallDependencies {
             }
         };
         details["obligation"] = kind.into();
-        let reason =
-            format!("cannot establish {requirement} from call contracts (reachability unknown)");
+        let basis = if cyclic {
+            "the loop invariant"
+        } else {
+            "call contracts"
+        };
+        let reason = format!("cannot establish {requirement} from {basis} (reachability unknown)");
         Err(site.property("F1105", "bounds", reason).evidence(details))
     }
 }
@@ -870,6 +899,8 @@ impl Facts {
             left.iter().zip(right).take_while(|(a, b)| a == b).count()
         }
         self.inductive |= other.inductive;
+        self.calls.loop_terms.extend(other.calls.loop_terms);
+        self.calls.loop_arrays.extend(other.calls.loop_arrays);
         let declarations = common(&self.declarations, &other.declarations);
         self.declarations
             .extend(other.declarations.into_iter().skip(declarations));
@@ -901,6 +932,7 @@ impl std::fmt::Display for Facts {
 
 #[derive(Clone, Default)]
 struct State<'a> {
+    header: Option<usize>,
     budget: std::rc::Rc<crate::budget::Verification>,
     locals: HashMap<usize, Binding<'a>>,
     // Owner binding offsets borrowed by calls whose arguments are still being evaluated.
@@ -1305,6 +1337,7 @@ fn domain_formula(
 }
 
 struct Checker<'a, 'r> {
+    cycles: &'r HashMap<usize, crate::council::semantic::numeric::Cycle>,
     fork_bytes: std::cell::Cell<usize>,
     summaries: &'r HashMap<usize, crate::council::semantic::numeric::Returns>,
     inputs: &'r crate::council::semantic::numeric::Inputs,
@@ -1313,6 +1346,98 @@ struct Checker<'a, 'r> {
     loops: &'r HashMap<(usize, usize), crate::council::interval::LoopDomain>,
 }
 impl<'a> Checker<'a, '_> {
+    fn establish_cycle(
+        state: &State<'_>,
+        site: Token<'_>,
+        obligation: &str,
+        claims: &[String],
+    ) -> Result<(), Diagnostic> {
+        if claims.is_empty() {
+            return Ok(());
+        }
+        let query = crate::budget::smt(format_args!(
+            "{}(declare-const coordinate Int)\n(assert (not (and {})))",
+            state.facts,
+            claims.join(" ")
+        ))
+        .map_err(|e| site.property("F1502", "resource-limit", e))?;
+        if solver::model(&state.budget, &query, &["coordinate"])
+            .map_err(|e| site.property("F1103", "solver", e))?
+            .is_some()
+        {
+            return Err(site
+                .property(
+                    "F1105",
+                    "bounds",
+                    format!("cannot establish {obligation} under the loop invariant"),
+                )
+                .evidence(
+                    serde_json::json!({"abstraction":"loop-invariant","obligation":obligation}),
+                ));
+        }
+        Ok(())
+    }
+
+    // Validate each proposed displacement against the SMT state actually
+    // arriving on this edge. A free coordinate checks the whole store frame
+    // without quantifiers or one assertion per array element.
+    fn check_edge(
+        &self,
+        state: &State<'_>,
+        site: Token<'_>,
+        leaves: bool,
+    ) -> Result<(), Diagnostic> {
+        let Some(header) = state.header else {
+            return Ok(());
+        };
+        let cycle = &self.cycles[&header];
+        let mut claims = Vec::new();
+        for edge in &cycle.edges {
+            let slot = state
+                .locals
+                .get(&edge.binding)
+                .ok_or_else(|| site.error("missing carried value"))?;
+            match &slot.value {
+                Value::Num(_, v) => {
+                    let d = self
+                        .loops
+                        .get(&(header, edge.output))
+                        .ok_or_else(|| site.error("missing numerical invariant"))?;
+                    let (expr, bounds) = if leaves {
+                        (v.clone(), d.exit)
+                    } else if d.indexed {
+                        (format!("(- {v} body{header}_{})", edge.output), d.change)
+                    } else {
+                        (v.clone(), d.header)
+                    };
+                    let (a, b) = (solver::smt_int(bounds.lo), solver::smt_int(bounds.hi));
+                    claims.push(format!("(and (<= {a} {expr}) (<= {expr} {b}))"));
+                }
+                Value::Array(_, id) => {
+                    let roots = &cycle.arrays[&edge.binding];
+                    if let Some(r) = roots.region {
+                        let index = format!(
+                            "(+ body{header}_{} {})",
+                            r.driver,
+                            solver::smt_int(r.offset)
+                        );
+                        let (a, b) = (solver::smt_int(r.values.0), solver::smt_int(r.values.1));
+                        let v = format!("(select arr{id} coordinate)");
+                        claims.push(format!("(ite (= coordinate {index}) (and (<= {a} {v}) (<= {v} {b})) (= {v} (select arr{} coordinate)))",roots.head));
+                    }
+                }
+                Value::Bool(_) => (),
+                _ => return Err(site.error("unsupported loop state")),
+            }
+        }
+        Self::establish_cycle(
+            state,
+            site,
+            if leaves { "break" } else { "consecution" },
+            &claims,
+        )
+    }
+
     fn block(
         &self,
         function: &Contract<'a>,
@@ -1357,6 +1482,9 @@ impl<'a> Checker<'a, '_> {
                         if state.facts.calls.path && !matches!(value.kind, TermKind::Update(_)) {
                             let next = target.site.offset;
                             state.facts.array(*shape, next);
+                            if state.facts.calls.loop_path {
+                                state.facts.calls.loop_arrays.insert(next);
+                            }
                             state.facts.assume(format!("(= arr{next} arr{id})"));
                             state
                                 .facts
@@ -1374,8 +1502,59 @@ impl<'a> Checker<'a, '_> {
                 } => {
                     // Header, body and successor facts are intentionally distinct.
                     // A header symbol never reuses a snapshot's solver name.
-                    state.facts.inductive = true;
+                    let cycle = self.cycles.get(&site.offset);
+                    if self.typed.array_source {
+                        self.charge_frame(&state, *site)?;
+                        let Some(summary) = cycle else {
+                            return Err(site.property("F1105","bounds","cannot establish inductive bounds on every loop edge")
+                                .evidence(serde_json::json!({"abstraction":"loop-invariant","obligation":"consecution"})));
+                        };
+                        if summary.empty {
+                            let Value::Bool(guard) = self.eval(function, condition, &mut state)?
+                            else {
+                                return Err(site.error("invalid loop guard"));
+                            };
+                            Self::establish_cycle(
+                                &state,
+                                *site,
+                                "empty traversal",
+                                &[format!("(not {guard})")],
+                            )?;
+                            for edge in carried {
+                                state
+                                    .locals
+                                    .get_mut(&edge.binding)
+                                    .ok_or_else(|| site.error("missing loop input"))?
+                                    .version = edge.output;
+                            }
+                            continue;
+                        }
+                        let mut entry = Vec::new();
+                        for edge in carried {
+                            if let Some(d) = self.loops.get(&(site.offset, edge.output)) {
+                                let slot = state
+                                    .locals
+                                    .get(&edge.binding)
+                                    .ok_or_else(|| site.error("missing loop input"))?;
+                                let (_, v) = slot.value.number(*site)?;
+                                let (lo, hi) =
+                                    (solver::smt_int(d.header.lo), solver::smt_int(d.header.hi));
+                                entry.push(format!("(and (<= {lo} {v}) (<= {v} {hi}))"));
+                            }
+                        }
+                        Self::establish_cycle(&state, *site, "initiation", &entry)?;
+                    } else {
+                        state.facts.inductive = true;
+                    }
                     let mut iteration = state.clone();
+                    if let Some(summary) = cycle {
+                        iteration.header = Some(site.offset);
+                        iteration.facts.calls.loop_path |= !summary.guaranteed_entry;
+                        iteration.facts.calls.path |= !summary.guaranteed_entry;
+                        state.facts.calls.loop_path |= summary.early;
+                        state.facts.calls.path |= summary.early;
+                        state.facts.calls.partial |= summary.early;
+                    }
                     let k = format!("visit{}", site.offset);
                     for frame in [&mut state, &mut iteration] {
                         frame.facts.declare(&k, "Int");
@@ -1386,10 +1565,38 @@ impl<'a> Checker<'a, '_> {
                             .locals
                             .get(&edge.binding)
                             .ok_or_else(|| site.error("missing loop state"))?;
+                        if let Value::Array(shape, before) = slot.value {
+                            let roots = cycle
+                                .and_then(|s| s.arrays.get(&edge.binding))
+                                .ok_or_else(|| site.error("missing collection loop invariant"))?;
+                            let (head, exit, region) = (roots.head, roots.exit, roots.region);
+                            for (frame, id) in [(&mut iteration, head), (&mut state, exit)] {
+                                frame.facts.array(shape, id);
+                                frame.facts.calls.loop_arrays.insert(id);
+                                frame
+                                    .facts
+                                    .tags(id, "((as const (Array Int Bool)) true)".into());
+                                frame.locals.get_mut(&edge.binding).unwrap().value =
+                                    Value::Array(shape, id);
+                            }
+                            if let Some(r) = region {
+                                iteration
+                                    .facts
+                                    .regions
+                                    .insert(head, (before, r, Some(site.offset)));
+                                state.facts.regions.insert(exit, (before, r, None));
+                            }
+                            state.locals.get_mut(&edge.binding).unwrap().version = edge.output;
+                            continue;
+                        }
                         if matches!(slot.declaration.ty, Type::Bool) {
                             for (frame, tag) in [(&mut iteration, "body"), (&mut state, "exit")] {
                                 let symbol = format!("{tag}{}_{}", site.offset, edge.output);
                                 frame.facts.declare(&symbol, "Bool");
+                                if cycle.is_some() {
+                                    frame.facts.calls.loop_terms.insert(symbol.clone());
+                                    frame.facts.calls.terms.insert(symbol.clone());
+                                }
                                 frame.locals.get_mut(&edge.binding).unwrap().value =
                                     Value::Bool(symbol);
                             }
@@ -1412,12 +1619,20 @@ impl<'a> Checker<'a, '_> {
                                 .num_family()
                                 .ok_or_else(|| site.error("missing numerical family"))?;
                             frame.facts.declare(&name, "Int");
+                            if cycle.is_some() {
+                                frame.facts.calls.loop_terms.insert(name.clone());
+                                frame.facts.calls.terms.insert(name.clone());
+                            }
                             frame.facts.assume(format!(
                                 "(and (<= {} {name}) (<= {name} {}))",
                                 solver::smt_int(bounds.lo),
                                 solver::smt_int(bounds.hi)
                             ));
-                            if domains.indexed {
+                            // A break can update just part of the carried tuple.
+                            // Only a normal crossing has a common exit count.
+                            if domains.indexed
+                                && !(tag == "exit" && cycle.is_some_and(|s| s.breaks))
+                            {
                                 let (_, initial) = binding.value.number(*site)?;
                                 let lo = solver::smt_int(domains.change.lo);
                                 let hi = solver::smt_int(domains.change.hi);
@@ -1453,8 +1668,12 @@ impl<'a> Checker<'a, '_> {
                         return Err(site.error("invalid loop guard"));
                     };
                     iteration.facts.assume(guard);
-                    self.block(function, body, iteration)?
-                        .ok_or_else(|| site.error("missing loop backedge"))?;
+                    let back = self.block(function, body, iteration)?;
+                    if let Some(back) = back {
+                        self.check_edge(&back, *site, false)?;
+                    } else if cycle.is_none() {
+                        return Err(site.error("missing loop backedge"));
+                    }
                 }
                 Instruction::Close { site, handle } => {
                     require_disk(function, *site, "Disk.close")?;
@@ -1506,6 +1725,9 @@ impl<'a> Checker<'a, '_> {
                                 if edge.facts.calls.arrays.contains(id) {
                                     edge.facts.calls.arrays.insert(out);
                                 }
+                                if edge.facts.calls.loop_arrays.contains(id) {
+                                    edge.facts.calls.loop_arrays.insert(out);
+                                }
                                 *id = out;
                                 binding.version = out;
                                 continue;
@@ -1519,6 +1741,9 @@ impl<'a> Checker<'a, '_> {
                             };
                             let joined = format!("j{}", join.version);
                             if edge.facts.calls.path {
+                                if edge.facts.calls.loop_path {
+                                    edge.facts.calls.loop_terms.insert(joined.clone());
+                                }
                                 edge.facts.calls.terms.insert(joined.clone());
                             } else {
                                 edge.facts.calls.derive(&joined, &[term]);
@@ -1555,6 +1780,9 @@ impl<'a> Checker<'a, '_> {
                             // Both arms rejoin. A guard no longer restricts reachability
                             // unless a nested exit filtered one of the incoming paths.
                             calls.partial |= second.facts.calls.partial;
+                            calls.loop_path = state.facts.calls.loop_path
+                                || (calls.partial
+                                    && (calls.loop_path || second.facts.calls.loop_path));
                             calls.path = state.facts.calls.path
                                 || (calls.partial && (calls.path || second.facts.calls.path));
                             calls.partial |= state.facts.calls.partial;
@@ -1592,7 +1820,8 @@ impl<'a> Checker<'a, '_> {
                 }
                 Ok(None)
             }
-            End::Transfer { site, .. } => {
+            End::Transfer { site, leaves, .. } => {
+                self.check_edge(&state, *site, *leaves)?;
                 if !state.loans.is_empty()
                     || state
                         .locals
@@ -1651,12 +1880,7 @@ help: return a value satisfying the declared result type '{result}'"
         }
     }
 
-    fn branch(
-        &self,
-        function: &Contract<'a>,
-        branch: &End<'a>,
-        mut state: State<'a>,
-    ) -> Result<[Option<State<'a>>; 2], Diagnostic> {
+    fn charge_frame(&self, state: &State<'_>, site: Token<'_>) -> Result<(), Diagnostic> {
         if self.typed.array_source {
             // Count retained equations, including previously joined arms.
             let remaining = state
@@ -1666,7 +1890,7 @@ help: return a value satisfying the declared result type '{result}'"
                 .chain(&state.facts.assertions)
                 .try_fold(self.fork_bytes.get(), |left, e| left.checked_sub(e.len()))
                 .ok_or_else(|| {
-                    function.name.property(
+                    site.property(
                         "F1502",
                         "resource-limit",
                         "array branch equation budget exhausted",
@@ -1674,6 +1898,16 @@ help: return a value satisfying the declared result type '{result}'"
                 })?;
             self.fork_bytes.set(remaining);
         }
+        Ok(())
+    }
+
+    fn branch(
+        &self,
+        function: &Contract<'a>,
+        branch: &End<'a>,
+        mut state: State<'a>,
+    ) -> Result<[Option<State<'a>>; 2], Diagnostic> {
+        self.charge_frame(&state, function.name)?;
         state.facts.calls.partial = false;
         let (guard, yes, no) = match branch {
             End::Open {
@@ -1715,7 +1949,7 @@ help: return a value satisfying the declared result type '{result}'"
                 let Value::Num(_, term) = state.take(*local)? else {
                     return Err(local.site.error("guard requires a whole number"));
                 };
-                state.facts.calls.path |= state.facts.calls.depends(&[&term]);
+                state.facts.calls.guard(&term);
                 (
                     format!("({} {term} {})", comparison.smt(), solver::smt_int(*bound)),
                     yes,
@@ -1724,7 +1958,7 @@ help: return a value satisfying the declared result type '{result}'"
             }
             _ => return Err(function.name.error("expected a conditional branch")),
         };
-        state.facts.calls.path |= state.facts.calls.depends(&[&guard]);
+        state.facts.calls.guard(&guard);
         let mut then_state = state.clone();
         then_state.facts.assume(guard.clone());
         state.facts.assume(format!("(not {guard})"));
@@ -1793,6 +2027,9 @@ help: return a value satisfying the declared result type '{result}'"
                         return Err(start.error("expected public scalar"));
                     };
                     tags.push(state.facts.calls.depends(&[&term]));
+                    if state.facts.calls.depends_on_loop(&[&term]) {
+                        state.facts.calls.loop_arrays.insert(site.offset);
+                    }
                     state
                         .facts
                         .assume(format!("(= (select arr{} {i}) {term})", site.offset));
@@ -1884,6 +2121,12 @@ help: return a value satisfying the declared result type '{result}'"
                     let tag = calls.path || calls.depends(&[i, &v]);
                     if tag || calls.arrays.contains(&id) {
                         let tags = calls.tags(id);
+                        if calls.loop_path
+                            || calls.depends_on_loop(&[i, &v])
+                            || calls.loop_arrays.contains(&id)
+                        {
+                            state.facts.calls.loop_arrays.insert(next);
+                        }
                         state.facts.tags(next, format!("(store {tags} {i} {tag})"));
                     }
                     return Ok(result);
@@ -1906,9 +2149,33 @@ help: return a value satisfying the declared result type '{result}'"
                     false
                 };
                 if tagged || calls.depends(&[i]) {
+                    if calls.depends_on_loop(&[i]) || (tagged && calls.loop_arrays.contains(&id)) {
+                        state.facts.calls.loop_terms.insert(v.clone());
+                    }
                     state.facts.calls.terms.insert(v.clone());
                 }
                 state.facts.assume(format!("(= {v} (select arr{id} {i}))"));
+                if let Some(&(before, region, header)) = state.facts.regions.get(&id) {
+                    let (lo, hi) = (
+                        solver::smt_int(region.positions.0),
+                        solver::smt_int(region.positions.1),
+                    );
+                    let (a, b) = (
+                        solver::smt_int(region.values.0),
+                        solver::smt_int(region.values.1),
+                    );
+                    let visited = if let Some(site) = header {
+                        let op = if region.forward { "<" } else { ">" };
+                        format!(
+                            "({op} {i} (+ body{site}_{} {}))",
+                            region.driver,
+                            solver::smt_int(region.offset)
+                        )
+                    } else {
+                        "true".into()
+                    };
+                    state.facts.assume(format!("(ite (and {visited} (<= {lo} {i}) (<= {i} {hi})) (and (<= {a} {v}) (<= {v} {b})) (= {v} (select arr{before} {i})))"));
+                }
                 Ok(result)
             }
             TermKind::Bool(value) => Ok(Value::Bool(value.to_string())),

@@ -506,7 +506,7 @@ impl<'a> Validator<'a, '_> {
                                 frame.slots.contains_key(id)
                                     || matches!(
                                         s.declaration.ty,
-                                        Type::Num(..) | Type::Bool | Type::Unit
+                                        Type::Num(..) | Type::Bool | Type::Unit | Type::Array(_)
                                     )
                             }),
                         *site,

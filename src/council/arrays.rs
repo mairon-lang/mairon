@@ -18,12 +18,130 @@ fn mutate(text: &str, change: impl FnOnce(&mut TypedProject<'_>)) {
     let project = AdmittedProject::untrusted_fixture(&parsed, &imports).unwrap();
     let mut ir = TypedProject::resolve(&parsed, &imports, project.source_digest()).unwrap();
     super::semantic::replay(&ir, &project, &[]).unwrap();
-    super::semantic::numeric::check(&ir)
-        .unwrap()
-        .require_complete()
-        .unwrap();
+    let mut replay = super::semantic::numeric::check(&ir).unwrap();
+    replay.require_complete().unwrap();
+    replay.require_binding_proofs().unwrap();
     change(&mut ir);
     assert!(super::semantic::replay(&ir, &project, &[]).is_err());
+}
+
+#[test]
+fn replay_binds_traversals_to_source_and_each_incoming_version() {
+    let text = "type T=natural where itself==7
+        function f(flag:bool)->T {
+            start a at [7,7] start b at [7,7] bind old to a start i at 0
+            while i<a.length {
+                set a[i] to old[i]
+                set i to i+1
+                if flag {continue}
+                if i==2 {break}
+            }
+            return old[0]
+        }";
+    for change in 0..15 {
+        mutate(text, |ir| {
+            let body = &mut ir.functions[0].body;
+            let Instruction::Bind(other, _) = body.statements[1] else {
+                panic!()
+            };
+            let Instruction::Loop {
+                site,
+                condition,
+                carried,
+                body,
+                ..
+            } = &mut body.statements[4]
+            else {
+                panic!()
+            };
+            match change {
+                0 => site.offset += 1,
+                1 => carried[0].input = other.name.offset,
+                2 => carried[1].output += 1,
+                3 => carried.clear(),
+                4 => carried.push(carried[0]),
+                5 => {
+                    let TermKind::Compare(op, _, _) = &mut condition.kind else {
+                        panic!()
+                    };
+                    *op = Comparison::LessEqual;
+                }
+                6 => body.statements.swap(0, 1),
+                7 => {
+                    body.statements.remove(0);
+                }
+                8..=10 => {
+                    let Instruction::Branch { branch, .. } =
+                        &mut body.statements[if change == 10 { 3 } else { 2 }]
+                    else {
+                        panic!()
+                    };
+                    let End::When { yes, .. } = branch.as_mut() else {
+                        panic!()
+                    };
+                    let End::Transfer {
+                        leaves, versions, ..
+                    } = &mut yes.exit
+                    else {
+                        panic!()
+                    };
+                    if change == 9 {
+                        versions.clear()
+                    } else {
+                        *leaves = !*leaves
+                    }
+                }
+                _ => {
+                    let Instruction::Set(_, v) = &mut body.statements[0] else {
+                        panic!()
+                    };
+                    let TermKind::Update(write) = &mut v.kind else {
+                        panic!()
+                    };
+                    let TermKind::Select(read) = &mut write.value.kind else {
+                        panic!()
+                    };
+                    match change {
+                        11 => read.owner.version = carried[0].input,
+                        12 => write.position.owner.declaration = other,
+                        13 => write.position.index.kind = TermKind::Literal(0),
+                        _ => read.index.kind = TermKind::Literal(1),
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn numerical_traversal_rejects_unproved_edges_without_solver() {
+    for (guard, actions, result) in [
+        ("i<3", "set a[i] to 7 set i to i+1", "a[0]"),
+        ("i<1", "set a[i] to 7 set i to i+1", "a[1]"),
+        ("i<2", "set a[i] to 7 set i to i+1", "old[1]"),
+        ("i<2", "if flag {break} set a[i] to 7 set i to i+1", "a[0]"),
+        ("i<2", "if flag {continue} set a[i] to 7 set i to i+1", "7"),
+        ("i<2", "set a[i] to 7 set i to i+1", "i"),
+        (
+            "true",
+            "bind x to a[i] set i to i+1 if i==2 {set i to 1+2}",
+            "7",
+        ),
+    ] {
+        let text=format!("type T=natural where itself==7 function f(flag:bool)->T {{start a at [0,0] bind old to a start i at 0 while {guard} {{{actions}}} return {result}}}");
+        let tokens = lexer::lex(&text).unwrap();
+        let parsed = [arrays::parse(&tokens, text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+        let mut replay = super::semantic::numeric::check(&ir).unwrap();
+        assert!(
+            replay
+                .require_complete()
+                .and_then(|_| replay.require_binding_proofs())
+                .is_err(),
+            "{text}"
+        );
+    }
 }
 
 #[test]

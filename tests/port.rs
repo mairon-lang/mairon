@@ -6867,11 +6867,16 @@ fn arrays_branch_work_is_shared_by_all_conditional_forms() {
         assert_eq!(d["code"], "F1502", "{d}");
         assert_eq!(d["category"], "resource-limit");
         let offset = d["byte_offset"].as_u64().unwrap() as usize;
-        assert!(source[offset..].starts_with("if ") || source[offset..].starts_with("p0 "));
+        assert!(
+            source[offset..].starts_with("if ")
+                || source[offset..].starts_with("p0 ")
+                || source[offset..].starts_with("while ")
+        );
     };
     // 512 * 767 + sum(1..=512) + 256 = 524288. The extra local
     // contributes one slot at each of the last 256 forks.
     for (steps, tail) in [
+        (255, "while p0 {} return 0"),
         (255, "if p0 {return 1} return 0"),
         (255, "if p0 {return 1} else {return 0}"),
         (
@@ -6991,6 +6996,92 @@ fn arrays_mutation_requires_current_bounds_and_identity() {
         "set a to [1,2] ".repeat(5461)
     );
     forge("parse", &source, Some("budget exhausted"));
+}
+
+#[test]
+fn arrays_inductive_traversal() {
+    for f in [
+        "function f(a:Array<P,4>)->P {start i at 0 start x at 10 while i<4 {set x to x+2*i bind v to a[i] set i to i+1} return x}",
+        "function f(a:Array<P,4>)->P {start i at 0 while true {if i==a.length {set i to 0} bind x to a[i] set i to i+1}}",
+        "function f(a:Array<P,4>)->P {start i at 0 start b at a while i<4 {set b[i] to 10 set b[i] to 100 bind x:T to b[i] set i to i+1} return b[3]}",
+        "function f(a:Array<P,4>)->P {start i at 0 start x at 0 while i<4 {set x to x+1 if i==1 {break} set i to i+1} return x}",
+        "function f(a:Array<P,9>)->T {start b at a start i at 0 while i<b.length {if i>0 {bind x:T to b[i-1]} set b[i] to 100 set i to i+1} return b[8]}",
+        "function f()->T {start a at [100,1,2] start i at 3 while i>1 {set a[i-1] to 5 set i to i-1} return a[0]}",
+        "function f(a:Array<P,3>, other:Array<P,4>)->P {start i at 0 start x at 0 while i<a.length {set x to x+other[i+1] set i to i+1} return x/3}",
+        "function f(a:Array<P,3>)->P {start i at 0 start x at 0 while i<3 {set x to x+a[i] if i==1 {set i to i+1 continue} set i to i+1} return x/3}",
+        "function f()->T {bind a to [25,25,25,25] start i at 0 start x at 0 while i<a.length {set x to x+a[i] set i to i+1} return x}",
+        "function f(a:Array<P,1000000000000>)->T {start b at a start i at 0 while i<b.length {set b[i] to 100 set i to i+1} return b[999999999999]}",
+        "function f(a:Array<P,4>,flag:bool)->P {start b at a start i at 0 while i<a.length {start j at 0 if flag {if i==2 {set j to 1} set b[j] to 100} else {set j to 2 set b[j] to 100} bind z:T to b[j] set i to i+1} return b[0]}",
+        "function f(a:Array<P,4>)->P {start i at 0 while true {bind x to a[i] set i to i+1 if i==a.length {set i to 0}}}",
+        "function f(a:Array<P,4>,flag:bool)->P {start i at 0 start b at a while i<a.length {if flag {set b[i] to 1} else {set b[0] to 2} set i to i+1} return b[0]}",
+        "function get(a:Array<P,2>,i:P)->P {if i<2 {return a[i]} return 0} function f(a:Array<P,2>)->P {start i at 0 start b at a while i<2 {bind old to b set b to [10,20] set b[i] to get(old,i) bind x to get(b,i) set i to i+1} return b[0]}",
+        "function average(a:Array<P,9>)->P {start i at 0 start total at 0 while i<a.length {set total to total+a[i] set i to i+1} return total/a.length}",
+        "function f(a:Array<P,1000000000000>)->natural {start i at 0 start x at 0 while a.length>i {set x to a[i]+x set i to 1+i} return x}",
+        "function f(a:Array<P,4>)->P {start i at a.length start x at 0 while i>0 {set i to i-1 set x to x+a[i]} return x/4}",
+        "function f(a:Array<S,4>)->S {start i at 0 start x:integer at 0 while i<a.length {set x to x+a[i] set i to i+1} return x/4}",
+        "function f(a:Array<P,4>,flag:bool)->P {start i at 1 start x at 10 start y at 0 while i<4 {if flag {set x to x+a[i]} set y to y+a[i] set i to i+1} return (x+y)/8}",
+        "function f()->T {start a:Array<P,3> at [0,0,0] start i at 0 while i<a.length {set a[i] to 100 set i to i+1} return a[0]}",
+        "function f()->T {start a at [0,0,0] start i at a.length while i>0 {set i to i-1 set a[i] to 100} return a[2]}",
+        "function f()->T {start a at [0,0,100] start i at 0 while i<2 {set a[i] to 1 set i to i+1} return a[2]}",
+        "function f()->T {start a at [0,100] bind old to a start i at 0 while i<a.length {set a[i] to 1 set i to i+1} return old[1]}",
+        "function f(a:Array<bool,0>)->bool {start i at 0 while i<a.length {bind b to a[i] set i to i+1} return true}",
+        "function f(a:Array<bool,2>)->bool {start i at 0 while i<a.length {if a[i] {return true} set i to i+1} return false}",
+        "function f(a:Array<P,4>)->P {start i at 0 start b at a while i<a.length {bind old to b set b[i] to 100 bind x:T to b[i] set b[i] to old[i] set i to i+1} return b[0]}",
+        "function f(a:Array<P,4>)->P {start i at 0 while i<4 {if i==2 {break} bind x to a[i] set i to i+1 if i==3 {continue}} return a[0]}",
+        "function f(a:Array<P,4>)->P {start i at 0 while i<4 {start j at 0 while j<4 {bind x to a[j] set j to j+1} set i to i+1} return a[0]}",
+    ] {
+        forge("check",&format!("type P=natural where itself<=255 type T=natural where itself==100 type S=integer where itself>= -10 && itself<=20 {f}"),None);
+    }
+}
+
+#[test]
+fn arrays_inductive_rejections() {
+    let prefix = "type P=natural where itself<=255 type Z=natural where itself==0 function id(x:P)->P {return x} ";
+    for (body,code) in [
+        ("while i<2 {bind v to a[-1] set i to i+1} return 0","F1102"),
+        ("while i<2 {bind v to a[2] set i to i+1} return 0","F1102"),
+        ("while i<2 {bind v to a[3] set i to i+1} return 0","F1102"),
+        ("while i<2 {bind v to a[i+1] set i to i+1} return 0","F1105"),
+        ("while i<3 {set a[i] to 0 set i to i+1} return 0","F1105"),
+        ("while i<2 {set a[i] to 256 set i to i+1} return 0","F1104"),
+        ("while i<2 {set a[i-1] to 0 set i to i+1} return 0","F1105"),
+        ("while i<2 {set i to i+1 bind v to a[i]} return 0","F1105"),
+        ("while i<2 {if flag {continue} set i to i+1} return 0","F1105"),
+        ("while i<2 {set a[i] to 0 if i==1 {break} set i to i+1} return i","F1105"),
+        ("while i<2 {if i>0 {bind wrong:Z to a[i]} set a[i] to 0 set i to i+1} return 0","F1105"),
+        ("while i<2 {bind before to a[i] set a[i] to 0 if before==a[i] {return 0} set i to i+1} return a[2]","F1105"),
+        ("while i<2 {if flag {set a[0] to 0} else {set a[1] to 0} bind wrong:Z to a[0] set i to i+1} return 0","F1105"),
+        ("while i<2 {set i to i+1} bind bad to 0-1 return 0","F1102"),
+        ("while i<2 {if flag {break} set a[i] to 0 set i to i+1} return a[0]","F1105"),
+        ("while i<1 {set a[i] to 0 set i to i+1} return a[1]","F1105"),
+        ("while i<2 {set a[i] to 1 set i to i+1} return a[0]","F1105"),
+        ("while i<2 {set a[i] to 0 set i to i+1} return old[0]","F1104"),
+        ("while i<2 {set a[i] to 0 set i to i+1} return a[2]","F1102"),
+        ("while i<2 {set a[i] to 0 set i to i+1} return id(0)","F1105"),
+        ("while i<2 {if flag {set a[i] to 0} set i to i+1} return a[0]","F1105"),
+        ("while i<2 {start j at 0 while j<3 {bind v to a[j] set j to j+1} set i to i+1} return 0","F1105"),
+        ("while i<2 {bind x to a[id(i)] set i to i+1} return 0","F1105"),
+        ("start x at 18446744073709551615 while i<2 {set x to x+a[i] set i to i+1} return 0","F1105"),
+        ("start j at 2 while j>0 {bind x to a[j] set j to j-1} return 0","F1105"),
+        ("bind e:Array<bool,0> to [] while i<2 {bind x to e[0] set i to i+1} return 0","F1102"),
+    ] {
+        let source = format!("{prefix} function f(flag:bool)->Z {{start i at 0 start a:Array<P,2> at [1,1] bind old to a {body}}}");
+        let d = rejected_array_json("check",&source);
+        assert_eq!(d["code"],code,"{body}: {d}");
+        if code == "F1105" {
+            let kind = if body.contains("id(") {"call-contract"} else {"loop-invariant"};
+            assert_eq!(d["details"]["abstraction"],kind,"{body}: {d}");
+            assert!(d["details"]["counterexample"].is_null());
+        }
+    }
+    for body in ["set a[i] to 1", "bind p to a set p[i] to 1"] {
+        forge("check",&format!("{prefix} function f(a:Array<P,2>)->P {{start i at 0 while i<2 {{{body} set i to i+1}} return 0}}"),Some("immutable"));
+    }
+    let source="function f(a:Array<bool,2>)->bool {start i at 0 while i<a.length {bind x to a[i] set i to i+1} return true}";
+    assert!(rejected_array_json("build", source)["message"]
+        .as_str()
+        .unwrap()
+        .contains("single-module source checking"));
 }
 
 #[test]
