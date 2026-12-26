@@ -115,6 +115,37 @@ Proof.
 Qed.
 End Correspondence.
 
+(* Without a declared element type, a nonempty initializer supplies its
+   own identity. Each remaining element must agree after substitution. *)
+Definition inferred_elements (s : parameter -> ty) (items : list ty) (element : ty) :=
+  exists first rest, items = first :: rest /\ subst s first = element /\
+    Forall (fun item => subst s item = element) rest.
+
+Lemma inferred_nonempty : forall s items element,
+  inferred_elements s items element -> items <> [].
+Proof. intros s items element [x [xs [-> _]]]. discriminate. Qed.
+
+Lemma inferred_coordinate : forall s items element i item,
+  inferred_elements s items element -> nth_error items i = Some item ->
+  subst s item = element.
+Proof.
+  intros s items element [|i] item [x [xs [-> [H All]]]] E; simpl in E.
+  - inversion E; subst. reflexivity.
+  - apply Forall_forall with (x:=item) in All; [exact All|eapply nth_error_In; eauto].
+Qed.
+
+Lemma inferred_nominal_agreement : forall s items element i j d e a b,
+  inferred_elements s items element ->
+  nth_error items i = Some (apply_arg (nominal d) a) ->
+  nth_error items j = Some (apply_arg (nominal e) b) ->
+  d = e /\ subst s a = subst s b.
+Proof.
+  intros s items element i j d e a b H I J.
+  apply preserves_nominal_identity.
+  rewrite (inferred_coordinate _ _ _ _ _ H I), (inferred_coordinate _ _ _ _ _ H J).
+  reflexivity.
+Qed.
+
 Theorem aggregate_requirements : forall S local called s r args (st : S),
   satisfies S (local ++ called) (map (subst s) (map (subst r) args)) st <->
   let concrete := map (subst (fun p => subst s (r p))) args in

@@ -6643,6 +6643,98 @@ fn aggregate_requirement_reporting_and_import_boundaries() {
 }
 
 #[test]
+fn unused_array_initializers_require_context_or_exact_identity() {
+    let module = |body: &str| {
+        format!(
+            "type A=natural where itself<=10 type B=natural where itself<=10
+         bundle Box<V>{{v:V}} bundle Other<V>{{v:V}}
+         function unused<T>(x:T,a:A,b:B)->T{{{body} return x}}
+         function main()->natural{{bind xs to [1] return xs[0]}}"
+        )
+    };
+    for body in [
+        "bind empty:Array<T,0> to []",
+        "bind rows:Array<Array<T,0>,2> to [[],[]]",
+        "bind samples to [a,a]",
+        "bind samples to [x,x]",
+        "bind samples to [x,a]",
+        "bind samples to [[1,2],[3,4]]",
+        "bind samples:Array<integer,2> to [1,-1]",
+        "bind samples to [Box<T>{v:x},Box<T>{v:x}]",
+    ] {
+        forge("check", &module(body), None);
+    }
+    for (body, message) in [
+        ("bind empty to []", "explicit Array"),
+        ("bind rows to [[],[]]", "explicit Array"),
+        ("bind rows:Array<Array<T,1>,1> to [[]]", "array length"),
+        ("bind samples to [a,b]", "element identity"),
+        ("bind samples to [x,a,b]", "element identity"),
+        ("bind samples to [1,a]", "element identity"),
+        ("start n at 1 bind samples to [n,a]", "element identity"),
+        ("bind samples to [1,-1]", "element identity"),
+        ("bind samples to [[a],[b]]", "element identity"),
+        ("bind samples to [[a],[a,a]]", "array length"),
+        ("bind samples to [Box<A>{v:a},Box<B>{v:b}]", "identity"),
+        ("bind samples to [Box<A>{v:a},Other<A>{v:a}]", "composite"),
+    ] {
+        forge("check", &module(body), Some(message));
+    }
+}
+
+#[test]
+fn unused_wrappers_replay_contextual_substitutions() {
+    let module = |body: &str| {
+        format!(
+            "type Small=natural where itself<=10
+         function make<T>(v:T)->T{{return 1}}
+         function unused<U>(x:U)->Small{{{body}}}
+         function main()->natural{{bind a to [1] return a[0]}}"
+        )
+    };
+    forge(
+        "check",
+        &module("return make(20)"),
+        Some("literal violates"),
+    );
+    forge("check", &module("bind n to 20 return make(n)"), None);
+    forge("check", &module("return make(10+10)"), None);
+    forge("check", &module("return make(x)"), None);
+    for (result, call) in [
+        ("Small", "make()"),
+        ("Small", "relay()"),
+        ("Array<Small,1>", "[make()]"),
+        ("Small", "accept(make())"),
+        ("Small", "take(x,make())"),
+        ("Array<Small,1>", "wrap()"),
+        ("Box<Small>", "boxed()"),
+    ] {
+        for n in [10, 20] {
+            let source = format!(
+                "type Small=natural where itself<=10
+                bundle Box<T>{{v:T}}
+                function make<T>()->T{{return {n}}}
+                function relay<V>()->V{{return make()}}
+                function wrap<V>()->Array<V,1>{{return [make()]}}
+                function boxed<V>()->Box<V>{{return Box<V>{{v:make()}}}}
+                function accept(v:Small)->Small{{return v}}
+                function take<W>(w:W,v:Small)->Small{{return v}}
+                function unused<U>(x:U)->{result}{{return {call}}}
+                function main()->natural{{bind a to [1] return a[0]}}"
+            );
+            if n == 10 {
+                forge("check", &source, None);
+            } else {
+                let error = rejected_array_json("check", &source);
+                let chain = &error["details"]["requirement_chain"];
+                assert_eq!(chain[0], "unused", "{error}");
+                assert_eq!(chain.as_array().unwrap().last().unwrap(), "make");
+            }
+        }
+    }
+}
+
+#[test]
 fn array_template_requirements() {
     for decl in [
         "function unused<T>(x:T)->T{return x}",

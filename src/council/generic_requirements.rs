@@ -500,6 +500,37 @@ impl<'a, 'p> Kernel<'a, 'p> {
         }
         Ok(())
     }
+    // Inference has no target for a numerical conversion. Keep every known
+    // coordinate, even when an earlier element contained a formal parameter.
+    fn inferred_element(&mut self, t: Token, a: Ty, b: Ty) -> Result<Ty> {
+        if a == b {
+            return Ok(a);
+        }
+        match (a, b) {
+            (Ty::Number(..), Ty::Number(..)) => Err(t.error("incompatible array element identity")),
+            (Ty::Array(m, i), Ty::Array(n, j)) if m == n => {
+                let child = self.inferred_element(t, self.vectors[i][0], self.vectors[j][0])?;
+                Ok(Ty::Array(m, self.intern(t, vec![child])?))
+            }
+            (Ty::App(d, i), Ty::App(e, j)) if d == e => {
+                let n = self.vectors[i].len();
+                self.charge(t, n)?;
+                let mut args = Vec::with_capacity(n);
+                for k in 0..n {
+                    args.push(self.inferred_element(t, self.vectors[i][k], self.vectors[j][k])?);
+                }
+                Ok(Ty::App(d, self.intern(t, args)?))
+            }
+            _ => {
+                self.compatible(t, a, b)?;
+                Ok(match (a, b) {
+                    (_, Ty::Dependent) => a,
+                    (Ty::Dependent | Ty::Formal(_) | Ty::Numeric, _) => b,
+                    _ => a,
+                })
+            }
+        }
+    }
     fn compatible(&mut self, t: Token, a: Ty, b: Ty) -> Result<()> {
         if let (Ty::Formal(i), Ty::Formal(j)) = (a, b) {
             let (x, y) = (self.representative(i), self.representative(j));
@@ -749,6 +780,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         actual: Ty,
         args: &mut [Option<Ty>],
     ) -> Result<()> {
+        self.db.charge(site, 1)?;
         if let Some(i) = self
             .db
             .params(owner)
@@ -788,7 +820,13 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
 
     // Explicit loans last through evaluation of all remaining arguments.
     // Passing a reference by value instead uses the normal transfer rule.
-    fn argument(&mut self, x: &E<'a>, env: &Scope<'a>, mode: Option<BorrowKind>) -> Result<Value> {
+    fn argument(
+        &mut self,
+        x: &E<'a>,
+        env: &Scope<'a>,
+        mode: Option<BorrowKind>,
+        expected: Option<Ty>,
+    ) -> Result<Value> {
         let exclusive = mode == Some(BorrowKind::Exclusive);
         if let E::Borrow(n, kind) = x {
             let origin = self.lookup(*n, env)?;
@@ -825,7 +863,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             self.loans.push((origin.site, exclusive));
             return Ok(ty.into());
         }
-        let v = self.expr(x, env)?;
+        let v = self.contextual(x, env, expected)?;
         match (mode, v.ty) {
             (Some(_), Ty::Loan(i, write)) if write == exclusive => Ok(self.db.vectors[i][0].into()),
             (Some(_), _) | (_, Ty::Loan(..)) => {
@@ -835,7 +873,13 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
     }
 
-    fn invoke(&mut self, t: Token, xs: &[E<'a>], env: &Scope<'a>) -> Result<Ty> {
+    fn invoke(
+        &mut self,
+        t: Token,
+        xs: &[E<'a>],
+        env: &Scope<'a>,
+        expected: Option<Ty>,
+    ) -> Result<Ty> {
         let f = *self
             .db
             .functions
@@ -850,14 +894,64 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             return Err(t.error("wrong argument count"));
         }
         let mut args = vec![None; self.db.params(d).len()];
+        let output = self
+            .db
+            .params(d)
+            .iter()
+            .position(|p| p.text == f.result.name.text);
+        if let Some(result) = expected.filter(|_| !self.db.children(f.result.name).is_empty()) {
+            self.match_formal(t, d, f.result.name, result, &mut args)?;
+        }
         let mut values = vec![];
         let mark = self.loans.len();
         for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
-            let actual = self.argument(x, env, ty.borrow)?;
-            self.match_formal(t, d, ty.name, actual.ty, &mut args)?;
+            let context = if matches!(x, E::Call(..))
+                || self
+                    .db
+                    .arrays
+                    .is_some_and(|s| s.literals.contains_key(&x.site().offset))
+            {
+                if let Some(i) = self
+                    .db
+                    .params(d)
+                    .iter()
+                    .position(|p| p.text == ty.name.text)
+                {
+                    args[i]
+                        .filter(|ty| !matches!(ty, Ty::Literal(..) | Ty::Dependent))
+                        .or(expected.filter(|_| output == Some(i)))
+                } else {
+                    self.db.charge(t, args.len())?;
+                    let partial: Vec<_> = args
+                        .iter()
+                        .map(|a| a.unwrap_or(Ty::Dependent).without_value())
+                        .collect();
+                    Some(self.db.ty(ty.name, d, &partial)?)
+                }
+            } else {
+                None
+            };
+            let actual = self.argument(x, env, ty.borrow, context)?;
+            // Constant folding must not turn a local or computed expression
+            // into a literal that can acquire the result's nominal identity.
+            let anchor = match (x, actual.ty) {
+                (E::Atom(n), Ty::Literal(_, family)) if n.kind != "number" => {
+                    Ty::Number(family == INT, None)
+                }
+                (E::Binary(..), Ty::Literal(..)) => actual.ty.without_value(),
+                _ => actual.ty,
+            };
+            self.match_formal(t, d, ty.name, anchor, &mut args)?;
             values.push(actual);
         }
         self.loans.truncate(mark);
+        // A fixed argument determines a bare result parameter. Only a
+        // missing or literal argument takes its identity from the result.
+        if let (Some(i), Some(result)) = (output, expected) {
+            if matches!(args[i], None | Some(Ty::Literal(..) | Ty::Dependent)) {
+                args[i] = Some(result);
+            }
+        }
         let args: Vec<_> = args
             .into_iter()
             .map(|a| match a {
@@ -978,18 +1072,30 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     )?;
                     let declared = match expected {
                         Some(Ty::Array(_, i)) => Some(self.db.vectors[i][0]),
+                        Some(Ty::Formal(_) | Ty::Dependent) => Some(Ty::Dependent),
                         _ => None,
                     };
-                    let mut element = declared.unwrap_or(Ty::Dependent);
+                    let mut element = declared;
                     for (k, e) in items {
                         let v = self.contextual(e, env, declared)?;
                         self.db
                             .require(*k, v.ty, NUM | BOOL | PRODUCT, "array initializer")?;
-                        self.check_value(*k, v, element)?;
-                        if matches!(element, Ty::Dependent | Ty::Literal(..)) {
-                            element = v.ty;
+                        if let Some(ty) = declared {
+                            self.check_value(*k, v, ty)?;
+                        } else {
+                            let found = match v.ty {
+                                Ty::Literal(_, family) => Ty::Number(family == INT, None),
+                                Ty::Numeric => Ty::Number(false, None),
+                                ty => ty,
+                            };
+                            element = Some(match element {
+                                None => found,
+                                Some(prior) => self.db.inferred_element(*k, prior, found)?,
+                            });
                         }
                     }
+                    let element = element
+                        .ok_or_else(|| t.error("empty array requires an explicit Array type"))?;
                     return Ok(
                         Ty::Array(items.len() as u128, self.db.intern(t, vec![element])?).into(),
                     );
@@ -1046,7 +1152,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     Ok(x.ty.into())
                 }
             }
-            E::Call(None, _, xs) => self.invoke(t, xs, env).map(Value::from),
+            E::Call(None, _, xs) => self.invoke(t, xs, env, expected).map(Value::from),
             E::Construct(base, fields) => {
                 self.eat(
                     t,

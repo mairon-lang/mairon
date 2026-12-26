@@ -67,7 +67,7 @@ function forward(socket: Socket) -> Socket { return relay(socket) }
 
 Write an explicit `return` on every path that reaches the end of a function, including unused generic functions returning `unit`. Use a bare `return` for `unit`.
 
-Check divisors in unused templates too. An immutable binding annotated with `T` can still have a known numerical value.
+Check divisors and literal results in unused templates too. A caller's expected result can select a refinement that the callee's literal must satisfy. An immutable binding annotated with `T` can still have a known numerical value.
 
 Public numerical parameters can obtain finite bounds from all verified calls, including ordinary calls across modules. Declare a refinement when the application requires it. Forge checks its full domain. An unrefined parameter without a complete finite calling domain fails verification.
 
