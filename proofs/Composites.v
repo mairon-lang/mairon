@@ -68,6 +68,42 @@ Lemma extensional : forall v w, equal v w <-> v = w.
 Proof. intros [d k xs] [e l ys]. unfold equal. simpl. split; intuition congruence. Qed.
 
 Definition replace d (old new : value) := valid d old /\ valid d new.
+
+Theorem selected_contract : forall d xs i v,
+  Forall (valid d) xs -> nth_error xs i = Some v ->
+  nominal v = d /\ contract v.
+Proof.
+  intros d xs i v All E.
+  apply Forall_forall with (x:=v) in All; [|eapply nth_error_In; eauto].
+  destruct All as [N [C _]]. auto.
+Qed.
+
+Theorem replacement_boundary : forall d old tag fields args,
+  valid d old -> schema d tag = Some fields ->
+  Forall2 (fun (p : A -> Prop) a => p a) fields args ->
+  (replace d old (make d tag args) <-> contract (make d tag args)).
+Proof.
+  intros. split.
+  - intros [_ [_ [C _]]]. exact C.
+  - intro C. split; [assumption|eapply constructed; eauto].
+Qed.
+
+Theorem complete_exclusion : forall d v (domain : list nat) remaining,
+  valid d v ->
+  (forall tag fs, schema d tag = Some fs ->
+     exists k, tag = Some k /\ In k domain) ->
+  (forall k, In k domain -> k <> remaining -> test v k = false) ->
+  active v = Some remaining.
+Proof.
+  intros d v domain remaining [_ [_ [fields [E _]]]] H excluded.
+  destruct (H _ _ E) as [k [K I]].
+  destruct (Nat.eq_dec k remaining) as [->|N]; auto.
+  specialize (excluded k I N). apply positive in K. congruence.
+Qed.
+
+Theorem boundary_join : forall d a b (flag : bool),
+  valid d a -> valid d b -> contract (if flag then a else b).
+Proof. intros d a b [] [_ [A1 _]] [_ [B1 _]]; assumption. Qed.
 Definition mutate d (old new : value) i :=
   replace d old new /\ active old = active new /\
   forall j, i <> j -> nth_error (payload old) j = nth_error (payload new) j.

@@ -7,14 +7,34 @@ use crate::{
     parser::{Block, Exit, Expression as E, Statement as S},
 };
 type Scope<'a> = Map<&'a str, Site>;
-struct Collector<'a> {
+struct Collector<'a, 'p> {
+    arrays: Option<&'p crate::parser::arrays::Syntax<'a>>,
     functions: Scope<'a>,
     composites: Scope<'a>,
     ops: Vec<(Site, R)>,
     used: Set<Site>,
     remaining: usize,
 }
-impl<'a> Collector<'a> {
+impl<'a> Collector<'a, '_> {
+    fn path(&mut self, t: Token<'a>, env: &Scope<'a>) -> Result<()> {
+        use crate::parser::arrays::Access;
+        let Some(s) = self.arrays else { return Ok(()) };
+        for step in s
+            .accesses
+            .get(&t.offset)
+            .into_iter()
+            .chain(s.suffixes.get(&t.offset).into_iter().flatten())
+        {
+            match step {
+                Access::Index(open, e) => {
+                    self.emit(*open, R::Select(e.site().offset))?;
+                    self.expr(e, env)?;
+                }
+                Access::Field(k) | Access::Length(k) => self.emit(*k, R::Select(t.offset))?,
+            }
+        }
+        Ok(())
+    }
     fn emit(&mut self, t: Token, r: R) -> Result<()> {
         self.remaining = self.remaining.checked_sub(1).ok_or_else(|| capacity(t))?;
         self.ops.push((t.offset, r));
@@ -24,6 +44,21 @@ impl<'a> Collector<'a> {
         let t = e.site();
         match e {
             E::Atom(n) => {
+                if let Some(items) = self.arrays.and_then(|s| s.literals.get(&n.offset)) {
+                    self.emit(
+                        t,
+                        R::Construct(
+                            items
+                                .iter()
+                                .map(|(k, e)| (k.offset, e.site().offset))
+                                .collect(),
+                        ),
+                    )?;
+                    for (_, e) in items {
+                        self.expr(e, env)?;
+                    }
+                    return Ok(());
+                }
                 let rule = if n.kind == "number" || n.boolean() {
                     R::Literal
                 } else if let Some(&v) = env.get(n.text) {
@@ -39,7 +74,8 @@ impl<'a> Collector<'a> {
                         n.error(format!("unknown value '{}' in generic declaration", n.text))
                     );
                 };
-                self.emit(t, rule)
+                self.emit(t, rule)?;
+                self.path(*n, env)
             }
             E::Borrow(n, kind) => {
                 let root = *env
@@ -129,6 +165,7 @@ impl<'a> Collector<'a> {
                         vec![]
                     };
                     self.emit(*name, R::Replace(root, path, value.site().offset))?;
+                    self.path(*name, &env)?;
                     self.expr(value, &env)?;
                     if matches!(stmt, S::Set { .. }) {
                         self.used.remove(&root);
@@ -223,6 +260,7 @@ impl<'a> Collector<'a> {
 }
 pub(crate) fn discover<'a>(p: &Program<'a>, s: &Templates<'a>) -> Result<Vec<Requirements>> {
     let mut c = Collector {
+        arrays: p.arrays.as_ref(),
         functions: Map::new(),
         composites: p
             .composites

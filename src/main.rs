@@ -214,8 +214,15 @@ fn run() -> Result<(), Report> {
             println!("{}\t{}\t{:?}", token.offset, token.kind, token.text);
         }
     } else if parser::arrays::detect(&tokens).is_some() {
-        let syntax = parser::arrays::parse(&tokens, source.len()).map_err(report)?;
-        println!("{syntax:#?}");
+        let (syntax, templates) =
+            parser::arrays::parse_templates(&tokens, source.len()).map_err(report)?;
+        if templates.parameters.is_empty() {
+            println!("{syntax:#?}");
+        } else {
+            let requirements =
+                check::typed::generics::discover(&syntax, &templates).map_err(report)?;
+            println!("{syntax:#?}\n{templates:#?}\nrequirements_v1 {requirements:#?}");
+        }
     } else if parser::has_templates(&tokens) {
         let (program, templates) =
             parser::parse_module(tokens, source.len(), true).map_err(report)?;

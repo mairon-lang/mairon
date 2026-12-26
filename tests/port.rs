@@ -6575,6 +6575,94 @@ fn arrays_reject_invalid_or_unproved_sources() {
 }
 
 #[test]
+fn aggregate_contract_transport() {
+    let prefix="type S=natural where itself<=100 type Total=natural where itself==100 bundle P{x:S y:S}where itself.x+itself.y==100";
+    for body in [
+        "function f(a:Array<P,2>)->Total{return a[0].x+a[0].y}",
+        "function relay(p:P)->P{return p} function f(a:Array<P,2>)->Total{bind p to relay(a[0]) return p.x+p.y}",
+        "function f(a:Array<Array<P,2>,2>)->Total{start b at a bind old to b[1] set b[1][0] to P{x:30 y:70} return old[0].x+old[0].y}",
+        "function f(a:Array<P,2>,flag:bool)->Total{start p at a[0] if flag {set p to a[1]} return p.x+p.y}",
+        "function f(a:Array<P,2>)->Total{start b at a set b[0] to P{x:b[0].y y:b[0].x} return b[0].x+b[0].y}",
+        "function f(a:Array<P,2>)->Total{start i at 0 while i<a.length {bind t:Total to a[i].x+a[i].y set i to i+1} return 100}",
+        "type Both=natural where itself==200 function f(a:Array<P,2>)->Both{start i at 0 start total at 0 while i<a.length {set total to total+(a[i].x+a[i].y) set i to i+1} return total}",
+        "bundle Bounds{lo:S hi:S}where itself.lo<=itself.hi function f(a:Array<Bounds,1>)->S{return a[0].hi-a[0].lo}",
+        "either E<T>{A B{x:T}} function f(a:Array<E<S>,1>)->S{if a[0]==E<S>.A{return 0} return a[0].x}",
+        "bundle Pair<T>{x:T y:T}where itself.x+itself.y==100 function f(a:Array<Pair<S>,1>)->Total{return a[0].x+a[0].y}",
+        "either E{A B{x:S}} function f(a:Array<E,1>)->S{if a[0]==E.A{return 0} return a[0].x}",
+        "either E{A B C{x:S}} function f(a:Array<E,1>)->S{if a[0]==E.A{return 0} if a[0]==E.B{return 1} return a[0].x}",
+    ]{eprintln!("{body}");forge("check",&format!("{prefix} {body}"),None);}
+    for body in [
+        "function f(a:Array<P,2>)->Total{return a[0].x+a[1].y}",
+        "function f(a:Array<P,2>)->Total{start b at a set b[0].x to 50 return b[0].x+b[0].y}",
+        "function f(a:Array<P,2>)->Total{start b at a bind old to b set b[0] to P{x:30 y:70} return old[0].x+b[0].y}",
+        "either E{A B C{x:S}} function f(a:Array<E,1>)->S{if a[0]==E.A{return 0} return a[0].x}",
+    ]{rejected_array_json("check",&format!("{prefix} {body}"));}
+}
+
+#[test]
+fn aggregate_requirement_reporting_and_import_boundaries() {
+    let dir = std::env::temp_dir().join(format!("forge-template-import-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.mai");
+    let lib = dir.join("lib.mai");
+    fs::write(&entry, "import lib function main()->natural{return 0}").unwrap();
+    let run = |cmd: &str, path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_forge"))
+            .arg(cmd)
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let ordinary = "type A=natural where itself<=9 type B=natural where itself<=9
+        function make<T>()->T{return 1}
+        function local()->natural{bind a:A to make() bind b:B to make() return a+b}";
+    fs::write(&lib, ordinary).unwrap();
+    let result = run("check", &entry);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    fs::write(
+        &lib,
+        format!("{ordinary} function invalid<T>(v:T)->bool{{return missing(v)}}"),
+    )
+    .unwrap();
+    assert!(!run("check", &entry).status.success());
+    fs::write(
+        &lib,
+        format!("{ordinary} function first<T>(v:Array<T,1>)->T{{return v[0]}}"),
+    )
+    .unwrap();
+    let parsed = run("parse", &lib);
+    assert!(parsed.status.success());
+    let output = String::from_utf8(parsed.stdout).unwrap();
+    let (_, requirements) = output.split_once("requirements_v1").unwrap();
+    assert!(requirements.contains("Select") && requirements.contains("Literal"));
+    assert!(run("check", &lib).status.success());
+    let result = run("check", &entry);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("single-module"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn array_template_requirements() {
+    for decl in [
+        "function unused<T>(x:T)->T{return x}",
+        "function first<T>(a:Array<T,2>)->T{return a[0]}",
+        "bundle Box<T>{v:Array<T,2>} function first<T>(b:Box<T>)->T{return b.v[0]}",
+        "either E<T>{Empty Some{x:T}} function first<T>(a:Array<E<T>,1>,fallback:T)->T{if a[0]==E<T>.Some{return a[0].x} return fallback}",
+        "function first<T>(a:Array<Array<T,2>,2>)->T{return a[1][0]}",
+        "function make<T>()->T{return 1} type A=natural where itself<=10 type B=natural where itself<=10 function g()->natural{bind a:A to make() bind b:B to make() return a+b}",
+    ]{eprintln!("{decl}");forge("check",&format!("{decl} function main()->natural{{bind a to [1] return a[0]}}"),None);}
+    for decl in [
+        "function bad<T>(x:T)->T{return missing(x)}",
+        "function bad<T>(x:Array<T,1>)->T{return x[false]}",
+        "function bad<T>(x:Array<T,1>)->T{return x[1]}",
+        "type S=natural where itself<=10 function bad<T>(x:T)->Array<S,2>{return [20,1]}",
+        "function add<T>(x:T)->T{return x+x} function wrap<U>(x:U)->bool{return add(true)}",
+        "bundle Span<T>{a:T b:T}where itself.a<=itself.b function bad<T>(x:T,s:Span<bool>)->T{return x}",
+    ]{rejected_array_json("check",&format!("{decl} function main()->natural{{bind a to [1] return a[0]}}"));}
+}
+
+#[test]
 fn array_enclosing_contracts() {
     let prefix="type S=natural where itself<=100 bundle P{x:S y:S}where itself.x+itself.y==100 function f()->S {start a at [P{x:1 y:99}]";
     forge(

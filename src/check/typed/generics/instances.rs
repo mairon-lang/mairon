@@ -342,8 +342,20 @@ impl<'a> Planner<'a, '_> {
             .ok_or_else(|| site.error("unknown composite"))
     }
     fn alternative(&mut self, e: &E<'a>) -> Result<Option<(Id, usize)>> {
-        let E::Field(base, tag) = e else {
-            return Ok(None);
+        let (base, tag) = match e {
+            E::Field(base, tag) => (base.as_ref(), tag),
+            E::Atom(n) => {
+                let Some(parser::arrays::Access::Field(tag)) = self
+                    .p
+                    .arrays
+                    .as_ref()
+                    .and_then(|s| s.accesses.get(&n.offset))
+                else {
+                    return Ok(None);
+                };
+                (e, tag)
+            }
+            _ => return Ok(None),
         };
         let Some(id) = self.constructor(base)? else {
             return Ok(None);
@@ -391,6 +403,15 @@ impl<'a> Planner<'a, '_> {
         env: &'b mut Locals<'a>,
     ) -> Result<Option<(Id, &'b mut Version)>> {
         match e {
+            E::Atom(n)
+                if self
+                    .p
+                    .arrays
+                    .as_ref()
+                    .is_some_and(|s| s.accesses.contains_key(&n.offset)) =>
+            {
+                Ok(None)
+            }
             E::Atom(n) => Ok(env
                 .get_mut(n.text)
                 .map(|local| (local.ty, &mut local.version))),
@@ -642,6 +663,9 @@ impl<'a> Planner<'a, '_> {
             }
             if let Some(local) = env.get(t.text) {
                 return self.accessed(*t, local.ty, env);
+            }
+            if let Some((ty, _)) = self.alternative(e)? {
+                return Ok(ty);
             }
         }
         match e {
@@ -899,6 +923,14 @@ pub(crate) fn array_instances<'a>(
     use crate::instance::{ArrayArgument, ArrayInstance};
     let mut budget = Specializations::default();
     let mut table = resolve(p, s, budget.types)?;
+    let requirements = discover(p, s)?;
+    crate::council::generic_requirements::check(
+        p,
+        s,
+        &requirements,
+        None,
+        &mut budget.declarations,
+    )?;
     let mut work = vec![];
     let mut base = tokens;
     for (i, f) in p.functions.iter().enumerate() {
@@ -1018,6 +1050,13 @@ pub(crate) fn array_instances<'a>(
             calls: std::mem::take(&mut plan.calls),
         });
     }
+    crate::council::generic_requirements::check_arrays(
+        p,
+        s,
+        &requirements,
+        &rows,
+        &mut budget.instances,
+    )?;
     Ok(rows)
 }
 

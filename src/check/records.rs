@@ -58,11 +58,9 @@ impl Value<'_> {
 
 impl<'a> Checker<'a, '_> {
     fn predicate(
-        state: &State<'_>,
-        site: Token<'_>,
         d: &crate::parser::Composite<'_>,
         root: &str,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<Option<String>, Diagnostic> {
         fn smt(
             e: &Expression<'_>,
             d: &crate::parser::Composite<'_>,
@@ -94,8 +92,34 @@ impl<'a> Checker<'a, '_> {
                 _ => Err(e.site().error("invalid composite predicate")),
             }
         }
-        if let Some(e) = &d.contract {
-            Self::require_projection(state, site, &smt(e, d, root)?, "bundle predicate")?;
+        d.contract.as_ref().map(|e| smt(e, d, root)).transpose()
+    }
+    // Only project from admitted inputs, completed calls or preceding versions.
+    // Fresh roots must instead discharge their predicate after all fields are set.
+    fn established(
+        state: &mut State<'_>,
+        d: &crate::parser::Composite<'_>,
+        root: &str,
+    ) -> Result<(), Diagnostic> {
+        if let Some(claim) = Self::predicate(d, root)? {
+            state.facts.assume(claim);
+        }
+        if !d.variants.is_empty() {
+            let tag = format!("(select tag{} {root})", d.name.offset);
+            state
+                .facts
+                .assume(format!("(and (<= 0 {tag}) (< {tag} {}))", d.variants.len()));
+        }
+        Ok(())
+    }
+    fn check_record(
+        state: &State<'_>,
+        site: Token<'_>,
+        d: &crate::parser::Composite<'_>,
+        root: &str,
+    ) -> Result<(), Diagnostic> {
+        if let Some(claim) = Self::predicate(d, root)? {
+            Self::require_projection(state, site, &claim, "bundle predicate")?;
         }
         Ok(())
     }
@@ -139,7 +163,7 @@ impl<'a> Checker<'a, '_> {
                         .facts
                         .assume(format!("(= (select field{} {out}) {v})", k.offset));
                 }
-                Self::predicate(state, site, declaration, &out)?;
+                Self::check_record(state, site, declaration, &out)?;
             }
             Operation::Test {
                 input,
@@ -152,6 +176,7 @@ impl<'a> Checker<'a, '_> {
                 dependent |= state.facts.calls.arrays.contains(&id);
                 cyclic |= state.facts.calls.loop_arrays.contains(&id);
                 let cmp = if *equal { "=" } else { "distinct" };
+                Self::established(state, d, &format!("arr{id}"))?;
                 state.facts.assume(format!(
                     "(= {out} ({cmp} (select tag{} arr{id}) {variant}))",
                     d.name.offset
@@ -170,6 +195,7 @@ impl<'a> Checker<'a, '_> {
                 for step in steps {
                     match (step, ty) {
                         (Step::Field(at, k), Type::Record(d)) => {
+                            Self::established(state, d, &path)?;
                             if let Some((Some(tag), _, _)) =
                                 members(d).find(|(_, name, _)| name == k)
                             {
@@ -224,7 +250,7 @@ impl<'a> Checker<'a, '_> {
                                     .facts
                                     .assume(format!("(= (select field{name} {key}) {value})"));
                             }
-                            Self::predicate(state, site, d, &key)?;
+                            Self::check_record(state, site, d, &key)?;
                             next = key;
                         } else {
                             next = format!("(store {parent} {index} {next})")

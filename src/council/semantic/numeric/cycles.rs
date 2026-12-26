@@ -34,6 +34,78 @@ pub(crate) struct Region {
 #[derive(Clone, Copy)]
 struct Shift(Option<usize>, Range);
 
+#[derive(Eq, PartialEq, Hash)]
+enum Coordinate {
+    Field(usize),
+    Local(usize),
+    Constant(i128),
+}
+
+// Evaluate an invariant expression over arbitrary values of its nominal
+// inputs. Share a root only for the same resolved owner and coordinates.
+fn image(
+    e: &Term<'_>,
+    replay: &mut Replay<'_, '_>,
+    roots: &mut HashMap<(usize, Vec<Coordinate>), usize>,
+) -> Option<Word> {
+    use crate::check::typed::records::{Operation, Step};
+    replay.spend(1)?;
+    match &e.kind {
+        TermKind::Literal(n) => {
+            let Type::Num(f, _) = e.ty else { return None };
+            Some(Word::literal(f, *n))
+        }
+        TermKind::Arithmetic(op, l, r) => {
+            let x = image(l, replay, roots)?;
+            let y = image(r, replay, roots)?;
+            replay.arithmetic(*op, x, y)
+        }
+        TermKind::Record(op) => {
+            let Operation::Path {
+                owner,
+                steps,
+                value: None,
+            } = op.as_ref()
+            else {
+                return None;
+            };
+            let (Step::Field(_, key), prefix) = steps.split_last()? else {
+                return None;
+            };
+            replay.spend(steps.len())?;
+            let mut ty = owner.declaration.ty;
+            let mut path = vec![];
+            for step in prefix {
+                match (ty, step) {
+                    (Type::Array(shape), Step::Index(_, i, _)) => {
+                        path.push(match &i.kind {
+                            TermKind::Read(x) => Coordinate::Local(x.version),
+                            TermKind::Literal(n) => Coordinate::Constant(*n),
+                            _ => return None,
+                        });
+                        ty = shape.element.ty();
+                    }
+                    (Type::Record(_), Step::Field(_, k)) => {
+                        path.push(Coordinate::Field(k.offset));
+                        ty = replay.ir.records.fields[&k.offset];
+                    }
+                    _ => return None,
+                }
+            }
+            let Type::Record(d) = ty else { return None };
+            d.contract.as_ref()?;
+            let root = match roots.entry((owner.version, path)) {
+                std::collections::hash_map::Entry::Occupied(x) => *x.get(),
+                std::collections::hash_map::Entry::Vacant(x) => {
+                    *x.insert(replay.collections.fresh_root()?)
+                }
+            };
+            replay.abstract_field(root, d, key.offset)
+        }
+        _ => None,
+    }
+}
+
 impl Shift {
     fn merge(self, other: Self) -> Option<Self> {
         (self.0 == other.0).then(|| Self(self.0, self.1.join(other.1)))
@@ -84,6 +156,14 @@ impl Transition {
                 Some(Shift(None, replay.domains.get(&r.name.offset)?.range))
             }
             TermKind::Arithmetic(op, a, b) => {
+                if replay.ir.array_source {
+                    let mut roots = HashMap::new();
+                    if let Some(word) = image(e, replay, &mut roots) {
+                        if !roots.is_empty() {
+                            return Some(Shift(None, word.range));
+                        }
+                    }
+                }
                 let Shift(x, a) = self.expr(a, replay, locals)?;
                 let Shift(y, b) = self.expr(b, replay, locals)?;
                 match op {

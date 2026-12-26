@@ -8,6 +8,7 @@ use crate::{
     Diagnostic,
 };
 use std::collections::{BTreeMap, BTreeSet};
+mod inference;
 
 pub(crate) struct Expansion<'a>(Vec<(Token<'a>, String)>, BTreeSet<usize>);
 
@@ -244,9 +245,8 @@ pub(crate) fn expand<'a>(
             targets.insert(target);
         }
     }
-    let used: BTreeSet<_> = rows.iter().map(|r| r.declaration).collect();
-    if !roots.is_empty() || declarations.keys().any(|d| !used.contains(d)) {
-        return Err(first.error("array modules require concrete uses of generic functions"));
+    if !roots.is_empty() {
+        return Err(first.error("missing ordinary function"));
     }
     let mut out = vec![];
     let mut bytes = budget::SOURCE_BYTES;
@@ -303,6 +303,7 @@ pub(crate) fn expand<'a>(
         fuel,
         slots,
     };
+    inference::check(&mut inventory, p, rows)?;
     for d in &p.composites {
         if !s.parameters.contains_key(&d.name.offset) {
             inventory.symbol(
@@ -387,14 +388,6 @@ pub(crate) fn expand<'a>(
             } else {
                 emit(t, t.kind, t.text)?;
             }
-        }
-    }
-    let concrete: BTreeSet<_> = inventory.keys.keys().map(|(d, _)| *d).collect();
-    for d in &p.composites {
-        if !concrete.contains(&d.name.offset) {
-            return Err(d
-                .name
-                .error("array modules require concrete uses of generic composites"));
         }
     }
     let mut substituted = BTreeSet::new();

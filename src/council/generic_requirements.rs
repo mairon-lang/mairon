@@ -3,7 +3,9 @@
 //! Forge's type table, work list, resolver or generated instance names.
 use crate::{
     check::native::{eval_arithmetic, eval_negate, Arithmetic, Bounds, Comparison, IntRep},
-    instance::{ConcreteType, GenericEvidence, Requirements, Rule as R},
+    instance::{
+        ArrayArgument, ArrayInstance, ConcreteType, GenericEvidence, Requirements, Rule as R,
+    },
     lexer::Token,
     parser::{
         Block, BorrowKind, Composite, Exit, Expression as E, Function, Program, Statement as S,
@@ -28,6 +30,7 @@ enum Ty {
     Unit,
     // Original declaration and interned vector of ordered arguments.
     App(Site, usize),
+    Array(u128, usize),
     // A dependent projection needs a concrete shape. It remains mandatory
     // in the operation stream and the concrete correspondence pass.
     Dependent,
@@ -76,7 +79,7 @@ impl Ty {
             Self::Numeric => NUM,
             Self::Bool => BOOL,
             Self::Unit => UNIT,
-            Self::App(..) => PRODUCT,
+            Self::App(..) | Self::Array(..) => PRODUCT,
             Self::Resource(_) => RESOURCE,
             Self::Loan(..) => LOAN,
             Self::Formal(_) | Self::Dependent => PUBLIC | RESOURCE,
@@ -126,6 +129,7 @@ struct Context<'a> {
     trace: Vec<Token<'a>>,
 }
 struct Kernel<'a, 'p> {
+    arrays: Option<&'p crate::parser::arrays::Syntax<'a>>,
     syntax: &'p Templates<'a>,
     functions: Map<&'a str, &'p Function<'a>>,
     composites: Map<Site, &'p Composite<'a>>,
@@ -193,7 +197,7 @@ impl<'a, 'p> Kernel<'a, 'p> {
         let depth = xs
             .iter()
             .filter_map(|ty| {
-                if let Ty::App(_, i) = ty {
+                if let Ty::App(_, i) | Ty::Array(_, i) = ty {
                     Some(self.depths[*i] + 1)
                 } else {
                     None
@@ -223,6 +227,17 @@ impl<'a, 'p> Kernel<'a, 'p> {
     fn ty(&mut self, t: Token, owner: Site, subst: &[Ty]) -> Result<Ty> {
         self.charge(t, 1)?;
         let children = self.children(t);
+        if let Some(n) = self.syntax.dimensions.get(&t.offset) {
+            let [element] = children else {
+                return Err(t.error("invalid array type"));
+            };
+            let child = self.ty(*element, owner, subst)?;
+            self.require(*element, child, NUM | BOOL | PRODUCT, "array element")?;
+            return Ok(Ty::Array(
+                n.text.parse().map_err(|_| limit(*n))?,
+                self.intern(t, vec![child])?,
+            ));
+        }
         if children.is_empty() {
             if let Some(i) = self.params(owner).iter().position(|p| p.text == t.text) {
                 return subst
@@ -265,6 +280,57 @@ impl<'a, 'p> Kernel<'a, 'p> {
     }
     // Bind concrete contexts using only the supplied identities. Generic
     // replay separately checks these edges and arguments against every call.
+    fn aggregate_argument(
+        &mut self,
+        t: Token<'a>,
+        arg: &ArrayArgument,
+        depth: usize,
+    ) -> Result<Ty> {
+        let rank = depth
+            .checked_add(arg.dimensions.len())
+            .filter(|&n| n < 64)
+            .ok_or_else(|| limit(t))?;
+        self.charge(t, 1 + arg.dimensions.len())?;
+        let mut ty = match arg.leaf {
+            ConcreteType::Natural => Ty::Number(false, None),
+            ConcreteType::Integer => Ty::Number(true, None),
+            ConcreteType::Bool => Ty::Bool,
+            ConcreteType::Refinement(d) => {
+                let r = self
+                    .refinements
+                    .get(&d)
+                    .ok_or_else(|| t.error("unknown nominal refinement"))?;
+                Ty::Number(r.base.text == "integer", Some(d))
+            }
+            ConcreteType::Composite(d) => {
+                let owner = self
+                    .composites
+                    .get(&d)
+                    .ok_or_else(|| t.error("unknown nominal type"))?
+                    .name;
+                if self.params(d).len() != arg.arguments.len() {
+                    return Err(t.error("incorrect nominal argument count"));
+                }
+                let mut xs = vec![];
+                for x in &arg.arguments {
+                    xs.push(self.aggregate_argument(t, x, rank + 1)?);
+                }
+                let key = self.intern(t, xs.clone())?;
+                if !xs.is_empty() {
+                    self.enqueue(owner, xs, &[])?;
+                }
+                Ty::App(d, key)
+            }
+            _ => return Err(t.error("unsupported concrete array argument")),
+        };
+        if !matches!(ty, Ty::App(..)) && !arg.arguments.is_empty() {
+            return Err(t.error("unexpected type arguments"));
+        }
+        for &n in arg.dimensions.iter().rev() {
+            ty = Ty::Array(n, self.intern(t, vec![ty])?);
+        }
+        Ok(ty)
+    }
     fn instances(&mut self, g: &GenericEvidence) -> Result<()> {
         let invalid = || Diagnostic(0, 1, "invalid requirement instance identity".into());
         let refinements = &self.refinements.clone();
@@ -420,6 +486,7 @@ impl<'a, 'p> Kernel<'a, 'p> {
                         Ty::Resource(_) => "linear resource",
                         Ty::Loan(..) => "borrowed reference",
                         Ty::App(d, _) => self.composites[&d].name.text,
+                        Ty::Array(..) => "array",
                         _ => "type parameter with incompatible requirements",
                     }
                 ),
@@ -476,6 +543,19 @@ impl<'a, 'p> Kernel<'a, 'p> {
                         }
                     }
                 }
+            }
+            (Ty::Array(m, i), Ty::Array(n, j)) => {
+                if m != n {
+                    return Err(t.error("array length mismatch"));
+                }
+                let (a, b) = (self.vectors[i][0], self.vectors[j][0]);
+                if matches!((a, b), (Ty::Number(..), Ty::Number(..))) && a != b {
+                    return Err(t.error("array element identity mismatch"));
+                }
+                self.compatible(t, a, b)?;
+            }
+            (Ty::Array(..), Ty::App(..)) | (Ty::App(..), Ty::Array(..)) => {
+                return Err(t.error("array and composite types differ"))
             }
             (Ty::App(d, i), Ty::App(e, j)) => {
                 if d != e {
@@ -638,6 +718,14 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             return Err(base.site().error("invalid constructor"));
         };
         let ty = self.qualifier(*n)?;
+        let tag = if let Some(crate::parser::arrays::Access::Field(k)) =
+            self.db.arrays.and_then(|s| s.accesses.get(&n.offset))
+        {
+            self.eat(*k, R::Select(n.offset))?;
+            Some(*k)
+        } else {
+            tag
+        };
         let Ty::App(d, _) = ty else { unreachable!() };
         let c = self.db.composites[&d];
         if let Some(k) = tag {
@@ -677,7 +765,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 }
             }
             args[i] = Some(actual);
-        } else if let Ty::App(_, i) = actual {
+        } else if let Ty::App(_, i) | Ty::Array(_, i) = actual {
             let xs = self.db.children(formal);
             if xs.len() == self.db.vectors[i].len() {
                 for (j, &child) in xs.iter().enumerate() {
@@ -793,7 +881,80 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
         Ok(out)
     }
+    fn access(
+        &mut self,
+        t: Token<'a>,
+        mut ty: Ty,
+        path: &mut Vec<Site>,
+        env: &Scope<'a>,
+        write: bool,
+    ) -> Result<Ty> {
+        use crate::parser::arrays::Access;
+        let Some(s) = self.db.arrays else {
+            return Ok(ty);
+        };
+        for step in s
+            .accesses
+            .get(&t.offset)
+            .into_iter()
+            .chain(s.suffixes.get(&t.offset).into_iter().flatten())
+        {
+            match step {
+                Access::Index(k, index) => {
+                    self.eat(*k, R::Select(index.site().offset))?;
+                    let v = self.expr(index, env)?;
+                    self.db.require(*k, v.ty, NUM, "array index")?;
+                    ty = match ty {
+                        Ty::Array(n, i) => {
+                            if v.constant.is_some_and(|x| x < 0 || x as u128 >= n) {
+                                return Err(k.error("invalid constant array index"));
+                            }
+                            self.db.vectors[i][0]
+                        }
+                        Ty::Formal(_) | Ty::Dependent => {
+                            self.db.require(*k, ty, PRODUCT, "indexable array")?;
+                            Ty::Dependent
+                        }
+                        _ => return Err(k.error("expected array")),
+                    };
+                    // Only stable source coordinates may share tag facts.
+                    // Mutable or computed indices remain site-specific.
+                    let id = match index {
+                        E::Atom(i) if i.kind == "number" => i
+                            .text
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| usize::MAX.checked_sub(n))
+                            .filter(|&n| n > usize::MAX / 2),
+                        E::Atom(i) if !s.accesses.contains_key(&i.offset) => {
+                            env.get(i.text).filter(|v| !v.mutable).map(|v| v.site)
+                        }
+                        _ => None,
+                    };
+                    path.push(id.unwrap_or(k.offset));
+                }
+                Access::Length(k) if matches!(ty, Ty::Array(..)) => {
+                    self.eat(*k, R::Select(t.offset))?;
+                    if write {
+                        return Err(k.error("immutable length"));
+                    }
+                    ty = Ty::Number(false, None);
+                }
+                Access::Length(k) | Access::Field(k) => {
+                    self.eat(*k, R::Select(t.offset))?;
+                    if matches!(ty, Ty::Array(..)) {
+                        return Err(k.error("unknown array field"));
+                    }
+                    ty = self.project(ty, *k, path)?;
+                }
+            }
+        }
+        Ok(ty)
+    }
     fn expr(&mut self, e: &E<'a>, env: &Scope<'a>) -> Result<Value> {
+        self.contextual(e, env, None)
+    }
+    fn contextual(&mut self, e: &E<'a>, env: &Scope<'a>, expected: Option<Ty>) -> Result<Value> {
         let t = e.site();
         match e {
             E::Atom(n) if n.boolean() || n.kind == "number" => {
@@ -805,6 +966,50 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 }
             }
             E::Atom(n) => {
+                if let Some(items) = self.db.arrays.and_then(|s| s.literals.get(&n.offset)) {
+                    self.eat(
+                        t,
+                        R::Construct(
+                            items
+                                .iter()
+                                .map(|(k, e)| (k.offset, e.site().offset))
+                                .collect(),
+                        ),
+                    )?;
+                    let declared = match expected {
+                        Some(Ty::Array(_, i)) => Some(self.db.vectors[i][0]),
+                        _ => None,
+                    };
+                    let mut element = declared.unwrap_or(Ty::Dependent);
+                    for (k, e) in items {
+                        let v = self.contextual(e, env, declared)?;
+                        self.db
+                            .require(*k, v.ty, NUM | BOOL | PRODUCT, "array initializer")?;
+                        self.check_value(*k, v, element)?;
+                        if matches!(element, Ty::Dependent | Ty::Literal(..)) {
+                            element = v.ty;
+                        }
+                    }
+                    return Ok(
+                        Ty::Array(items.len() as u128, self.db.intern(t, vec![element])?).into(),
+                    );
+                }
+                if !env.contains_key(n.text)
+                    && self
+                        .db
+                        .arrays
+                        .is_some_and(|s| s.accesses.contains_key(&n.offset))
+                {
+                    let (ty, tag, arity) = self.constructor(e)?;
+                    if arity != 0 && !self.tests.contains(&t.offset) {
+                        return Err(t.error("missing alternative payload"));
+                    }
+                    if let (Ty::App(d, _), Some(v)) = (ty, tag) {
+                        self.qualifiers.insert(t.offset, (d, v));
+                        self.facts.insert(vec![t.offset], Set::from([v]));
+                    }
+                    return Ok(ty.into());
+                }
                 let x = self.lookup(*n, env)?;
                 self.db.charge(t, self.loans.len())?;
                 if self.loans.iter().any(|&(site, _)| site == x.site)
@@ -820,7 +1025,16 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         self.db.layout(t, x.ty, &mut Set::new(), true)?;
                     }
                 }
-                self.paths.insert(t.offset, vec![x.site]);
+                let mut path = vec![x.site];
+                let ty = self.access(*n, x.ty, &mut path, env, false)?;
+                self.paths.insert(t.offset, path);
+                if self
+                    .db
+                    .arrays
+                    .is_some_and(|s| s.accesses.contains_key(&n.offset))
+                {
+                    return Ok(ty.into());
+                }
                 // A guard may exclude this caller. Leave path-sensitive
                 // caller facts to concrete verification after a split.
                 if self.entry_path || self.context.inputs.is_empty() {
@@ -856,7 +1070,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                         return Err(k.error("duplicate initializer"));
                     }
                     let (expected, field) = self.field(ty, *k, tag)?;
-                    let actual = self.expr(x, env)?;
+                    let actual = self.contextual(x, env, Some(expected))?;
                     self.check_value(*k, actual, expected)?;
                     self.copy(x, &[t.offset, field])?;
                 }
@@ -1020,10 +1234,10 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     mutable,
                 } => {
                     self.eat(*name, R::Bind(value.site().offset, *mutable))?;
-                    let actual = self.expr(value, &env)?;
+                    let context = annotation.map(|a| self.ty(a.name)).transpose()?;
+                    let actual = self.contextual(value, &env, context)?;
                     self.copy(value, &[name.offset])?;
-                    let ty = if let Some(ann) = annotation {
-                        let expected = self.ty(ann.name)?;
+                    let ty = if let Some(expected) = context {
                         self.check_value(*name, actual, expected)?;
                         expected
                     } else if *mutable {
@@ -1068,10 +1282,19 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     )?;
                     let mut ty = v.ty;
                     let mut dst = vec![v.site];
+                    ty = self.access(*name, ty, &mut dst, &env, true)?;
+                    if self
+                        .db
+                        .arrays
+                        .is_some_and(|s| s.accesses.contains_key(&name.offset))
+                    {
+                        self.db.charge(*name, self.facts.len())?;
+                        self.facts.retain(|p, _| p.first() != Some(&v.site));
+                    }
                     for k in path {
                         ty = self.project(ty, *k, &mut dst)?;
                     }
-                    let actual = self.expr(value, &env)?;
+                    let actual = self.contextual(value, &env, Some(ty))?;
                     self.check_value(*name, actual, ty)?;
                     self.db.require(*name, v.ty, PUBLIC, "replaceable value")?;
                     if path.is_empty() {
@@ -1133,7 +1356,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             }
             Exit::Return(x) => {
                 self.eat(x.site(), R::Transfer)?;
-                let value = self.expr(x, env)?;
+                let value = self.contextual(x, env, Some(self.result))?;
                 self.check_value(x.site(), value, self.result)?;
                 self.finish_scope(x.site(), env, None)?;
                 return Ok(Continuation::both(false));
@@ -1315,6 +1538,10 @@ impl Kernel<'_, '_> {
         if copying {
             self.require(t, ty, PUBLIC, "copyable value")?;
         }
+        if let Ty::Array(_, i) = ty {
+            self.charge(t, 1)?;
+            return self.layout(t, self.vectors[i][0], path, true);
+        }
         let Ty::App(d, i) = ty else { return Ok(()) };
         if path.len() >= 64 {
             return Err(limit(t));
@@ -1344,7 +1571,28 @@ pub(crate) fn check<'a>(
     instances: Option<&GenericEvidence>,
     remaining: &mut usize,
 ) -> Result<()> {
+    replay(p, s, records, instances, &[], remaining)
+}
+
+pub(crate) fn check_arrays<'a>(
+    p: &Program<'a>,
+    s: &Templates<'a>,
+    records: &[Requirements],
+    rows: &[ArrayInstance],
+    remaining: &mut usize,
+) -> Result<()> {
+    replay(p, s, records, None, rows, remaining)
+}
+fn replay<'a>(
+    p: &Program<'a>,
+    s: &Templates<'a>,
+    records: &[Requirements],
+    instances: Option<&GenericEvidence>,
+    aggregate: &[ArrayInstance],
+    remaining: &mut usize,
+) -> Result<()> {
     let mut db = Kernel {
+        arrays: p.arrays.as_ref(),
         syntax: s,
         functions: p.functions.iter().map(|f| (f.name.text, f)).collect(),
         composites: p.composites.iter().map(|c| (c.name.offset, c)).collect(),
@@ -1478,6 +1726,29 @@ pub(crate) fn check<'a>(
     }
     if let Some(g) = instances {
         db.instances(g)?;
+    }
+    if !aggregate.is_empty() {
+        let owners: Map<_, _> = p
+            .functions
+            .iter()
+            .map(|f| (f.name.offset, f.name))
+            .collect();
+        for row in aggregate {
+            let &t = owners
+                .get(&row.declaration)
+                .ok_or_else(|| Diagnostic(0, 1, "unknown aggregate owner".into()))?;
+            if row.arguments.len() != db.params(t.offset).len() {
+                return Err(t.error("invalid aggregate instance arity"));
+            }
+            if row.arguments.is_empty() {
+                continue;
+            }
+            let mut args = vec![];
+            for arg in &row.arguments {
+                args.push(db.aggregate_argument(t, arg, 0)?);
+            }
+            db.enqueue(t, args, &[])?;
+        }
     }
     while let Some(context) = db.queue.pop_front() {
         db.active.clone_from(&context.trace);

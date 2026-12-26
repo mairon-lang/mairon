@@ -1,6 +1,6 @@
 # Grammar accepted by the prototype
 
-Use these additions for source-only array modules. Keep one file of refinements, public copyable composites and pure local functions. Generic declarations need concrete uses. Omit imports, effects, resources, loans and protected values at every depth.
+Use these additions for source-only array modules. Keep one file of refinements, public copyable composites and pure local functions. Unused generic declarations still undergo requirement checks. Match array dimensions and ordered nominal type arguments exactly, even for refinements with equal bounds. Omit imports, effects, resources, loans and protected values at every depth.
 
 ```ebnf
 array_type = "Array" "<" (scalar | array_type | nominal_type | type_parameter) "," digits ">" ;

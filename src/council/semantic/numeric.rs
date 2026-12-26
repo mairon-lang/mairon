@@ -92,6 +92,7 @@ impl Coverage {
 #[derive(Clone, Default)]
 struct Locals {
     active: HashMap<usize, usize>,
+    excluded_tags: HashMap<usize, HashSet<usize>>,
     words: ValueFacts<Word>,
     comparisons: HashMap<(Origin, Origin, i64), bool>,
 }
@@ -146,6 +147,7 @@ impl Difference {
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Origin {
+    Field(usize, usize),
     Element(usize),
     Header(usize, usize),
     Local(usize),
@@ -522,7 +524,25 @@ struct Replay<'a, 'r> {
 
 impl Replay<'_, '_> {
     fn arithmetic(&mut self, op: Arithmetic, left: Word, right: Word) -> Option<Word> {
-        let mut result = left.arithmetic(op, right, &mut self.relations)?;
+        let mark = self.relations.len();
+        if op == Arithmetic::Subtract {
+            if let Some(diff) = Difference::between(left, right) {
+                for cmp in [
+                    Comparison::Equal,
+                    Comparison::GreaterEqual,
+                    Comparison::Greater,
+                    Comparison::LessEqual,
+                    Comparison::Less,
+                ] {
+                    if self.collections.relates(left, cmp, right) {
+                        self.relations.assume(diff, cmp);
+                    }
+                }
+            }
+        }
+        let result = left.arithmetic(op, right, &mut self.relations);
+        self.relations.restore(mark);
+        let mut result = result?;
         if let (None, Some(left_off), Some(right_off)) = (result.offset, left.offset, right.offset)
         {
             if let Some(exact) = self
@@ -543,7 +563,7 @@ impl Replay<'_, '_> {
                     result.with_origin(self.arithmetic_origins.origin(op, left_off, right_off));
             }
         }
-        Some(result)
+        self.collections.restrict(result)
     }
 
     fn refined_word(&self, family: NumFamily, contract: usize) -> Option<Word> {
@@ -877,6 +897,8 @@ impl Replay<'_, '_> {
                         [Some(edge), None] | [None, Some(edge)] => {
                             locals.retain_refinements(edge);
                             locals.comparisons.clone_from(&edge.comparisons);
+                            locals.active.clone_from(&edge.active);
+                            locals.excluded_tags.clone_from(&edge.excluded_tags);
                         }
                         [Some(a), Some(b)] if self.ir.array_source => {
                             locals.join_refinements(a, b, |w, x, y| w.range = x.range.join(y.range))
@@ -1069,8 +1091,14 @@ impl Replay<'_, '_> {
                 {
                     if outcome == equal {
                         locals.active.insert(root, variant);
-                    } else if count == 2 {
-                        locals.active.insert(root, 1 - variant);
+                    } else {
+                        let excluded = locals.excluded_tags.entry(root).or_default();
+                        excluded.insert(variant);
+                        if excluded.len() + 1 == count {
+                            if let Some(only) = (0..count).find(|x| !excluded.contains(x)) {
+                                locals.active.insert(root, only);
+                            }
+                        }
                     }
                 }
             }

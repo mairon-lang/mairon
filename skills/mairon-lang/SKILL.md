@@ -5,7 +5,7 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
-Use fixed-length arrays with `forge check` in one file of pure local functions. Nest arrays and public copyable composites. Use finite named refinements for numerical leaves of immutable parameters. Match every dimension and nominal type at calls and returns. Annotate empty lists. Prove both bounds and intermediate arithmetic at every bracket. Guard Either payloads separately. Use `bind` for snapshots and `start` for independently mutable values. A write checks indices before evaluating the replacement against the old value. Preserve enclosing predicates. Array modules cannot be built or certified.
+Use fixed-length arrays with `forge check` in one file of pure local functions. Nest arrays and public copyable composites. Use finite named refinements for numerical leaves of immutable parameters. Match every dimension and nominal type at calls and returns. Annotate empty lists. Prove both bounds and intermediate arithmetic at every bracket. Guard Either payloads by selecting their alternative or excluding all others. Use `bind` for snapshots and `start` for independently mutable values. A write checks indices before evaluating the replacement against the old value. Preserve enclosing predicates. Use related fields from the same element and version: a sum guaranteed for one bundle need not hold across two. Array modules cannot be built or certified.
 
 ```mairon
 type Score = natural where itself <= 100

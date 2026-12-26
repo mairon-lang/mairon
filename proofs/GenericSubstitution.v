@@ -77,6 +77,50 @@ Proof.
 Qed.
 End Contracts.
 
+(* The original owner and site determine the constraints. A concrete
+   signature cannot supply the expected type of the call that chose it. *)
+Section Correspondence.
+Record constraint := anchors {
+  operand : option ty;
+  expected : option ty;
+  default_type : option ty
+}.
+Definition choose (c : constraint) :=
+  match operand c with
+  | Some t => Some t
+  | None => match expected c with
+            | Some t => Some t | None => default_type c end
+  end.
+Variable source : nat -> nat -> nat * list constraint.
+Variable instances : nat -> nat * list ty.
+Hypothesis deduplicated : forall i j, instances i = instances j -> i = j.
+Definition corresponds owner site target :=
+  fst (source owner site) = fst (instances target) /\
+  Forall2 (fun c t => choose c = Some t)
+    (snd (source owner site)) (snd (instances target)).
+
+Lemma ordered_choices : forall cs xs ys,
+  Forall2 (fun c t => choose c = Some t) cs xs ->
+  Forall2 (fun c t => choose c = Some t) cs ys -> xs = ys.
+Proof.
+  intros cs xs ys H. revert ys. induction H; intros ys K; inversion K; subst; auto.
+  f_equal; [congruence|auto].
+Qed.
+Theorem unique_original_target : forall owner site i j,
+  corresponds owner site i -> corresponds owner site j -> i = j.
+Proof.
+  intros o s i j [D A] [E B]. apply deduplicated.
+  rewrite (surjective_pairing (instances i)), (surjective_pairing (instances j)).
+  f_equal; [congruence|eapply ordered_choices; eauto].
+Qed.
+End Correspondence.
+
+Theorem aggregate_requirements : forall S local called s r args (st : S),
+  satisfies S (local ++ called) (map (subst s) (map (subst r) args)) st <->
+  let concrete := map (subst (fun p => subst s (r p))) args in
+  satisfies S local concrete st /\ satisfies S called concrete st.
+Proof. intros. rewrite transitive_substitution. apply inherited. Qed.
+
 (* A call edge supplies an ordered argument substitution and a state
    transition. A guard may restrict when a callee obligation is needed.
    The graph, substitutions and transitions are premises of the model. *)

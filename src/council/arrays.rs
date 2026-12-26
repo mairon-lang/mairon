@@ -67,7 +67,7 @@ fn nominal_predicates_and_aggregate_targets_are_source_bound() {
     let text = "type S=natural where itself<=10 bundle P{x:S}where itself.x<=5 bundle Q{x:S}
         function a()->Array<P,1>{return [P{x:1}]} function b()->Array<P,1>{return [P{x:2}]}
         function f()->Array<P,1>{return a()}";
-    for change in 0..3 {
+    for change in 0..4 {
         mutate(text, |ir| {
             let q = *ir.records.declarations.values().last().unwrap();
             match change {
@@ -83,6 +83,9 @@ fn nominal_predicates_and_aggregate_targets_are_source_bound() {
                         panic!()
                     };
                     *target = 1;
+                }
+                3 => {
+                    ir.records.declarations.pop_first();
                 }
                 _ => {
                     let End::Return { value, .. } = &mut ir.functions[2].body.exit else {
@@ -113,6 +116,103 @@ fn aggregate_replay_requires_predicates_and_active_payloads() {
 }
 
 #[test]
+fn aggregate_requirements_are_ordered_and_share_replay_work() {
+    use crate::check::typed::generics::discover;
+    let text = "function head<T>(a:Array<T,2>)->T{return a[0]}
+        function relay<U>(x:Array<U,2>)->U{return head(x)}
+        function main()->natural{return 1}";
+    let tokens = lexer::lex(text).unwrap();
+    let (p, s) = arrays::parse_templates(&tokens, text.len()).unwrap();
+    let evidence = discover(&p, &s).unwrap();
+    let check = |proof: &[crate::instance::Requirements], fuel: &mut usize| {
+        super::generic_requirements::check(&p, &s, proof, None, fuel)
+    };
+    let mut fuel = 524288;
+    check(&evidence, &mut fuel).unwrap();
+    let cost = 524288 - fuel;
+    check(&evidence, &mut { cost }).unwrap();
+    let error = check(&evidence, &mut { cost - 1 }).unwrap_err();
+    assert!(error.2.text.contains("capacity exhausted"));
+    for change in 0..4 {
+        let mut bad = evidence.clone();
+        match change {
+            0 => {
+                bad[0].operations.pop();
+            }
+            1 => bad[0].operations[0].0 += 1,
+            2 => bad[0].operations[0].1 = crate::instance::Rule::Literal,
+            _ => bad.swap(0, 1),
+        }
+        assert!(check(&bad, &mut 524288).is_err());
+    }
+}
+
+#[test]
+fn ordered_nested_aggregate_edges_follow_original_owners() {
+    let text = "type A=natural where itself<=10 type B=natural where itself<=10
+        bundle Box<T>{v:T}
+        function inner<X,Y>(x:Array<Box<X>,1>,y:Array<Box<Y>,1>)->bool{return true}
+        function outer<T,U>(a:Array<Box<T>,1>,b:Array<Box<U>,1>)->bool{return inner(a,b)}
+        function f(a:Array<Box<A>,1>,b:Array<Box<B>,1>)->bool{
+            bind first to outer(a,b) return outer(b,a)}";
+    let tokens = lexer::lex(text).unwrap();
+    let (p, s) = arrays::parse_templates(&tokens, text.len()).unwrap();
+    for change in 0..4 {
+        let mut rows =
+            crate::check::typed::generics::array_instances(&p, &s, tokens.len()).unwrap();
+        super::generic::arrays::expand(&tokens, &p, &s, &rows).unwrap();
+        let (root, rest) = rows.split_first_mut().unwrap();
+        let (first, second) = rest.split_at_mut(1);
+        match change {
+            0 => first[0].arguments.swap(0, 1),
+            1 => std::mem::swap(&mut first[0].calls, &mut second[0].calls),
+            2 => std::mem::swap(&mut first[0].calls, &mut root.calls),
+            _ => {
+                let (site, target) = root.calls.pop_first().unwrap();
+                root.calls.insert(site + 1, target);
+            }
+        }
+        assert!(super::generic::arrays::expand(&tokens, &p, &s, &rows).is_err());
+    }
+}
+
+#[test]
+fn result_context_selects_the_original_nominal_instance() {
+    for (params, arg) in [("", ""), ("x:T", "1")] {
+        for reversed in [false, true] {
+            let template = format!("function make<T>({params})->T{{return 1}}");
+            let root=format!("function f()->natural{{bind m to [true] bind a:A to make({arg}) bind b:B to make({arg}) return a+b}}");
+            let body = if reversed {
+                format!("{root} {template}")
+            } else {
+                format!("{template} {root}")
+            };
+            let text =
+                format!("type A=natural where itself<=10 type B=natural where itself<=10 {body}");
+            let tokens = lexer::lex(&text).unwrap();
+            let (p, s) = arrays::parse_templates(&tokens, text.len()).unwrap();
+            let mut rows =
+                crate::check::typed::generics::array_instances(&p, &s, tokens.len()).unwrap();
+            for redirect in [false, true] {
+                if redirect {
+                    let mut calls = rows[0].calls.values_mut();
+                    std::mem::swap(calls.next().unwrap(), calls.next().unwrap());
+                }
+                let valid = (|| {
+                    let expanded = super::generic::arrays::expand(&tokens, &p, &s, &rows)?;
+                    let parsed = [expanded.parse()?];
+                    let imports = [HashMap::new()];
+                    let project = AdmittedProject::untrusted_fixture(&parsed, &imports).unwrap();
+                    let ir = TypedProject::resolve(&parsed, &imports, project.source_digest())?;
+                    super::semantic::replay(&ir, &project, &[]).map(drop)
+                })();
+                assert_eq!(valid.is_err(), redirect, "{text}: {valid:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn replay_checks_inferred_arguments_even_with_equal_refinement_domains() {
     let text = "type A=natural where itself<=10 type B=natural where itself<=10
         function id<T>(x:T)->T{return x}
@@ -125,7 +225,12 @@ fn replay_checks_inferred_arguments_even_with_equal_refinement_domains() {
             let mut calls = rows[0].calls.values_mut();
             std::mem::swap(calls.next().unwrap(), calls.next().unwrap());
         }
-        let expanded = super::generic::arrays::expand(&tokens, &p, &s, &rows).unwrap();
+        let expansion = super::generic::arrays::expand(&tokens, &p, &s, &rows);
+        if redirect {
+            assert!(expansion.is_err());
+            continue;
+        }
+        let expanded = expansion.unwrap();
         let parsed = [expanded.parse().unwrap()];
         let imports = [HashMap::new()];
         let project = AdmittedProject::untrusted_fixture(&parsed, &imports).unwrap();

@@ -32,6 +32,9 @@ enum Node {
 
 #[derive(Default)]
 pub(super) struct Collections {
+    checked: HashSet<usize>,
+    limits: HashMap<Origin, Range>,
+    predicates: HashSet<(Offset, Comparison, Offset)>,
     pub(super) tests: HashMap<usize, (usize, usize, bool, usize)>,
     variants: HashMap<usize, usize>,
     fields: HashMap<(usize, usize), Component>,
@@ -49,6 +52,50 @@ pub(super) struct Collections {
 }
 
 impl Collections {
+    pub(super) fn restrict(&self, mut w: Word) -> Option<Word> {
+        if let Some(Offset {
+            origin: Some(origin),
+            delta,
+        }) = w.offset
+        {
+            if let Some(r) = self.limits.get(&origin) {
+                let lo = r.0.checked_add(delta.into())?;
+                let hi = r.1.checked_add(delta.into())?;
+                w.range = Range(w.range.0.max(lo), w.range.1.min(hi));
+                if w.range.0 > w.range.1 {
+                    return None;
+                }
+                if let Some(n) = w.range.singleton() {
+                    w.residue = Residue::literal(n);
+                }
+            }
+        }
+        Some(w)
+    }
+    fn bound(&mut self, w: Word, r: Range) -> Option<()> {
+        if let Some(Offset {
+            origin: Some(origin),
+            delta,
+        }) = w.offset
+        {
+            let r = Range(
+                r.0.checked_sub(delta.into())?,
+                r.1.checked_sub(delta.into())?,
+            );
+            self.limits
+                .entry(origin)
+                .and_modify(|old| {
+                    *old = Range(old.0.max(r.0), old.1.min(r.1));
+                })
+                .or_insert(r);
+        }
+        Some(())
+    }
+    pub(super) fn relates(&self, left: Word, op: Comparison, right: Word) -> bool {
+        left.offset.zip(right.offset).is_some_and(|(a, b)| {
+            self.predicates.contains(&(a, op, b)) || self.predicates.contains(&(b, op.swapped(), a))
+        })
+    }
     pub(super) fn literal_range(&self, version: usize) -> Option<Range> {
         self.literals.get(self.roots.get(&version)?)?.1
     }
@@ -97,6 +144,21 @@ impl Collections {
             self.coordinates.insert((fork, join.version), words);
         }
         if inputs.iter().any(Option::is_some) {
+            let mut tags = inputs.iter().zip(edges).filter_map(|(input, edge)| {
+                let id = (*input)?;
+                Some(
+                    edge.as_ref()?
+                        .active
+                        .get(&id)
+                        .or_else(|| self.variants.get(&id))
+                        .copied(),
+                )
+            });
+            if let Some(Some(tag)) = tags.next() {
+                if tags.all(|other| other == Some(tag)) {
+                    self.variants.insert(join.version, tag);
+                }
+            }
             self.roots.insert(join.version, join.version);
             self.nodes.insert(join.version, Node::Join { fork, inputs });
         }
@@ -205,17 +267,40 @@ fn equal(a: Word, b: Word, locals: &Locals, edge: Option<(Guard, usize)>) -> Opt
 }
 
 impl Replay<'_, '_> {
-    fn predicate(&mut self, d: &crate::parser::Composite<'_>, root: usize) -> Option<()> {
+    pub(super) fn abstract_field(
+        &mut self,
+        root: usize,
+        d: &crate::parser::Composite<'_>,
+        key: usize,
+    ) -> Option<Word> {
+        if !self.collections.checked.contains(&root) {
+            self.predicate(d, root, true)?;
+            self.collections.checked.insert(root);
+        }
+        let Component::Scalar(Some(w)) = *self.collections.fields.get(&(root, key))? else {
+            return None;
+        };
+        self.collections.restrict(w)
+    }
+    fn predicate(
+        &mut self,
+        d: &crate::parser::Composite<'_>,
+        root: usize,
+        established: bool,
+    ) -> Option<()> {
         use crate::parser::Expression as E;
-        fn range(
+        fn operand(
             replay: &mut Replay<'_, '_>,
             d: &crate::parser::Composite<'_>,
             root: usize,
             e: &E<'_>,
-        ) -> Option<Range> {
+        ) -> Option<Word> {
+            replay.spend(1)?;
             replay.spend(1)?;
             let r = match e {
-                E::Atom(n) if n.kind == "number" => Range::literal(n.integer().ok()?),
+                E::Atom(n) if n.kind == "number" => {
+                    Word::literal(NumFamily::Natural, n.integer().ok()?)
+                }
                 E::Field(base, k) if matches!(**base,E::Atom(t) if t.text=="itself") => {
                     replay.spend(d.fields.len())?;
                     let (f, _) = d.fields.iter().find(|(f, _)| f.text == k.text)?;
@@ -224,8 +309,20 @@ impl Replay<'_, '_> {
                         return None;
                     };
                     match replay.collections.fields.get(&(root, f.offset)) {
-                        Some(Component::Scalar(Some(word))) => word.range,
-                        _ => replay.domains.get(&domain?.name.offset)?.range,
+                        Some(Component::Scalar(Some(word))) => {
+                            replay.collections.restrict(*word)?
+                        }
+                        None => {
+                            let word = replay
+                                .refined_word(NumFamily::Natural, domain?.name.offset)?
+                                .with_origin(Origin::Field(root, f.offset));
+                            replay
+                                .collections
+                                .fields
+                                .insert((root, f.offset), Component::Scalar(Some(word)));
+                            word
+                        }
+                        _ => return None,
                     }
                 }
                 E::Binary(op, l, r) => {
@@ -235,21 +332,20 @@ impl Replay<'_, '_> {
                         "*" => Arithmetic::Multiply,
                         _ => return None,
                     };
-                    range(replay, d, root, l)?.arithmetic(
-                        arithmetic,
-                        range(replay, d, root, r)?,
-                        NumFamily::Natural,
-                    )?
+                    let a = operand(replay, d, root, l)?;
+                    let b = operand(replay, d, root, r)?;
+                    replay.arithmetic(arithmetic, a, b)?
                 }
                 _ => return None,
             };
-            (r.0 >= 0 && r.fits_native()).then_some(r)
+            (r.range.0 >= 0 && r.range.fits_native()).then_some(r)
         }
         let Some(e) = &d.contract else {
             return Some(());
         };
         let mut pending = vec![e];
         while let Some(expr) = pending.pop() {
+            self.spend(1)?;
             let E::Binary(op, l, r) = expr else {
                 return None;
             };
@@ -257,8 +353,37 @@ impl Replay<'_, '_> {
                 pending.extend([l.as_ref(), r.as_ref()]);
                 continue;
             }
-            let a = range(self, d, root, l)?;
-            let b = range(self, d, root, r)?;
+            let left = operand(self, d, root, l)?;
+            let right = operand(self, d, root, r)?;
+            let (a, b) = (left.range, right.range);
+            let cmp = Comparison::resolve(*op).ok()?;
+            let relation = left.offset.zip(right.offset).map(|(a, b)| (a, cmp, b));
+            if established {
+                if let Some(key) = relation {
+                    self.collections.predicates.insert(key);
+                }
+                let (x, y) = match op.text {
+                    "==" => (b, a),
+                    "<" => (
+                        Range(a.0, b.1.checked_sub(1)?),
+                        Range(a.0.checked_add(1)?, b.1),
+                    ),
+                    "<=" => (Range(a.0, b.1), Range(a.0, b.1)),
+                    ">" => (
+                        Range(b.0.checked_add(1)?, a.1),
+                        Range(b.0, a.1.checked_sub(1)?),
+                    ),
+                    ">=" => (Range(b.0, a.1), Range(b.0, a.1)),
+                    "!=" => continue,
+                    _ => return None,
+                };
+                self.collections.bound(left, x)?;
+                self.collections.bound(right, y)?;
+                continue;
+            }
+            if self.collections.relates(left, cmp, right) {
+                continue;
+            }
             let ok = match op.text {
                 "==" => a.singleton().is_some() && a == b,
                 "!=" => a.1 < b.0 || b.1 < a.0,
@@ -333,7 +458,8 @@ impl Replay<'_, '_> {
                     let child = self.component(v, self.ir.records.fields[&k.offset], c, locals)?;
                     self.collections.fields.insert((id, k.offset), child);
                 }
-                self.predicate(declaration, id)?;
+                self.predicate(declaration, id, false)?;
+                self.collections.checked.insert(id);
                 Some(Component::Root(id))
             }
             Operation::Test {
@@ -365,6 +491,12 @@ impl Replay<'_, '_> {
                     };
                     match (ty, step) {
                         (Type::Record(d), Step::Field(_, k)) => {
+                            // Opaque parameter, call, join and loop roots have the
+                            // declared invariant, never the identity of a prior root.
+                            if !self.collections.checked.contains(&root) {
+                                self.predicate(d, root, true)?;
+                                self.collections.checked.insert(root);
+                            }
                             self.spend(d.fields.len() + d.variants.len())?;
                             for (_, fields) in &d.variants {
                                 self.spend(fields.len())?;
@@ -384,7 +516,12 @@ impl Replay<'_, '_> {
                             current = if let Some(&child) =
                                 self.collections.fields.get(&(root, k.offset))
                             {
-                                child
+                                match child {
+                                    Component::Scalar(Some(w)) => {
+                                        Component::Scalar(Some(self.collections.restrict(w)?))
+                                    }
+                                    _ => child,
+                                }
                             } else {
                                 let child = match ty {
                                     Type::Array(_) | Type::Record(_) => {
@@ -447,7 +584,8 @@ impl Replay<'_, '_> {
                                 }
                             }
                             self.collections.fields.insert((next, key), current);
-                            self.predicate(d, next)?;
+                            self.predicate(d, next, false)?;
+                            self.collections.checked.insert(next);
                         } else {
                             let i = coordinate?;
                             match current {
