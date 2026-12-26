@@ -5,7 +5,18 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
-Use fixed-length arrays with `forge check` in one file of pure local functions. Use Boolean or finite named whole-number elements for parameters. Calls require identical counts and element types. Annotate empty lists and supply a common element context where needed. Use a public whole-number index and establish both bounds through refinements or guards. Signed indices need a nonnegative lower bound. Keep every intermediate calculation valid. Use `bind` to capture a snapshot and `start` to create an independently mutable value. `set a[i] to v` checks i before evaluating v against the old value. `set a to b` requires identical array types. Parameters remain immutable. Array modules cannot be built or certified.
+Use fixed-length arrays with `forge check` in one file of pure local functions. Nest arrays and public copyable composites. Use finite named refinements for numerical leaves of immutable parameters. Match every dimension and nominal type at calls and returns. Annotate empty lists. Prove both bounds and intermediate arithmetic at every bracket. Guard Either payloads separately. Use `bind` for snapshots and `start` for independently mutable values. A write checks indices before evaluating the replacement against the old value. Preserve enclosing predicates. Array modules cannot be built or certified.
+
+```mairon
+type Score = natural where itself <= 100
+bundle Row<T> { cells: Array<T, 2> }
+function main() -> Score {
+    start rows at [Row<Score>{cells:[1,2]}]
+    bind old to rows
+    set rows[0].cells[1] to 9
+    return old[0].cells[1]
+}
+```
 
 Use a strict bound and a constant counter step on every continuing path. Forge infers per-visit accumulator bounds. A single unconditional write at each successive position can establish an exact fill. See the [grammar](references/grammar.md) for limits. `F1105` with `details.abstraction` of `call-contract` or `loop-invariant` means insufficient proof, not a demonstrated failing execution.
 

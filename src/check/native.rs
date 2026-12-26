@@ -1065,6 +1065,7 @@ impl super::typed::TypedProject<'_> {
         }
         Ok(match &expr.kind {
             TermKind::Update(_)
+            | TermKind::Record(_)
             | TermKind::Select(_)
             | TermKind::Array(_)
             | TermKind::Length(..) => {

@@ -1,18 +1,20 @@
 # Grammar accepted by the prototype
 
-Use these additions to the ordinary grammar for source-only array modules. Keep one file of refinements and pure local functions with scalar returns, immutable and mutable bindings, conditional branches, `while` loops and acyclic calls. Omit imports, generics, composites and effects.
+Use these additions for source-only array modules. Keep one file of refinements, public copyable composites and pure local functions. Generic declarations need concrete uses. Omit imports, effects, resources, loans and protected values at every depth.
 
 ```ebnf
-array_type = "Array" "<" scalar "," digits ">" ;
-array_value = name | "[" [ expr { "," expr } ] "]" ;
+array_type = "Array" "<" (scalar | array_type | nominal_type | type_parameter) "," digits ">" ;
+array_value = expr ;
+array_literal = "[" [ expr { "," expr } ] "]" ;
 array_bind = "bind" name [ ":" array_type ] "to" array_value
            | "start" name [ ":" array_type ] "at" array_value ;
-array_set = "set" name "to" array_value | "set" name "[" expr "]" "to" expr ;
-array_read = name "." "length" | name "[" expr "]" ;
+step = "[" expr "]" | "." name ;
+array_set = "set" name { step } "to" expr ;
+array_read = name { step } [ "." "length" ] ;
 digits     = digit { digit } ;
 ```
 
-Use exactly the declared count of public scalar elements. An empty list requires an annotation. Inference requires matching element identities. Pass an array name to a parameter of identical length and Boolean or finite named numerical element type. A whole-array copy captures the current version. Only a mutable local can be replaced. The index and then the replacement evaluate once against the previous version. Use the values from the continuing arms after a branch. Do not return or lend arrays. Reads use ordinary expression precedence. Establish 0 ≤ index < length on every reachable path using public whole-number expressions, refinements and guards. Verify with `forge check`.
+An array literal is an expression. Supply exactly the declared count at each level and a type context for empty lists. Match dimensions, nominal declarations and ordered arguments at calls and returns. Give every numerical leaf of an aggregate parameter a finite named refinement. Copies capture the current version; replace only mutable locals. Establish 0 ≤ index < length independently at every bracket, and guard Either payloads by alternative. Keep payload field names distinct. Preserve every enclosing bundle predicate or replace the whole value at once. Array modules support simple natural-field arithmetic comparisons, not arbitrary relational proofs. Never lend arrays. Verify with `forge check`.
 
 Use `while i < a.length` with a positive constant step, or count down from the length with `while i > 0` and decrement before reading. Advance on every `continue` path. `break` does not imply completion. For a precise prefix or suffix, use exact endpoints, a unit step, one unconditional write per visit at a fixed offset from the counter and no explicit transfers. Capture snapshots with `bind` before the loop or before a write within the iteration. Branches, nested loops and whole replacements can lose precise bounds. For indefinite traversal of a nonempty array, `while true` can use a comparison and reset to zero at the length; avoid explicit transfers. Every carried number must stay finitely bounded. Both Forge and Council must establish safety.
 

@@ -77,7 +77,7 @@ impl Transition {
                     replay.collections.literal_range(s.owner.version)?,
                 ))
             }
-            TermKind::Select(_) | TermKind::Call { .. } => {
+            TermKind::Record(_) | TermKind::Select(_) | TermKind::Call { .. } => {
                 let Type::Num(_, Some(r)) = e.ty else {
                     return None;
                 };
@@ -126,7 +126,7 @@ impl Transition {
                 Instruction::Set(x, e) => {
                     if matches!(x.declaration.ty, Type::Array(_)) {
                         let store = match &e.kind {
-                            TermKind::Update(w) if outer => {
+                            TermKind::Update(w) if outer && w.position.tail.is_empty() => {
                                 self.expr(&w.position.index, replay, locals).zip(
                                     self.expr(&w.value, replay, locals)
                                         .and_then(|Shift(base, r)| base.is_none().then_some(r)),
@@ -238,7 +238,7 @@ impl Transition {
 }
 
 impl Replay<'_, '_> {
-    fn spend(&mut self, n: usize) -> Option<()> {
+    pub(super) fn spend(&mut self, n: usize) -> Option<()> {
         let Some(left) = self.collections.remaining.checked_sub(n) else {
             self.exhausted = true;
             return None;

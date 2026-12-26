@@ -203,6 +203,7 @@ pub struct Program<'a> {
 /// parameters. Keys are project-relative source sites, including nested uses.
 #[derive(Default, Debug)]
 pub(crate) struct Templates<'a> {
+    pub dimensions: std::collections::BTreeMap<usize, Token<'a>>,
     pub composite_tokens: std::collections::BTreeMap<usize, usize>,
     pub function_tokens: std::collections::BTreeMap<usize, usize>,
     pub parameters: std::collections::BTreeMap<usize, Vec<Token<'a>>>,
@@ -287,6 +288,23 @@ impl<'a> Parser<'a, '_> {
                 let arg = self.name()?;
                 self.type_arguments(arg, depth + 1)?;
                 args.push(arg);
+                if self.accesses.is_some() && root.text == "Array" {
+                    self.symbol(",")?;
+                    let n = self.expect("decimal array length", |t| {
+                        t.kind == "number" && t.text.bytes().all(|b| b.is_ascii_digit())
+                    })?;
+                    self.templates
+                        .as_mut()
+                        .unwrap()
+                        .dimensions
+                        .insert(root.offset, n);
+                    self.accesses
+                        .as_mut()
+                        .unwrap()
+                        .annotations
+                        .insert(root.offset, (arg, n));
+                    break;
+                }
                 if !self.take_if(",") {
                     break;
                 }
@@ -302,6 +320,13 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn type_use(&mut self, root: Token<'a>) -> Result<(), Diagnostic> {
+        if self.templates.is_none()
+            && self.accesses.is_some()
+            && root.text == "Array"
+            && self.take_if("<")
+        {
+            return self.array_annotation(root, 0);
+        }
         if self.templates.is_some() {
             self.type_arguments(root, 0)?;
             self.templates
@@ -431,8 +456,12 @@ impl<'a> Parser<'a, '_> {
         borrow: Option<BorrowKind>,
     ) -> Result<SignatureType<'a>, Diagnostic> {
         let name = self.name()?;
-        let inner = if self.accesses.is_some() && name.text == "Array" && self.take_if("<") {
-            self.array_annotation(name)?;
+        let inner = if self.templates.is_none()
+            && self.accesses.is_some()
+            && name.text == "Array"
+            && self.take_if("<")
+        {
+            self.array_annotation(name, 0)?;
             None
         } else if self.templates.is_some() {
             self.type_use(name)?;
@@ -495,7 +524,12 @@ impl<'a> Parser<'a, '_> {
                 .next_if(|t| t.text == "set" && t.kind == "keyword")
             {
                 let name = self.name()?;
-                if self.accesses.is_some() && self.tokens.peek().is_some_and(|t| t.text == "[") {
+                if self.accesses.is_some()
+                    && self
+                        .tokens
+                        .peek()
+                        .is_some_and(|t| matches!(t.text, "[" | "."))
+                {
                     self.array_access(name, 0)?;
                 }
                 let mut fields = vec![];
@@ -708,7 +742,11 @@ impl<'a> Parser<'a, '_> {
                 "expression nesting exceeds 64 levels".into(),
             ));
         }
-        let (mut left, mut height) = if let Some(kind) = self.borrow_kind() {
+        let (mut left, mut height) = if self.accesses.is_some()
+            && self.tokens.peek().is_some_and(|t| t.text == "[")
+        {
+            self.array_literal(depth)?
+        } else if let Some(kind) = self.borrow_kind() {
             (Expression::Borrow(self.name()?, kind), 1)
         } else if let Some(minus) = self.tokens.next_if(|t| t.kind == "symbol" && t.text == "-") {
             let (inner, child) = self.sized_expression(4, depth + 1)?;
@@ -723,20 +761,21 @@ impl<'a> Parser<'a, '_> {
             inner
         } else {
             let mut t = self.atom()?;
-            let atom_height = if self.accesses.is_some() && t.kind == "identifier" {
-                let h = self.array_access(t, depth)?;
-                if h > 1
-                    && self
-                        .tokens
-                        .peek()
-                        .is_some_and(|x| matches!(x.text, "(" | "." | "["))
-                {
-                    return Err(t.error("unsupported array access suffix"));
-                }
-                h
-            } else {
-                1
-            };
+            let atom_height =
+                if self.accesses.is_some() && !self.predicate && t.kind == "identifier" {
+                    let h = self.array_access(t, depth)?;
+                    if h > 1
+                        && self
+                            .tokens
+                            .peek()
+                            .is_some_and(|x| matches!(x.text, "(" | "." | "["))
+                    {
+                        return Err(t.error("unsupported array access suffix"));
+                    }
+                    h
+                } else {
+                    1
+                };
             // Only consume angle brackets in expression position when a
             // complete application is followed by constructor or call syntax.
             if self.templates.is_some()
@@ -765,7 +804,8 @@ impl<'a> Parser<'a, '_> {
                             }
                         }
                         "," => {}
-                        _ if x.kind == "identifier" => {}
+                        _ if x.kind == "identifier"
+                            || (self.accesses.is_some() && x.kind == "number") => {}
                         _ => break,
                     }
                 }

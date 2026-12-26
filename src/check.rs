@@ -27,6 +27,7 @@ pub(crate) struct Resource<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Type<'a> {
+    Record(&'a crate::parser::Composite<'a>),
     Array(typed::arrays::Shape<'a>),
     Unit,
     Num(native::NumFamily, Domain<'a>),
@@ -124,6 +125,7 @@ pub(crate) use flow::Origins;
 pub(crate) mod composite;
 pub(crate) mod discovery;
 pub mod native;
+mod records;
 pub(crate) mod typed;
 use typed::{BindingDecl, Body, Contract, End, Instruction, Local, Term, TermKind, TypedFunction};
 
@@ -262,6 +264,18 @@ fn verify<'a>(
             ..State::default()
         };
         let rows = numeric.inputs.get(&function.contract.name.offset);
+        for (&id, d) in &typed.records.declarations {
+            if !d.variants.is_empty() {
+                state.facts.declare(&format!("tag{id}"), "(Array Int Int)");
+            }
+            for (_, k, _) in typed::records::members(d) {
+                let sort = Facts::sort(typed.records.fields[&k.offset]);
+                state.facts.declare(
+                    &format!("field{}", k.offset),
+                    &format!("(Array Int {sort})"),
+                );
+            }
+        }
         let mut variables = vec![];
         for &(declaration, _) in &function.contract.parameters {
             if matches!(declaration.ty, Type::Num(_, None))
@@ -545,6 +559,13 @@ fn collect<'a>(
             return Err(ty.name.error("duplicate type"));
         }
     }
+    for d in &program.composites {
+        if matches!(d.name.text, "Array" | "Unseen" | "UnseenSource")
+            || types.insert(d.name.text, Type::Record(d)).is_some()
+        {
+            return Err(d.name.error("duplicate or reserved composite type"));
+        }
+    }
     let mut functions = HashMap::new();
     for f in &program.functions {
         if f.name.text == "UnseenSource" {
@@ -567,6 +588,7 @@ fn collect<'a>(
 
 #[derive(Clone)]
 enum Value<'a> {
+    Record(&'a crate::parser::Composite<'a>, usize),
     Array(typed::arrays::Shape<'a>, usize),
     Unit,
     Num(native::NumFamily, String),
@@ -599,7 +621,8 @@ impl Type<'_> {
 
     fn ownership(self) -> Ownership {
         match self {
-            Self::Array(_)
+            Self::Record(_)
+            | Self::Array(_)
             | Self::Num(..)
             | Self::Bool
             | Self::Unit
@@ -627,6 +650,7 @@ impl Type<'_> {
             _ => ("F1203", "ownership"),
         };
         let actual = match self {
+            Self::Record(d) => d.name.text.to_owned(),
             Self::Array(a) => format!("array of length {}", a.count),
             Self::Num(f, _) => f.name().into(),
             Self::Secret(f, _) => format!("Unseen<{}>", f.name()),
@@ -643,6 +667,10 @@ impl Type<'_> {
     }
     fn base_mismatch(self, ty: Type<'_>) -> Option<String> {
         match (self, ty) {
+            (Type::Record(a), Type::Record(b)) if std::ptr::eq(a, b) => None,
+            (Type::Record(_), _) | (_, Type::Record(_)) => {
+                Some("nominal composite type mismatch".into())
+            }
             (Type::Array(a), Type::Array(b)) if a.matches(b) => None,
             (Type::Array(_), _) | (_, Type::Array(_)) => {
                 Some("array argument requires identical length and element identity".into())
@@ -717,6 +745,7 @@ impl Type<'_> {
 impl<'a> Value<'a> {
     fn base_type(&self) -> Type<'a> {
         match self {
+            Self::Record(d, _) => Type::Record(d),
             Self::Array(shape, _) => Type::Array(*shape),
             Self::Num(f, _) => Type::Num(*f, None),
             Self::Resource(r) => Type::Resource(*r),
@@ -867,13 +896,21 @@ impl CallDependencies {
 }
 
 impl Facts {
-    fn array(&mut self, shape: typed::arrays::Shape<'_>, id: usize) {
-        let sort = if matches!(shape.element, typed::arrays::Element::Boolean) {
+    fn sort(mut leaf: Type<'_>) -> String {
+        let mut rank = 0;
+        while let Type::Array(inner) = leaf {
+            rank += 1;
+            leaf = inner.element.ty();
+        }
+        let sort = if matches!(leaf, Type::Bool) {
             "Bool"
         } else {
             "Int"
         };
-        self.declare(&format!("arr{id}"), &format!("(Array Int {sort})"));
+        format!("{}{sort}{}", "(Array Int ".repeat(rank), ")".repeat(rank))
+    }
+    fn array(&mut self, shape: typed::arrays::Shape<'_>, id: usize) {
+        self.declare(&format!("arr{id}"), &Self::sort(Type::Array(shape)));
     }
 
     fn tags(&mut self, id: usize, expression: String) {
@@ -949,6 +986,10 @@ impl<'a> State<'a> {
         inferred: Option<native::Bounds>,
     ) -> Value<'a> {
         match ty {
+            Type::Record(d) => {
+                self.facts.declare(&format!("arr{}", site.offset), "Int");
+                Value::Record(d, site.offset)
+            }
             Type::Array(shape) => {
                 self.facts.array(shape, site.offset);
                 Value::Array(shape, site.offset)
@@ -1101,7 +1142,7 @@ impl<'a> State<'a> {
             Type::Reference(_, BorrowKind::Shared) => {
                 return Err(site.error("a shared reference cannot grant exclusive access"))
             }
-            Type::Num(..) | Type::Bool | Type::Unit | Type::Array(_) => {
+            Type::Num(..) | Type::Bool | Type::Unit | Type::Array(_) | Type::Record(_) => {
                 return Err(site.error("borrowing currently requires a linear resource"))
             }
             Type::Secret(..) | Type::SecretBool => {
@@ -1478,10 +1519,13 @@ impl<'a> Checker<'a, '_> {
                         &evaluated,
                     )?;
                     let mut evaluated = evaluated;
-                    if let Value::Array(shape, id) = &mut evaluated {
-                        if state.facts.calls.path && !matches!(value.kind, TermKind::Update(_)) {
+                    if let Value::Array(_, id) | Value::Record(_, id) = &mut evaluated {
+                        if state.facts.calls.path && *id != target.site.offset {
                             let next = target.site.offset;
-                            state.facts.array(*shape, next);
+                            state.facts.declare(
+                                &format!("arr{next}"),
+                                &Facts::sort(target.declaration.ty),
+                            );
                             if state.facts.calls.loop_path {
                                 state.facts.calls.loop_arrays.insert(next);
                             }
@@ -1565,19 +1609,23 @@ impl<'a> Checker<'a, '_> {
                             .locals
                             .get(&edge.binding)
                             .ok_or_else(|| site.error("missing loop state"))?;
-                        if let Value::Array(shape, before) = slot.value {
+                        if let Value::Array(_, before) | Value::Record(_, before) = slot.value {
+                            let ty = slot.declaration.ty;
                             let roots = cycle
                                 .and_then(|s| s.arrays.get(&edge.binding))
                                 .ok_or_else(|| site.error("missing collection loop invariant"))?;
                             let (head, exit, region) = (roots.head, roots.exit, roots.region);
                             for (frame, id) in [(&mut iteration, head), (&mut state, exit)] {
-                                frame.facts.array(shape, id);
+                                frame.facts.declare(&format!("arr{id}"), &Facts::sort(ty));
                                 frame.facts.calls.loop_arrays.insert(id);
                                 frame
                                     .facts
                                     .tags(id, "((as const (Array Int Bool)) true)".into());
-                                frame.locals.get_mut(&edge.binding).unwrap().value =
-                                    Value::Array(shape, id);
+                                frame.locals.get_mut(&edge.binding).unwrap().value = match ty {
+                                    Type::Array(a) => Value::Array(a, id),
+                                    Type::Record(d) => Value::Record(d, id),
+                                    _ => return Err(site.error("invalid aggregate header")),
+                                };
                             }
                             if let Some(r) = region {
                                 iteration
@@ -1717,7 +1765,7 @@ impl<'a> Checker<'a, '_> {
                                     site.error("joined binding disagrees with the incoming value")
                                 );
                             }
-                            if let Value::Array(_, id) = &mut binding.value {
+                            if let Value::Array(_, id) | Value::Record(_, id) = &mut binding.value {
                                 let out = join.version;
                                 let tags = edge.facts.calls.tags(*id);
                                 edge.facts.assume(format!("(= arr{out} arr{id})"));
@@ -1792,8 +1840,11 @@ impl<'a> Checker<'a, '_> {
                     };
                     for join in joins {
                         let sort = match state.locals[&join.binding].value {
-                            Value::Array(shape, _) => {
-                                state.facts.array(shape, join.version);
+                            Value::Array(..) | Value::Record(..) => {
+                                state.facts.declare(
+                                    &format!("arr{}", join.version),
+                                    &Facts::sort(state.locals[&join.binding].declaration.ty),
+                                );
                                 state
                                     .facts
                                     .declare(&format!("dep{}", join.version), "(Array Int Bool)");
@@ -2008,6 +2059,7 @@ help: return a value satisfying the declared result type '{result}'"
     ) -> Result<Value<'a>, Diagnostic> {
         let site = expr.site;
         match &expr.kind {
+            TermKind::Record(op) => self.record(function, expr, op, state),
             TermKind::Array(items) => {
                 let Type::Array(shape) = expr.ty else {
                     return Err(site.error("invalid collection type"));
@@ -2023,11 +2075,21 @@ help: return a value satisfying the declared result type '{result}'"
                             format!("array element {i} violates its declared contract: {reason}"),
                         ));
                     }
-                    let (Value::Num(_, term) | Value::Bool(term)) = value else {
-                        return Err(start.error("expected public scalar"));
+                    let (term, tag, cyclic) = match value {
+                        Value::Num(_, term) | Value::Bool(term) => (
+                            term.clone(),
+                            state.facts.calls.depends(&[&term]),
+                            state.facts.calls.depends_on_loop(&[&term]),
+                        ),
+                        Value::Array(_, id) | Value::Record(_, id) => (
+                            format!("arr{id}"),
+                            state.facts.calls.arrays.contains(&id),
+                            state.facts.calls.loop_arrays.contains(&id),
+                        ),
+                        _ => return Err(start.error("expected public array element")),
                     };
-                    tags.push(state.facts.calls.depends(&[&term]));
-                    if state.facts.calls.depends_on_loop(&[&term]) {
+                    tags.push(tag);
+                    if cyclic {
                         state.facts.calls.loop_arrays.insert(site.offset);
                     }
                     state
@@ -2064,65 +2126,73 @@ help: return a value satisfying the declared result type '{result}'"
                 let Value::Array(shape, id) = state.take(read.owner)? else {
                     return Err(site.error("expected array"));
                 };
-                let index = self.eval(function, &read.index, state)?;
-                let at = read.index.site;
-                let (_, i) = index.number(at)?;
-                let query=crate::budget::smt(format_args!("{}(define-fun position () Int {i})\n(assert (or (< position 0) (>= position {})))",state.facts,shape.count))
-                    .map_err(|e|at.property("F1502","resource-limit",e))?;
-                if let Some(model) = solver::model(&state.budget, &query, &["position"])
-                    .map_err(|e| at.property("F1103", "solver", e))?
-                {
-                    let n = model[0];
-                    let reason = if n < 0 {
-                        format!("array index {n} must be nonnegative")
-                    } else {
-                        format!("array index {n} outside length {}", shape.count)
+                let mut indices = Vec::new();
+                let mut selected = Type::Array(shape);
+                for coordinate in read.indices() {
+                    let Type::Array(shape) = selected else {
+                        return Err(site.error("invalid array path"));
                     };
-                    state.facts.calls.check_model(
-                        at,
-                        &[i],
-                        Obligation::Index {
-                            array: site,
-                            owner: read.owner.version,
-                            length: shape.count,
-                        },
-                    )?;
-                    return Err(at
-                        .property(
-                            "F1102",
-                            "bounds",
-                            format!("invalid access to '{}' ({reason})", site.text),
-                        )
-                        .evidence(serde_json::json!({
-                            "owner":read.owner.version,"access":site.offset,
-                            "index":n.to_string(),"length":shape.count.to_string()
-                        })));
+                    selected = shape.element.ty();
+                    let index = self.eval(function, coordinate, state)?;
+                    let at = coordinate.site;
+                    let (_, i) = index.number(at)?;
+                    state.check_index(site, read.owner.version, at, i, shape.count)?;
+                    indices.push(i.to_owned());
                 }
+                if let Some(length) = read.length {
+                    let Type::Array(a) = selected else {
+                        return Err(length.error("invalid length owner"));
+                    };
+                    return Ok(Value::Num(native::NumFamily::Natural, a.count.to_string()));
+                }
+                let i = &indices[0];
+                let at = read.index.site;
+                let mut path = format!("arr{id}");
+                let mut parents = Vec::new();
+                for index in &indices {
+                    let child = format!("(select {path} {index})");
+                    parents.push((path, index));
+                    path = child;
+                }
+                let coordinates: Vec<_> = indices.iter().map(String::as_str).collect();
                 if let Some(w) = write {
                     let value = self.eval(function, &w.value, state)?;
-                    if let Some(reason) =
-                        state.violation(&value, shape.element.ty(), w.value.site)?
-                    {
+                    if let Some(reason) = state.violation(&value, selected, w.value.site)? {
                         return Err(w.start.property(
                             "F1104",
                             "refinement",
                             format!("replacement violates element contract: {reason}"),
                         ));
                     }
-                    let (Value::Bool(v) | Value::Num(_, v)) = value else {
-                        return Err(w.start.error("expected scalar replacement"));
+                    let (v, dependent, cyclic) = match value {
+                        Value::Bool(v) | Value::Num(_, v) => (
+                            v.clone(),
+                            state.facts.calls.depends(&[&v]),
+                            state.facts.calls.depends_on_loop(&[&v]),
+                        ),
+                        Value::Array(_, root) | Value::Record(_, root) => (
+                            format!("arr{root}"),
+                            state.facts.calls.arrays.contains(&root),
+                            state.facts.calls.loop_arrays.contains(&root),
+                        ),
+                        _ => return Err(w.start.error("expected public replacement")),
                     };
                     let next = site.offset;
                     let result = state.fresh(site, expr.ty, None);
-                    state
-                        .facts
-                        .assume(format!("(= arr{next} (store arr{id} {i} {v}))"));
+                    let updated = parents.into_iter().rev().fold(v, |value, (parent, index)| {
+                        format!("(store {parent} {index} {value})")
+                    });
+                    state.facts.assume(format!("(= arr{next} {updated})"));
                     let calls = &state.facts.calls;
-                    let tag = calls.path || calls.depends(&[i, &v]);
+                    let tag = calls.path
+                        || dependent
+                        || calls.depends(&coordinates)
+                        || (indices.len() > 1 && calls.arrays.contains(&id));
                     if tag || calls.arrays.contains(&id) {
                         let tags = calls.tags(id);
                         if calls.loop_path
-                            || calls.depends_on_loop(&[i, &v])
+                            || cyclic
+                            || calls.depends_on_loop(&coordinates)
                             || calls.loop_arrays.contains(&id)
                         {
                             state.facts.calls.loop_arrays.insert(next);
@@ -2132,9 +2202,6 @@ help: return a value satisfying the declared result type '{result}'"
                     return Ok(result);
                 }
                 let result = state.fresh(site, expr.ty, None);
-                let (Value::Bool(v) | Value::Num(_, v)) = &result else {
-                    return Err(site.error("invalid element"));
-                };
                 let calls = &state.facts.calls;
                 let tagged = if calls.arrays.contains(&id) {
                     let query = crate::budget::smt(format_args!(
@@ -2148,13 +2215,31 @@ help: return a value satisfying the declared result type '{result}'"
                 } else {
                     false
                 };
-                if tagged || calls.depends(&[i]) {
-                    if calls.depends_on_loop(&[i]) || (tagged && calls.loop_arrays.contains(&id)) {
+                let dependent = tagged || calls.depends(&coordinates);
+                let cyclic = calls.depends_on_loop(&coordinates)
+                    || (tagged && calls.loop_arrays.contains(&id));
+                if let Value::Array(_, root) | Value::Record(_, root) = result {
+                    state.facts.assume(format!("(= arr{root} {path})"));
+                    if dependent {
+                        state
+                            .facts
+                            .tags(root, "((as const (Array Int Bool)) true)".into());
+                    }
+                    if cyclic {
+                        state.facts.calls.loop_arrays.insert(root);
+                    }
+                    return Ok(result);
+                }
+                let (Value::Bool(v) | Value::Num(_, v)) = &result else {
+                    return Err(site.error("invalid element"));
+                };
+                if dependent {
+                    if cyclic {
                         state.facts.calls.loop_terms.insert(v.clone());
                     }
                     state.facts.calls.terms.insert(v.clone());
                 }
-                state.facts.assume(format!("(= {v} (select arr{id} {i}))"));
+                state.facts.assume(format!("(= {v} {path})"));
                 if let Some(&(before, region, header)) = state.facts.regions.get(&id) {
                     let (lo, hi) = (
                         solver::smt_int(region.positions.0),
@@ -2337,6 +2422,11 @@ help: use a callee whose effects fit the caller's contract",
                 }
                 let inferred = self.inferred_returns.get(&callee.name.offset).copied();
                 let result = state.fresh(site, callee.result, inferred);
+                if let Value::Array(_, root) | Value::Record(_, root) = result {
+                    state
+                        .facts
+                        .tags(root, "((as const (Array Int Bool)) true)".into());
+                }
                 if let Value::Num(_, symbol) | Value::Bool(symbol) = &result {
                     state.facts.calls.terms.insert(symbol.clone());
                 }

@@ -91,6 +91,7 @@ impl Coverage {
 
 #[derive(Clone, Default)]
 struct Locals {
+    active: HashMap<usize, usize>,
     words: ValueFacts<Word>,
     comparisons: HashMap<(Origin, Origin, i64), bool>,
 }
@@ -413,7 +414,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
             let used = replay.coverage.proved.len() + replay.coverage.forge_checked.len();
             for (p, _) in &c.parameters {
                 let id = p.name.offset;
-                if matches!(p.ty, Type::Array(_)) {
+                if matches!(p.ty, Type::Array(_) | Type::Record(_)) {
                     replay.collections.roots.insert(id, id);
                 }
                 if let Type::Num(family, None) = p.ty {
@@ -596,7 +597,12 @@ impl Replay<'_, '_> {
 
     fn term(&mut self, term: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Word> {
         match &term.kind {
-            TermKind::Array(_) | TermKind::Update(_) => {
+            TermKind::Record(op) => self.record(term, op, c, locals),
+            TermKind::Array(items) => {
+                self.construct(term.site.offset, term.ty, items, c, locals);
+                None
+            }
+            TermKind::Update(_) => {
                 self.exhausted = true;
                 None
             }
@@ -928,7 +934,7 @@ impl Replay<'_, '_> {
                 }
             };
             let before = self.coverage.forge_checked.len();
-            if matches!(binding.ty, Type::Array(_)) {
+            if matches!(binding.ty, Type::Array(_) | Type::Record(_)) {
                 self.collection(id, binding.ty, value, c, locals);
                 continue;
             }
@@ -1057,6 +1063,17 @@ impl Replay<'_, '_> {
                 continue;
             }
             let mut locals = locals.clone();
+            if let End::When { condition, .. } = branch {
+                if let Some(&(root, variant, equal, count)) =
+                    self.collections.tests.get(&condition.site.offset)
+                {
+                    if outcome == equal {
+                        locals.active.insert(root, variant);
+                    } else if count == 2 {
+                        locals.active.insert(root, 1 - variant);
+                    }
+                }
+            }
             if let Some((id, op, k, original)) = narrowed {
                 let range = original
                     .range

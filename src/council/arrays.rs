@@ -26,6 +26,141 @@ fn mutate(text: &str, change: impl FnOnce(&mut TypedProject<'_>)) {
 }
 
 #[test]
+fn nested_paths_replay_each_coordinate_and_version() {
+    let text="function f()->natural {start a at [[1,2],[3,4]] bind old to a set a[0][1] to 3 return a[0][1]}";
+    for change in 0..7 {
+        mutate(text, |ir| {
+            let body = &mut ir.functions[0].body;
+            let Instruction::Bind(old, _) = body.statements[1] else {
+                panic!()
+            };
+            let Instruction::Set(_, term) = &mut body.statements[2] else {
+                panic!()
+            };
+            let TermKind::Update(update) = &mut term.kind else {
+                panic!()
+            };
+            let End::Return { value, .. } = &mut body.exit else {
+                panic!()
+            };
+            let TermKind::Select(read) = &mut value.kind else {
+                panic!()
+            };
+            match change {
+                0 => read.required.1 += 1,
+                1 => read.tail[0].2 += 1,
+                2 => std::mem::swap(&mut read.index, &mut read.tail[0].1),
+                3 => read.tail.clear(),
+                4 => update.position.owner.version = old.name.offset,
+                5 => read.owner.version = update.position.owner.version,
+                _ => {
+                    read.owner.declaration = old;
+                    read.owner.version = old.name.offset;
+                }
+            }
+        })
+    }
+}
+
+#[test]
+fn nominal_predicates_and_aggregate_targets_are_source_bound() {
+    let text = "type S=natural where itself<=10 bundle P{x:S}where itself.x<=5 bundle Q{x:S}
+        function a()->Array<P,1>{return [P{x:1}]} function b()->Array<P,1>{return [P{x:2}]}
+        function f()->Array<P,1>{return a()}";
+    for change in 0..3 {
+        mutate(text, |ir| {
+            let q = *ir.records.declarations.values().last().unwrap();
+            match change {
+                0 => {
+                    let p = *ir.records.declarations.keys().next().unwrap();
+                    ir.records.declarations.insert(p, q);
+                }
+                1 => {
+                    let End::Return { value, .. } = &mut ir.functions[2].body.exit else {
+                        panic!()
+                    };
+                    let TermKind::Call { target, .. } = &mut value.kind else {
+                        panic!()
+                    };
+                    *target = 1;
+                }
+                _ => {
+                    let End::Return { value, .. } = &mut ir.functions[2].body.exit else {
+                        panic!()
+                    };
+                    let Type::Array(shape) = &mut value.ty else {
+                        panic!()
+                    };
+                    shape.element = crate::check::typed::arrays::Element::Record(q);
+                }
+            }
+        })
+    }
+}
+
+#[test]
+fn aggregate_replay_requires_predicates_and_active_payloads() {
+    for text in [
+        "bundle P{x:natural}where itself.x<=5 function f()->natural{start a at [P{x:1}] set a[0].x to 6 return 0}",
+        "either E{Empty Some{x:natural}} function f()->natural{bind a to [E.Empty] return a[0].x}",
+    ]{
+        let tokens=lexer::lex(text).unwrap();
+        let parsed=[arrays::parse(&tokens,text.len()).unwrap()];
+        let imports=[HashMap::new()];
+        let ir=TypedProject::resolve(&parsed,&imports,[0;32]).unwrap();
+        assert!(super::semantic::numeric::check(&ir).unwrap().require_complete().is_err());
+    }
+}
+
+#[test]
+fn replay_checks_inferred_arguments_even_with_equal_refinement_domains() {
+    let text = "type A=natural where itself<=10 type B=natural where itself<=10
+        function id<T>(x:T)->T{return x}
+        function f(a:Array<A,1>,b:Array<B,1>)->natural{return id(a[0])+id(b[0])}";
+    let tokens = lexer::lex(text).unwrap();
+    let (p, s) = arrays::parse_templates(&tokens, text.len()).unwrap();
+    let mut rows = crate::check::typed::generics::array_instances(&p, &s, tokens.len()).unwrap();
+    for redirect in [false, true] {
+        if redirect {
+            let mut calls = rows[0].calls.values_mut();
+            std::mem::swap(calls.next().unwrap(), calls.next().unwrap());
+        }
+        let expanded = super::generic::arrays::expand(&tokens, &p, &s, &rows).unwrap();
+        let parsed = [expanded.parse().unwrap()];
+        let imports = [HashMap::new()];
+        let project = AdmittedProject::untrusted_fixture(&parsed, &imports).unwrap();
+        let ir = TypedProject::resolve(&parsed, &imports, project.source_digest()).unwrap();
+        assert_eq!(
+            super::semantic::replay(&ir, &project, &[]).is_err(),
+            redirect
+        );
+    }
+}
+
+#[test]
+fn array_inventory_rejects_redirected_calls_and_concealed_types() {
+    let text = "type S=natural where itself<=10 function id<T>(a:T)->T{return a}
+        function other(a:Array<S,1>)->Array<S,1>{return a}
+        function f(a:Array<S,1>)->Array<S,1>{return id(a)}";
+    let tokens = lexer::lex(text).unwrap();
+    let (p, s) = arrays::parse_templates(&tokens, text.len()).unwrap();
+    for change in 0..3 {
+        let mut rows =
+            crate::check::typed::generics::array_instances(&p, &s, tokens.len()).unwrap();
+        let expand = |rows: &[crate::instance::ArrayInstance]| {
+            super::generic::arrays::expand(&tokens, &p, &s, rows)
+        };
+        expand(&rows).unwrap();
+        match change {
+            0 => *rows[1].calls.values_mut().next().unwrap() = 0,
+            1 => rows[2].arguments[0].leaf = crate::instance::ConcreteType::Resource(0),
+            _ => rows[2].arguments[0].dimensions = vec![1; 65],
+        }
+        assert!(expand(&rows).is_err());
+    }
+}
+
+#[test]
 fn replay_binds_traversals_to_source_and_each_incoming_version() {
     let text = "type T=natural where itself==7
         function f(flag:bool)->T {

@@ -60,11 +60,25 @@ impl Analysis<'_, '_> {
             TermKind::Array(items) => items
                 .iter()
                 .fold(Origins::default(), |acc, (_, t)| acc.join(self.expr(t))),
+            TermKind::Record(op) => {
+                let origin =
+                    if let super::typed::records::Operation::Path { owner, .. } = op.as_ref() {
+                        self.local(**owner)
+                    } else {
+                        Origins::default()
+                    };
+                op.operands()
+                    .into_iter()
+                    .fold(origin, |a, x| a.join(self.expr(x)))
+            }
             TermKind::Length(..) => Origins::default(),
-            TermKind::Select(r) => self.local(r.owner).join(self.expr(&r.index)),
-            TermKind::Update(w) => self
-                .local(w.position.owner)
-                .join(self.expr(&w.position.index))
+            TermKind::Select(r) => r
+                .indices()
+                .fold(self.local(r.owner), |a, e| a.join(self.expr(e))),
+            TermKind::Update(w) => w
+                .position
+                .indices()
+                .fold(self.local(w.position.owner), |a, e| a.join(self.expr(e)))
                 .join(self.expr(&w.value)),
             TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Unit => Origins::default(),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => self.expr(arg),

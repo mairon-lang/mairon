@@ -178,12 +178,18 @@ fn trace(
             TermKind::Length(..) => (),
             TermKind::Update(w) => {
                 work.push(Dependency::Local(w.position.owner.version));
-                work.push(Dependency::Expression(&w.position.index));
+                work.extend(w.position.indices().map(Dependency::Expression));
                 work.push(Dependency::Expression(&w.value));
             }
             TermKind::Select(r) => {
                 work.push(Dependency::Local(r.owner.version));
-                work.push(Dependency::Expression(&r.index));
+                work.extend(r.indices().map(Dependency::Expression));
+            }
+            TermKind::Record(op) => {
+                if let crate::check::typed::records::Operation::Path { owner, .. } = op.as_ref() {
+                    work.push(Dependency::Local(owner.version));
+                }
+                work.extend(op.operands().into_iter().map(Dependency::Expression));
             }
             TermKind::Literal(_) | TermKind::Bool(_) | TermKind::Unit => (),
             TermKind::Negate(arg) | TermKind::Wrap(arg) => work.push(Dependency::Expression(arg)),

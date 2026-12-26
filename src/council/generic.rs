@@ -6,6 +6,7 @@ use crate::{
     parser::{self, Block, Exit, Expression as E, Statement as S},
 };
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
+pub(crate) mod arrays;
 type Result<T> = std::result::Result<T, String>;
 
 // Follow the original type tree and the claimed concrete DAG in lockstep.

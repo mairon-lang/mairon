@@ -39,6 +39,19 @@ Lemma preserves_nominal_identity : forall s r d e a b,
   d = e /\ subst s a = subst r b.
 Proof. intros. simpl in H. inversion H. auto. Qed.
 
+Definition instance_key (s : parameter -> ty) (d : nat) (args : list ty)
+    (dimensions : list nat) := (d, map (subst s) args, dimensions).
+
+Lemma ordered_instance : forall s r d e xs ys ns ms,
+  instance_key s d xs ns = instance_key r e ys ms ->
+  d = e /\ ns = ms /\ forall i,
+    option_map (subst s) (nth_error xs i) = option_map (subst r) (nth_error ys i).
+Proof.
+  unfold instance_key. intros s r d e xs ys ns ms H.
+  injection H as D T N. split; auto. split; auto.
+  intro i. rewrite <- !nth_error_map. rewrite T. reflexivity.
+Qed.
+
 (* Requirements may relate several arguments and additional operation
    state. The proof assumes they have been collected for every call. *)
 Section Contracts.

@@ -18,6 +18,28 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
         return Err(project_error("array module status differs from source"));
     }
     for source in programs {
+        if source.arrays.is_some() {
+            require(
+                source.composites.len() == ir.records.declarations.len(),
+                source
+                    .functions
+                    .first()
+                    .map(|f| f.name)
+                    .or_else(|| source.composites.first().map(|d| d.name))
+                    .ok_or_else(|| project_error("missing array declarations"))?,
+                "nominal inventory mismatch",
+            )?;
+            for d in &source.composites {
+                require(
+                    ir.records
+                        .declarations
+                        .get(&d.name.offset)
+                        .is_some_and(|x| std::ptr::eq(*x, d)),
+                    d.name,
+                    "nominal declaration mismatch",
+                )?;
+            }
+        }
         let mut names = HashSet::from([
             "natural",
             "integer",
@@ -32,6 +54,7 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
             .iter()
             .copied()
             .chain(source.types.iter().map(|r| r.name))
+            .chain(source.composites.iter().map(|d| d.name))
         {
             require(
                 names.insert(name.text),
@@ -71,6 +94,29 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
         ir,
         sites: Vec::new(),
     };
+    let mut fields = 0;
+    for d in programs.iter().flat_map(|p| &p.composites) {
+        for (_, k, t) in crate::check::typed::records::members(d) {
+            fields += 1;
+            require(
+                ir.records.fields.get(&k.offset).is_some_and(|ty| {
+                    matched.type_matches(
+                        *ty,
+                        SignatureType {
+                            name: t,
+                            inner: None,
+                            borrow: None,
+                        },
+                    )
+                }),
+                k,
+                "incorrect field identity or shape",
+            )?;
+        }
+    }
+    if fields != ir.records.fields.len() {
+        return Err(project_error("unexpected field declaration"));
+    }
     for (resolved, (module, source)) in ir.functions.iter().zip(
         programs
             .iter()
@@ -99,7 +145,7 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
                 && c.name == source.name
                 && c.exported == source.public
                 && c.result_spelling == source.result
-                && type_matches(c.result, source.result)
+                && matched.type_matches(c.result, source.result)
                 && parameters_match
                 && effects_match,
             source.name,
@@ -121,6 +167,7 @@ fn project_error(message: &str) -> Diagnostic {
 fn type_matches(ty: Type<'_>, source: SignatureType<'_>) -> bool {
     let name = source.name.text;
     match (ty, source.borrow, source.inner.map(|inner| inner.text)) {
+        (Type::Record(d), None, None) => name == d.name.text,
         (Type::Num(family, None), None, None) => name == family.name(),
         (Type::Num(_, Some(r)), None, None) => r.name.text == name,
         (Type::Bool, None, None) => name == "bool",
@@ -150,6 +197,36 @@ struct SourceMatch<'ir, 'a> {
 }
 
 impl SourceMatch<'_, '_> {
+    fn suffix(
+        &mut self,
+        r: &crate::check::typed::arrays::Selection<'_>,
+        module: usize,
+        function: Token<'_>,
+    ) -> Result<()> {
+        use crate::parser::arrays::Access;
+        let site = r.owner.site;
+        let mut parts = self
+            .arrays
+            .and_then(|s| s.suffixes.get(&site.offset))
+            .into_iter()
+            .flatten();
+        for (open, index, _) in &r.tail {
+            let Some(Access::Index(at, e)) = parts.next() else {
+                return Err(site.error("unexpected nested index"));
+            };
+            require(at == open, *open, "nested index site mismatch")?;
+            default_family(index)?;
+            self.term(index, e, module, function)?;
+        }
+        if let Some(length) = r.length {
+            require(
+                matches!(parts.next(),Some(Access::Length(t)) if *t==length),
+                length,
+                "length site mismatch",
+            )?;
+        }
+        require(parts.next().is_none(), site, "missing array access suffix")
+    }
     fn type_matches(&self, ty: Type<'_>, source: SignatureType<'_>) -> bool {
         if let Some((element, n)) = self
             .arrays
@@ -160,7 +237,7 @@ impl SourceMatch<'_, '_> {
                 && source.borrow.is_none()
                 && source.inner.is_none()
                 && n.text.parse::<u128>() == Ok(shape.count)
-                && type_matches(
+                && self.type_matches(
                     shape.element.ty(),
                     SignatureType {
                         name: *element,
@@ -208,6 +285,27 @@ impl SourceMatch<'_, '_> {
                 {
                     if let Some(s) = self.arrays {
                         if let Some(access) = s.accesses.get(&name.offset) {
+                            if let TermKind::Record(op) = &term.kind {
+                                let crate::check::typed::records::Operation::Path {
+                                    owner,
+                                    steps,
+                                    value: Some(v),
+                                } = op.as_ref()
+                                else {
+                                    return Err(name.error("missing field update"));
+                                };
+                                require(
+                                    local_matches(**owner, *name)
+                                        && term.site == *name
+                                        && owner.version == target.version
+                                        && owner.declaration.name == target.declaration.name,
+                                    *name,
+                                    "wrong field owner",
+                                )?;
+                                self.path(*name, steps, module, function)?;
+                                self.term(v, value, module, function)?;
+                                continue;
+                            }
                             let (
                                 crate::parser::arrays::Access::Index(open, index),
                                 TermKind::Update(w),
@@ -225,6 +323,7 @@ impl SourceMatch<'_, '_> {
                             )?;
                             default_family(&w.position.index)?;
                             self.term(&w.position.index, index, module, function)?;
+                            self.suffix(&w.position, module, function)?;
                             self.term(&w.value, value, module, function)?;
                             continue;
                         }
@@ -373,6 +472,40 @@ impl SourceMatch<'_, '_> {
         self.block(no.0, no.1, module, function)
     }
 
+    fn path(
+        &mut self,
+        site: Token<'_>,
+        steps: &[crate::check::typed::records::Step<'_>],
+        module: usize,
+        function: Token<'_>,
+    ) -> Result<()> {
+        use crate::{check::typed::records::Step, parser::arrays::Access};
+        let s = self
+            .arrays
+            .ok_or_else(|| site.error("absent projection source"))?;
+        let mut parts = s
+            .accesses
+            .get(&site.offset)
+            .into_iter()
+            .chain(s.suffixes.get(&site.offset).into_iter().flatten());
+        for step in steps {
+            match (step, parts.next()) {
+                (Step::Field(k, _), Some(Access::Field(t) | Access::Length(t)))
+                | (Step::Length(k), Some(Access::Length(t)))
+                    if k == t => {}
+                (Step::Index(at, index, _), Some(Access::Index(t, e))) if at == t => {
+                    default_family(index)?;
+                    self.term(index, e, module, function)?;
+                }
+                _ => return Err(site.error("field path differs from source")),
+            }
+        }
+        require(
+            !steps.is_empty() && parts.next().is_none(),
+            site,
+            "incomplete field path",
+        )
+    }
     fn term(
         &mut self,
         ir: &Term<'_>,
@@ -386,6 +519,74 @@ impl SourceMatch<'_, '_> {
             site,
             "expression location differs from admitted source",
         )?;
+        if let TermKind::Record(op) = &ir.kind {
+            use crate::{check::typed::records::Operation, parser::arrays::Access};
+            let s = self
+                .arrays
+                .ok_or_else(|| site.error("missing record source"))?;
+            let tag = |t: Token<'_>, d: &crate::parser::Composite<'_>, i: Option<usize>| {
+                t.text == d.name.text
+                    && !s.suffixes.contains_key(&t.offset)
+                    && match (s.accesses.get(&t.offset), i) {
+                        (None, None) => d.variants.is_empty(),
+                        (Some(Access::Field(k) | Access::Length(k)), Some(index)) => d
+                            .variants
+                            .get(index)
+                            .is_some_and(|(name, _)| name.text == k.text),
+                        _ => false,
+                    }
+            };
+            return match (op.as_ref(), source) {
+                (
+                    Operation::Path {
+                        owner,
+                        steps,
+                        value: None,
+                    },
+                    Expression::Atom(t),
+                ) if local_matches(**owner, *t) => self.path(*t, steps, module, function),
+                (
+                    Operation::Build {
+                        declaration,
+                        variant,
+                        fields,
+                    },
+                    _,
+                ) if tag(site, declaration, *variant) => {
+                    let items = match source {
+                        Expression::Construct(base, items)
+                            if matches!(**base, Expression::Atom(_)) =>
+                        {
+                            items.as_slice()
+                        }
+                        Expression::Atom(_) if variant.is_some() => &[],
+                        _ => return Err(site.error("invalid constructor source")),
+                    };
+                    require(items.len() == fields.len(), site, "missing field")?;
+                    for ((name, expr), (at, _, v)) in items.iter().zip(fields) {
+                        require(name == at, *name, "wrong initializer order")?;
+                        self.term(v, expr, module, function)?
+                    }
+                    Ok(())
+                }
+                (
+                    Operation::Test {
+                        input,
+                        variant,
+                        equal,
+                    },
+                    Expression::Binary(cmp, l, r),
+                ) if cmp.text == if *equal { "==" } else { "!=" } => {
+                    require(
+                        matches!((&**r,input.ty),(Expression::Atom(t),Type::Record(d)) if tag(*t,d,Some(*variant))),
+                        site,
+                        "wrong variant test",
+                    )?;
+                    self.term(input, l, module, function)
+                }
+                _ => Err(site.error("incorrect record operation")),
+            };
+        }
         if let (Some(s), Expression::Atom(t)) = (self.arrays, source) {
             use crate::parser::arrays::Access;
             if let Some(access) = s.accesses.get(&t.offset) {
@@ -399,7 +600,8 @@ impl SourceMatch<'_, '_> {
                         if *open == r.open && local_matches(r.owner, *t) =>
                     {
                         default_family(&r.index)?;
-                        self.term(&r.index, index, module, function)
+                        self.term(&r.index, index, module, function)?;
+                        self.suffix(r, module, function)
                     }
                     _ => Err(site.error("Council array access differs from source")),
                 };
@@ -489,7 +691,20 @@ impl SourceMatch<'_, '_> {
                 )?;
                 self.sites
                     .push((site.offset, function.offset, callee.name.offset));
-                for (term, source) in arguments.iter().zip(args) {
+                for ((term, source), (parameter, _)) in
+                    arguments.iter().zip(args).zip(&callee.parameters)
+                {
+                    if self
+                        .arrays
+                        .is_some_and(|s| s.substituted_parameters.contains(&parameter.name.offset))
+                        && !matches!(term.kind, TermKind::Literal(_))
+                    {
+                        require(
+                            super::same(term.ty, parameter.ty),
+                            term.site,
+                            "generic argument differs from inferred type",
+                        )?;
+                    }
                     self.term(term, source, module, function)?;
                 }
             }
@@ -512,6 +727,17 @@ fn unsigned_literals(t: &Term<'_>) -> bool {
 
 fn default_family(t: &Term<'_>) -> Result<()> {
     if let TermKind::Array(items) = &t.kind {
+        let Type::Array(shape) = t.ty else {
+            return Err(t.site.error("expected inferred array"));
+        };
+        require(
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|(_, item)| super::same(item.ty, shape.element.ty())),
+            t.site,
+            "invalid inferred array identity",
+        )?;
         for (_, item) in items {
             default_family(item)?;
         }

@@ -64,6 +64,9 @@ fn source_sites(
                         }
                         Statement::Set { name, value } => {
                             expressions.push(value);
+                            if let Some(s) = &p.arrays {
+                                expressions.extend(s.extra_indices(name.offset));
+                            }
                             if let Some(crate::parser::arrays::Access::Index(_, index)) =
                                 p.arrays.as_ref().and_then(|s| s.accesses.get(&name.offset))
                             {
@@ -109,11 +112,15 @@ fn source_sites(
             }
             while let Some(expr) = expressions.pop() {
                 match expr {
+                    Expression::Construct(_, fields) if p.arrays.is_some() => {
+                        expressions.extend(fields.iter().map(|(_, v)| v))
+                    }
                     Expression::Field(..) | Expression::Construct(..) => {
                         return Err(expr.site().error("unresolved composite expression"))
                     }
                     Expression::Atom(t) => {
                         if let Some(s) = &p.arrays {
+                            expressions.extend(s.extra_indices(t.offset));
                             if let Some(items) = s.literals.get(&t.offset) {
                                 expressions.extend(items.iter().map(|(_, e)| e))
                             }

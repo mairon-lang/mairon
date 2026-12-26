@@ -5,40 +5,63 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
 pub(crate) struct Syntax<'a> {
+    pub substituted_parameters: std::collections::BTreeSet<usize>,
     pub assignments: BTreeMap<usize, (Token<'a>, Token<'a>)>,
     pub annotations: BTreeMap<usize, (Token<'a>, Token<'a>)>,
     pub literals: BTreeMap<usize, Vec<(Token<'a>, Expression<'a>)>>,
     pub accesses: BTreeMap<usize, Access<'a>>,
+    pub suffixes: BTreeMap<usize, Vec<Access<'a>>>,
+    pub dimensions: BTreeMap<usize, std::sync::OnceLock<Vec<u128>>>,
 }
 
 #[derive(Debug)]
 pub(crate) enum Access<'a> {
+    Field(Token<'a>),
     Length(Token<'a>),
     Index(Token<'a>, Expression<'a>),
+}
+impl<'a> Syntax<'a> {
+    pub(crate) fn extra_indices(&self, id: usize) -> impl Iterator<Item = &Expression<'a>> {
+        self.suffixes
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| match a {
+                Access::Index(_, e) => Some(e),
+                _ => None,
+            })
+    }
 }
 
 pub(crate) fn detect<'a>(tokens: &[Token<'a>]) -> Option<Token<'a>> {
     tokens.iter().find(|t| t.text == "[").copied().or_else(|| {
+        if !tokens
+            .windows(3)
+            .any(|w| w[0].text == "," && w[1].kind == "number" && w[2].text == ">")
+        {
+            return None;
+        }
         tokens
-            .windows(7)
-            .find(|w| {
-                matches!(w[0].text, ":" | "->")
-                    && w[1].text == "Array"
-                    && w[2].text == "<"
-                    && w[4].text == ","
-                    && w[5].kind == "number"
-                    && w[6].text == ">"
-            })
-            .map(|w| w[1])
+            .windows(3)
+            .find(|w| w[0].text == "Array" && w[1].text == "<" && w[2].kind == "identifier")
+            .map(|w| w[0])
     })
 }
 
 impl<'a> Parser<'a, '_> {
-    pub(super) fn array_annotation(&mut self, root: Token<'a>) -> Result<(), Diagnostic> {
+    pub(super) fn array_annotation(
+        &mut self,
+        root: Token<'a>,
+        depth: usize,
+    ) -> Result<(), Diagnostic> {
+        if depth >= 64 {
+            return Err(root.property("F1502", "resource-limit", "type nesting exceeds 64 levels"));
+        }
         let element = self.name()?;
-        if self.take_if("<") {
-            return Err(element
-                .error("nested arrays or protected element types are unsupported (type nesting)"));
+        if element.text == "Array" && self.take_if("<") {
+            self.array_annotation(element, depth + 1)?;
+        } else if self.take_if("<") {
+            return Err(element.error("unsupported array element type"));
         }
         self.symbol(",")?;
         let n = self.expect("decimal array length", |t| {
@@ -58,57 +81,84 @@ impl<'a> Parser<'a, '_> {
         owner: Token<'a>,
         depth: usize,
     ) -> Result<usize, Diagnostic> {
-        let (access, height) = if let Some(open) = self.tokens.next_if(|t| t.text == "[") {
-            let (index, h) = self.sized_expression(0, depth + 1)?;
-            self.symbol("]")?;
-            (Access::Index(open, index), h + 1)
-        } else if self.take_if(".") {
-            (Access::Length(self.contextual("length")?), 2)
-        } else {
-            return Ok(1);
-        };
-        if height > 64 {
-            return Err(owner.error("expression nesting exceeds 64 levels"));
+        let mut height = 1;
+        while self
+            .tokens
+            .peek()
+            .is_some_and(|t| matches!(t.text, "[" | "."))
+        {
+            let access = if let Some(open) = self.tokens.next_if(|t| t.text == "[") {
+                let (index, h) = self.sized_expression(0, depth + 1)?;
+                self.symbol("]")?;
+                height = height.max(h) + 1;
+                Access::Index(open, index)
+            } else {
+                self.symbol(".")?;
+                height += 1;
+                let field = self.name()?;
+                if field.text == "length" {
+                    Access::Length(field)
+                } else {
+                    Access::Field(field)
+                }
+            };
+            if height > 64 {
+                return Err(owner.error("expression nesting exceeds 64 levels"));
+            }
+            let s = self.accesses.as_mut().unwrap();
+            if let std::collections::btree_map::Entry::Vacant(e) = s.accesses.entry(owner.offset) {
+                e.insert(access);
+            } else {
+                s.suffixes.entry(owner.offset).or_default().push(access);
+            }
         }
-        self.accesses
-            .as_mut()
-            .unwrap()
-            .accesses
-            .insert(owner.offset, access);
         Ok(height)
     }
 
     pub(super) fn initializer(&mut self) -> Result<Expression<'a>, Diagnostic> {
-        if self.accesses.is_some() {
-            if let Some(open) = self.tokens.next_if(|t| t.text == "[") {
-                let mut items = vec![];
-                if !self.take_if("]") {
-                    loop {
-                        let first = self
-                            .tokens
-                            .peek()
-                            .copied()
-                            .ok_or_else(|| open.error("missing array element"))?;
-                        items.push((first, self.expression(0, 1)?));
-                        if !self.take_if(",") {
-                            break;
-                        }
-                    }
-                    self.symbol("]")?;
-                }
-                self.accesses
-                    .as_mut()
-                    .unwrap()
-                    .literals
-                    .insert(open.offset, items);
-                return Ok(Expression::Atom(open));
-            }
-        }
         self.expression(0, 0)
+    }
+
+    pub(super) fn array_literal(
+        &mut self,
+        depth: usize,
+    ) -> Result<(Expression<'a>, usize), Diagnostic> {
+        let open = self.expect("[", |t| t.text == "[")?;
+        let mut height = 1;
+        let mut items = vec![];
+        if !self.take_if("]") {
+            loop {
+                let first = self
+                    .tokens
+                    .peek()
+                    .copied()
+                    .ok_or_else(|| open.error("missing array element"))?;
+                let (e, h) = self.sized_expression(0, depth + 1)?;
+                height = height.max(h + 1);
+                items.push((first, e));
+                if !self.take_if(",") {
+                    break;
+                }
+            }
+            self.symbol("]")?;
+        }
+        self.accesses
+            .as_mut()
+            .unwrap()
+            .literals
+            .insert(open.offset, items);
+        Ok((Expression::Atom(open), height))
     }
 }
 
 pub(crate) fn parse<'a>(tokens: &[Token<'a>], end: usize) -> Result<Program<'a>, Diagnostic> {
+    parse_templates(tokens, end).map(|(p, _)| p)
+}
+
+pub(crate) fn parse_templates<'a>(
+    tokens: &[Token<'a>],
+    end: usize,
+) -> Result<(Program<'a>, Templates<'a>), Diagnostic> {
     if tokens.len() > crate::budget::TOKENS {
         return Err(Diagnostic(0, 1, "project token budget exhausted".into()));
     }
@@ -116,7 +166,7 @@ pub(crate) fn parse<'a>(tokens: &[Token<'a>], end: usize) -> Result<Program<'a>,
         if t.kind == "keyword"
             && matches!(
                 t.text,
-                "lend" | "show" | "shadow" | "linear" | "import" | "export" | "bundle" | "either"
+                "lend" | "show" | "shadow" | "linear" | "import" | "export"
             )
         {
             return Err(
@@ -126,13 +176,17 @@ pub(crate) fn parse<'a>(tokens: &[Token<'a>], end: usize) -> Result<Program<'a>,
     }
     let mut p = Parser {
         accesses: Some(Syntax::default()),
-        templates: None,
+        templates: has_templates(tokens).then(Templates::default),
         owner: None,
         tokens: tokens.iter().copied().peekable(),
         end,
-        structural: false,
+        structural: tokens.iter().any(|t| matches!(t.text, "bundle" | "either")),
         qualified_calls: Default::default(),
-        constructors: Default::default(),
+        constructors: tokens
+            .windows(3)
+            .filter(|w| w[0].text == "{" && w[1].kind == "identifier" && w[2].text == ":")
+            .map(|w| w[0].offset)
+            .collect(),
         predicate: false,
         enclosing_loop: None,
     };
@@ -140,28 +194,32 @@ pub(crate) fn parse<'a>(tokens: &[Token<'a>], end: usize) -> Result<Program<'a>,
     while let Some(t) = p.tokens.next() {
         match (t.kind, t.text) {
             ("keyword", "type") => program.types.push(p.refinement()?),
+            ("keyword", "bundle" | "either") => {
+                program.composites.push(p.composite(t.text == "either")?)
+            }
             ("keyword", "function") => {
                 let f = p.function(false)?;
-                if !f.effects.is_empty()
-                    || f.result.name.text == "unit"
-                    || p.accesses
-                        .as_ref()
-                        .unwrap()
-                        .annotations
-                        .contains_key(&f.result.name.offset)
-                {
+                if !f.effects.is_empty() || f.result.name.text == "unit" {
                     return Err(f
                         .name
-                        .error("array functions require a public scalar return and no effects"));
+                        .error("array functions require a public value and no effects"));
                 }
                 program.functions.push(f)
             }
             _ => return Err(t.error("expected a refinement or local function in array module")),
         }
     }
+    if let Some(s) = &mut p.accesses {
+        s.dimensions = s
+            .literals
+            .keys()
+            .chain(s.annotations.keys())
+            .map(|&id| (id, Default::default()))
+            .collect();
+    }
     program.arrays = p.accesses;
     capacity(&program)?;
-    Ok(program)
+    Ok((program, p.templates.unwrap_or_default()))
 }
 
 // Bound source work across all functions before resolving or forking scopes.
@@ -187,6 +245,28 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
             "array proof expansion budget exhausted",
         )
     };
+    for items in s.literals.values() {
+        if let Some(item) = items.first() {
+            budget = budget
+                .checked_sub(
+                    items
+                        .len()
+                        .checked_mul(4)
+                        .ok_or_else(|| exhausted(item.0))?,
+                )
+                .ok_or_else(|| exhausted(item.0))?;
+        }
+    }
+    for d in &program.composites {
+        let maps =
+            crate::check::typed::records::members(d).count() + usize::from(!d.variants.is_empty());
+        relations = relations
+            .checked_sub(
+                maps.checked_mul(program.functions.len())
+                    .ok_or_else(|| exhausted(d.name))?,
+            )
+            .ok_or_else(|| exhausted(d.name))?;
+    }
     for function in &program.functions {
         for (site, ty) in &function.parameters {
             let element = s.annotations.get(&ty.name.offset).map_or(ty.name, |a| a.0);
@@ -197,7 +277,7 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
         }
         blocks.push((&function.body, function.parameters.len()));
     }
-    for access in s.accesses.values() {
+    for access in s.accesses.values().chain(s.suffixes.values().flatten()) {
         if let Access::Index(open, _) = access {
             relations = relations.checked_sub(1).ok_or_else(|| exhausted(*open))?;
         }
@@ -221,10 +301,7 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
                     ..
                 } => {
                     let n = s.literals.get(&value.site().offset).map_or(0, Vec::len);
-                    budget = budget
-                        .checked_sub(4)
-                        .and_then(|b| b.checked_sub(n.checked_mul(4)?))
-                        .ok_or_else(|| exhausted(*name))?;
+                    budget = budget.checked_sub(4).ok_or_else(|| exhausted(*name))?;
                     if let Some(t) = annotation {
                         let element = s.annotations.get(&t.name.offset).map_or(t.name, |a| a.0);
                         let uses = n.max(1);
@@ -251,9 +328,7 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
                 Statement::Set { name, value } => {
                     let n = s.literals.get(&value.site().offset).map_or(0, Vec::len);
                     let work = n.checked_add(1).ok_or_else(|| exhausted(*name))?;
-                    budget = budget
-                        .checked_sub(work.checked_mul(4).ok_or_else(|| exhausted(*name))?)
-                        .ok_or_else(|| exhausted(*name))?;
+                    budget = budget.checked_sub(4).ok_or_else(|| exhausted(*name))?;
                     relations = relations
                         .checked_sub(work)
                         .ok_or_else(|| exhausted(*name))?;

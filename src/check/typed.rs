@@ -1,6 +1,7 @@
 use super::*;
 pub(crate) mod arrays;
 pub(crate) mod generics;
+pub(crate) mod records;
 use native::{Arithmetic, CallKind, Comparison};
 use std::{cell::Cell, collections::BTreeMap};
 
@@ -41,6 +42,7 @@ pub(crate) fn scalar_exports(p: &Program) -> BTreeMap<String, &'static str> {
 
 /// Resolved program. Only the source checker can promote it to a VerifiedProject.
 pub(crate) struct TypedProject<'a> {
+    pub records: records::Schema<'a>,
     pub(crate) array_source: bool,
     pub outputs: HashMap<usize, Vec<usize>>,
     pub source_digest: [u8; 32],
@@ -193,6 +195,7 @@ pub(crate) struct Term<'a> {
 }
 
 pub(crate) enum TermKind<'a> {
+    Record(Box<records::Operation<'a>>),
     Array(Vec<(Token<'a>, Term<'a>)>),
     Length(Local<'a>, Token<'a>),
     Select(Box<arrays::Selection<'a>>),
@@ -234,7 +237,12 @@ impl<'a> TypedProject<'a> {
         imports: &'a [HashMap<String, usize>],
         source_digest: [u8; 32],
     ) -> Result<Self, Diagnostic> {
-        if let Some(d) = programs.iter().flat_map(|p| &p.composites).next() {
+        if let Some(d) = programs
+            .iter()
+            .filter(|p| p.arrays.is_none())
+            .flat_map(|p| &p.composites)
+            .next()
+        {
             return Err(d.name.error("unresolved composite declaration"));
         }
         let modules = programs
@@ -242,6 +250,7 @@ impl<'a> TypedProject<'a> {
             .zip(imports)
             .map(|(p, i)| collect(p, i))
             .collect::<Result<Vec<_>, _>>()?;
+        let records = records::Schema::resolve(&programs[0], &modules[0])?;
         let mut contracts = Vec::new();
         let mut indices = HashMap::new();
         for (i, p) in programs.iter().enumerate() {
@@ -270,7 +279,12 @@ impl<'a> TypedProject<'a> {
                     })
                     .collect::<Result<_, Diagnostic>>()?;
                 let result = modules[i].signature_type(f.result)?;
-                if p.arrays.is_some() && !matches!(result, Type::Num(..) | Type::Bool) {
+                if p.arrays.is_some()
+                    && !matches!(
+                        result,
+                        Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_)
+                    )
+                {
                     return Err(f
                         .result
                         .name
@@ -288,6 +302,7 @@ impl<'a> TypedProject<'a> {
             }
         }
         let resolver = Resolver {
+            records: &records,
             update_work: Cell::new(crate::budget::GENERIC_WORK),
             modules: &modules,
             indices: &indices,
@@ -333,6 +348,7 @@ impl<'a> TypedProject<'a> {
             }
         }
         Ok(Self {
+            records,
             array_source: programs.iter().any(|p| p.arrays.is_some()),
             outputs,
             source_digest,
@@ -378,10 +394,21 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
                     term(item, caller, functions, sites)
                 }
             }
+            TermKind::Record(op) => {
+                for child in op.operands() {
+                    term(child, caller, functions, sites)
+                }
+            }
             TermKind::Length(..) => {}
-            TermKind::Select(read) => term(&read.index, caller, functions, sites),
+            TermKind::Select(read) => {
+                for index in read.indices() {
+                    term(index, caller, functions, sites)
+                }
+            }
             TermKind::Update(write) => {
-                term(&write.position.index, caller, functions, sites);
+                for index in write.position.indices() {
+                    term(index, caller, functions, sites)
+                }
                 term(&write.value, caller, functions, sites);
             }
             TermKind::Compare(_, left, right) | TermKind::Arithmetic(_, left, right) => {
@@ -465,6 +492,7 @@ pub(super) fn call_sites(functions: &[TypedFunction<'_>]) -> HashMap<usize, (usi
 }
 
 struct Resolver<'a, 'r> {
+    records: &'r records::Schema<'a>,
     update_work: Cell<usize>,
     modules: &'r [Module<'a>],
     indices: &'r HashMap<usize, usize>,
@@ -478,7 +506,10 @@ impl<'a> Resolver<'a, '_> {
             .values()
             .filter_map(|(binding, version)| {
                 (binding.writable
-                    && matches!(binding.ty, Type::Num(..) | Type::Bool | Type::Array(_)))
+                    && matches!(
+                        binding.ty,
+                        Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_)
+                    ))
                 .then_some((binding.name.offset, *version))
             })
             .collect()
@@ -538,7 +569,7 @@ impl<'a> Resolver<'a, '_> {
                     let annotated = annotation
                         .map(|spelling| self.modules[function.module].signature_type(spelling))
                         .transpose()?;
-                    if annotated.is_some_and(|ty| !matches!(ty, Type::Num(..) | Type::Bool | Type::Array(_))) {
+                    if annotated.is_some_and(|ty| !matches!(ty, Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_))) {
                         return Err(name.error("binding annotations require a public whole number or bool"));
                     }
                     let arrays = self.modules[function.module].arrays;
@@ -552,7 +583,7 @@ impl<'a> Resolver<'a, '_> {
                         let term = self.expr(
                             function.module, value, &scope, annotated.and_then(Type::num_family),
                         )?;
-                        if arrays.is_some() && !matches!(term.ty, Type::Bool | Type::Num(..) | Type::Array(_)) {
+                        if arrays.is_some() && !matches!(term.ty, Type::Bool | Type::Num(..) | Type::Array(_) | Type::Record(_)) {
                             return Err(term.site.error("array modules require public scalar bindings"));
                         }
                         term
@@ -577,7 +608,7 @@ impl<'a> Resolver<'a, '_> {
                             "F1202", "ownership", format!("cannot assign to immutable binding '{}'", name.text),
                         ));
                     }
-                    if !matches!(declaration.ty, Type::Num(..) | Type::Bool | Type::Array(_)) {
+                    if !matches!(declaration.ty, Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_)) {
                         return Err(name.property(
                             "F1202", "ownership", format!("unsupported assignment target '{}'; set requires a public whole number or bool", name.text),
                         ));
@@ -609,7 +640,7 @@ impl<'a> Resolver<'a, '_> {
                     let arms = branch.arms().ok_or_else(|| site.error("expected a conditional branch"))?;
                     let mut joins = Vec::new();
                     let mut visible: Vec<_> = scope.values().filter(|(binding, _)| {
-                        binding.writable && matches!(binding.ty, Type::Num(..) | Type::Bool | Type::Array(_))
+                        binding.writable && matches!(binding.ty, Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_))
                     }).collect();
                     visible.sort_unstable_by_key(|(binding, _)| binding.name.offset);
                     for &(declaration, previous) in visible {
@@ -706,7 +737,7 @@ impl<'a> Resolver<'a, '_> {
             }
             Exit::Return(value) | Exit::Shadow(_, value) => {
                 let value =
-                    self.expr(function.module, value, scope, function.result.num_family())?;
+                    self.contextual(function.module, value, scope, Some(function.result))?;
                 if let Some(reason) = value.ty.base_mismatch(function.result) {
                     return Err(value.ty.contract_error(
                         value.site,
@@ -820,10 +851,31 @@ impl<'a> Resolver<'a, '_> {
             Expression::Field(..) | Expression::Construct(..) => None,
             Expression::Negate(..) => Some(native::NumFamily::Integer),
             Expression::Atom(t) => scope.get(t.text).and_then(|(d, _)| match d.ty {
-                Type::Array(a) => match self.modules[module].arrays?.accesses.get(&t.offset)? {
-                    crate::parser::arrays::Access::Length(_) => Some(native::NumFamily::Natural),
-                    _ => a.element.ty().num_family(),
-                },
+                Type::Array(_) | Type::Record(_) => {
+                    use crate::parser::arrays::Access;
+                    let s = self.modules[module].arrays?;
+                    let mut ty = d.ty;
+                    for p in s
+                        .accesses
+                        .get(&t.offset)
+                        .into_iter()
+                        .chain(s.suffixes.get(&t.offset).into_iter().flatten())
+                    {
+                        ty = match (ty, p) {
+                            (Type::Array(shape), Access::Index(..)) => shape.element.ty(),
+                            (Type::Array(_), Access::Length(_)) => {
+                                Type::Num(native::NumFamily::Natural, None)
+                            }
+                            (Type::Record(d), Access::Field(k) | Access::Length(k)) => {
+                                let (_, name, _) =
+                                    records::members(d).find(|(_, name, _)| name.text == k.text)?;
+                                self.records.fields[&name.offset]
+                            }
+                            _ => return None,
+                        };
+                    }
+                    ty.num_family()
+                }
                 ty => ty.num_family(),
             }),
             Expression::Acquire(..) => Some(native::NumFamily::Natural),
@@ -854,6 +906,11 @@ impl<'a> Resolver<'a, '_> {
         scope: &Scope<'a>,
         expected: Option<native::NumFamily>,
     ) -> Result<Term<'a>, Diagnostic> {
+        if !self.records.declarations.is_empty() {
+            if let Some(value) = self.record_expr(module, expr, scope)? {
+                return Ok(value);
+            }
+        }
         let (ty, kind) = match expr {
             Expression::Field(..) | Expression::Construct(..) => {
                 return Err(expr.site().error("unresolved composite expression"))
@@ -1035,7 +1092,7 @@ impl<'a> Resolver<'a, '_> {
                 }
                 let mut arguments = Vec::new();
                 for (arg, &(parameter, spelling)) in args.iter().zip(&contract.parameters) {
-                    let argument = self.expr(module, arg, scope, parameter.ty.num_family())?;
+                    let argument = self.contextual(module, arg, scope, Some(parameter.ty))?;
                     if let Some(reason) = argument.ty.base_mismatch(parameter.ty) {
                         return Err(argument.ty.contract_error(
                             argument.site,

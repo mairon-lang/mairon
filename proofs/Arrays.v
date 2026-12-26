@@ -333,3 +333,87 @@ Proof.
   apply (proj1 (symbolic A P xs _ xs j (complete A P xs F))). now rewrite L.
 Qed.
 End Traversal.
+
+Section Nested.
+Variable A : Type.
+Variable P : A -> Prop.
+Definition shaped (n : nat) (row : list A) :=
+  length row = n /\ Forall P row.
+
+Lemma nested_read : forall n rows i j,
+  Forall (shaped n) rows -> (i < length rows)%nat -> (j < n)%nat ->
+  exists row x, nth_error rows i = Some row /\ nth_error row j = Some x /\ P x.
+Proof.
+  intros n rows i j H Hi Hj.
+  apply nth_error_Some in Hi. destruct (nth_error rows i) as [r|] eqn:E; try contradiction.
+  apply Forall_forall with (x:=r) in H; [|eapply nth_error_In; eauto].
+  destruct H as [L H]. rewrite <- L in Hj. apply nth_error_Some in Hj.
+  destruct (nth_error r j) as [x|] eqn:F; try contradiction.
+  exists r,x. split; auto. split; auto.
+  eapply Forall_forall; [exact H|eapply nth_error_In; eauto].
+Qed.
+
+Lemma nested_store : forall n rows i row j v,
+  Forall (shaped n) rows -> nth_error rows i = Some row -> (j < n)%nat -> P v ->
+  let next := replace_at (list A) rows i (replace_at A row j v) in
+  Forall (shaped n) next /\ length next = length rows /\
+  nth_error next i = Some (replace_at A row j v) /\
+  nth_error (replace_at A row j v) j = Some v /\
+  (forall k, i <> k -> nth_error next k = nth_error rows k) /\
+  (forall k, j <> k -> nth_error (replace_at A row j v) k = nth_error row k) /\
+  nth_error rows i = Some row.
+Proof.
+  intros n rows i row j v H E J V next.
+  assert (S : shaped n row) by (eapply Forall_forall; [exact H|eapply nth_error_In; eauto]).
+  destruct S as [L S]. unfold next.
+  split.
+  - apply replace_predicate; auto. split; [rewrite replace_length; auto|apply replace_predicate; auto].
+  - split; [apply replace_length|]. split.
+    + apply at_position. apply nth_error_Some. rewrite E. discriminate.
+    + split; [apply at_position; rewrite L; auto|].
+      split; [intros; apply off_position; auto|].
+      split; [intros; apply off_position; auto|auto].
+Qed.
+
+Lemma combined_contract : forall (Q : A -> Prop) xs,
+  Forall P xs -> Forall Q xs -> Forall (fun x => P x /\ Q x) xs.
+Proof. intros Q xs H G. rewrite Forall_forall in *. auto. Qed.
+End Nested.
+
+(* Shape is independent of stored cardinality. Each descent needs its
+   own coordinate; an empty dimension has no successful descent. *)
+Section RecursiveShape.
+Variable A : Type.
+Variable P : A -> Prop.
+Inductive tree := leaf (x : A) | level (children : list tree).
+
+Fixpoint conforms (ns : list nat) (t : tree) : Prop :=
+  match ns, t with
+  | [], leaf x => P x
+  | n :: rest, level xs => length xs = n /\ Forall (conforms rest) xs
+  | _, _ => False
+  end.
+
+Fixpoint descend (indices : list nat) (t : tree) : option A :=
+  match indices, t with
+  | [], leaf x => Some x
+  | i :: rest, level xs =>
+      match nth_error xs i with
+      | Some y => descend rest y
+      | None => None
+      end
+  | _, _ => None
+  end.
+
+Theorem coordinate_safety : forall ns indices t,
+  conforms ns t -> Forall2 Nat.lt indices ns ->
+  exists x, descend indices t = Some x /\ P x.
+Proof.
+  intros ns indices t H B. revert t H.
+  induction B as [|i n is ns Hi B IH]; intros [x|xs] H; simpl in *; try contradiction.
+  - exists x. auto.
+  - destruct H as [L All]. rewrite <- L in Hi. apply nth_error_Some in Hi.
+    destruct (nth_error xs i) as [child|] eqn:E; try contradiction.
+    apply IH. eapply Forall_forall; [exact All|eapply nth_error_In; eauto].
+Qed.
+End RecursiveShape.

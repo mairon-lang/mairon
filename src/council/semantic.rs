@@ -96,6 +96,7 @@ fn require(condition: bool, site: Token<'_>, message: &str) -> Result<()> {
 
 fn same(a: Type<'_>, b: Type<'_>) -> bool {
     match (a, b) {
+        (Type::Record(x), Type::Record(y)) => std::ptr::eq(x, y),
         (Type::Array(x), Type::Array(y)) => {
             x.count == y.count && same(x.element.ty(), y.element.ty())
         }
@@ -276,7 +277,9 @@ impl<'a> Validator<'a, '_> {
                 effects.push(effect);
             }
             for &(binding, _) in &c.parameters {
-                if let Type::Array(shape) = binding.ty {
+                let mut element = binding.ty;
+                while let Type::Array(shape) = element {
+                    element = shape.element.ty();
                     if let Type::Num(_, d) = shape.element.ty() {
                         require(
                             d.and_then(crate::council::interval::domain).is_some(),
@@ -316,6 +319,12 @@ impl<'a> Validator<'a, '_> {
 
     fn signature_type(&self, ty: Type<'a>, module: usize, site: Token<'_>) -> Result<()> {
         let valid = match ty {
+            Type::Record(d) => self
+                .ir
+                .records
+                .declarations
+                .get(&d.name.offset)
+                .is_some_and(|other| std::ptr::eq(*other, d)),
             Type::Num(family, Some(r)) | Type::Secret(family, Some(r)) => self
                 .refinements
                 .get(&r.name.offset)
@@ -382,19 +391,12 @@ impl<'a> Validator<'a, '_> {
             match instruction {
                 Instruction::Bind(declaration, value) => {
                     let ty = self.term(value, c, &mut frame)?;
-                    if let (Type::Array(shape), TermKind::Array(items)) = (ty, &value.kind) {
-                        require(
-                            declaration.annotation.is_some()
-                                || (!items.is_empty()
-                                    && items.iter().all(|(_, v)| same(v.ty, shape.element.ty()))),
-                            value.site,
-                            "invalid inferred array identity",
-                        )?;
-                    }
                     let valid = if declaration.annotation.is_some() {
                         self.signature_type(declaration.ty, c.module, declaration.name)?;
-                        matches!(declaration.ty, Type::Num(..) | Type::Bool | Type::Array(_))
-                            && compatible(ty, declaration.ty)
+                        matches!(
+                            declaration.ty,
+                            Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_)
+                        ) && compatible(ty, declaration.ty)
                     } else {
                         same(ty, declaration.ty)
                     };
@@ -417,7 +419,10 @@ impl<'a> Validator<'a, '_> {
                         destination.declaration.writable
                             && destination.shared == 0
                             && !destination.exclusive
-                            && matches!(contract, Type::Num(..) | Type::Bool | Type::Array(_))
+                            && matches!(
+                                contract,
+                                Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_)
+                            )
                             && compatible(ty, contract)
                             && self.identities.insert(target.site.offset),
                         target.site,
@@ -506,7 +511,11 @@ impl<'a> Validator<'a, '_> {
                                 frame.slots.contains_key(id)
                                     || matches!(
                                         s.declaration.ty,
-                                        Type::Num(..) | Type::Bool | Type::Unit | Type::Array(_)
+                                        Type::Num(..)
+                                            | Type::Bool
+                                            | Type::Unit
+                                            | Type::Array(_)
+                                            | Type::Record(_)
                                     )
                             }),
                         *site,
@@ -571,7 +580,9 @@ impl<'a> Validator<'a, '_> {
                                     slot.declaration.writable
                                         && match slot.declaration.ty {
                                             Type::Num(family, _) => Some(family) == join.family,
-                                            Type::Bool | Type::Array(_) => join.family.is_none(),
+                                            Type::Bool | Type::Array(_) | Type::Record(_) => {
+                                                join.family.is_none()
+                                            }
                                             _ => false,
                                         }
                                 }),
@@ -670,7 +681,7 @@ impl<'a> Validator<'a, '_> {
                         (slot.declaration.writable
                             && matches!(
                                 slot.declaration.ty,
-                                Type::Num(..) | Type::Bool | Type::Array(_)
+                                Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_)
                             ))
                         .then_some((id, slot.version))
                     })
@@ -808,6 +819,27 @@ impl<'a> Validator<'a, '_> {
         Ok(edges)
     }
 
+    fn nested(
+        &mut self,
+        r: &crate::check::typed::arrays::Selection<'a>,
+        mut ty: Type<'a>,
+        c: &Contract<'a>,
+        frame: &mut Frame<'a>,
+    ) -> Result<Type<'a>> {
+        for (at, index, count) in &r.tail {
+            let Type::Array(shape) = ty else {
+                return Err(at.error("invalid nested owner"));
+            };
+            require(
+                shape.count == *count && matches!(self.term(index, c, frame)?, Type::Num(..)),
+                *at,
+                "wrong nested interval",
+            )?;
+            ty = shape.element.ty();
+        }
+        Ok(ty)
+    }
+
     fn term(
         &mut self,
         term: &Term<'a>,
@@ -815,6 +847,86 @@ impl<'a> Validator<'a, '_> {
         frame: &mut Frame<'a>,
     ) -> Result<Type<'a>> {
         let ty = match &term.kind {
+            TermKind::Record(op) => {
+                use crate::check::typed::records::{members, Operation, Step};
+                match op.as_ref() {
+                    Operation::Build {
+                        declaration: d,
+                        variant,
+                        fields,
+                    } => {
+                        self.signature_type(Type::Record(d), c.module, term.site)?;
+                        let mut expected: HashMap<_, _> = members(d)
+                            .filter(|(i, _, _)| i == variant)
+                            .map(|(_, k, _)| (k.text, k))
+                            .collect();
+                        for (site, k, v) in fields {
+                            let child = self.term(v, c, frame)?;
+                            require(
+                                expected.remove(site.text) == Some(*k)
+                                    && compatible(child, self.ir.records.fields[&k.offset]),
+                                *site,
+                                "invalid record field",
+                            )?;
+                        }
+                        require(expected.is_empty(), term.site, "incomplete constructor")?;
+                        Type::Record(d)
+                    }
+                    Operation::Test { input, variant, .. } => {
+                        require(
+                            matches!(self.term(input,c,frame)?,Type::Record(d) if *variant<d.variants.len()),
+                            term.site,
+                            "invalid alternative",
+                        )?;
+                        Type::Bool
+                    }
+                    Operation::Path {
+                        owner,
+                        steps,
+                        value,
+                    } => {
+                        let original = read(frame, **owner)?;
+                        let mut ty = original;
+                        for step in steps {
+                            ty = match (step, ty) {
+                                (Step::Field(at, k), Type::Record(d)) => {
+                                    require(
+                                        at.text == k.text && members(d).any(|(_, n, _)| n == *k),
+                                        *at,
+                                        "field declaration mismatch",
+                                    )?;
+                                    self.ir.records.fields[&k.offset]
+                                }
+                                (Step::Index(at, index, n), Type::Array(a)) => {
+                                    require(
+                                        a.count == *n
+                                            && matches!(self.term(index, c, frame)?, Type::Num(..)),
+                                        *at,
+                                        "wrong mixed index interval",
+                                    )?;
+                                    a.element.ty()
+                                }
+                                (Step::Length(_), Type::Array(a))
+                                    if value.is_none() && u64::try_from(a.count).is_ok() =>
+                                {
+                                    Type::Num(crate::check::native::NumFamily::Natural, None)
+                                }
+                                _ => return Err(term.site.error("invalid field path")),
+                            }
+                        }
+                        if let Some(replacement) = value {
+                            require(
+                                compatible(self.term(replacement, c, frame)?, ty),
+                                term.site,
+                                "wrong nested replacement",
+                            )?;
+                            original
+                        } else {
+                            ty
+                        }
+                    }
+                }
+            }
             TermKind::Array(items) => {
                 let Type::Array(shape) = term.ty else {
                     return Err(term.site.error("expected array type"));
@@ -856,9 +968,10 @@ impl<'a> Validator<'a, '_> {
                     w.position.open,
                     "invalid write interval",
                 )?;
+                let selected = self.nested(&w.position, shape.element.ty(), c, frame)?;
                 let replacement = self.term(&w.value, c, frame)?;
                 require(
-                    compatible(replacement, shape.element.ty()),
+                    w.position.length.is_none() && compatible(replacement, selected),
                     w.start,
                     "wrong element contract",
                 )?;
@@ -874,7 +987,17 @@ impl<'a> Validator<'a, '_> {
                     term.site,
                     "invalid index type or required interval",
                 )?;
-                shape.element.ty()
+                let selected = self.nested(selection, shape.element.ty(), c, frame)?;
+                if let Some(length) = selection.length {
+                    require(
+                        matches!(selected,Type::Array(s) if u64::try_from(s.count).is_ok()),
+                        length,
+                        "invalid nested length",
+                    )?;
+                    Type::Num(crate::check::native::NumFamily::Natural, None)
+                } else {
+                    selected
+                }
             }
             TermKind::Literal(value) => {
                 if self.ir.array_source {

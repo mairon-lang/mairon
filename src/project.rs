@@ -501,8 +501,30 @@ pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Re
             if output.is_some() || config.is_some() {
                 return Err("arrays require source checking without shadow configuration".into());
             }
-            let programs =
-                [parser::arrays::parse(&tokens, entry_source.text.len()).map_err(render)?];
+            let (original, templates) =
+                parser::arrays::parse_templates(&tokens, entry_source.text.len())
+                    .map_err(render)?;
+            let expansion = if templates.parameters.is_empty() {
+                None
+            } else {
+                let rows =
+                    check::typed::generics::array_instances(&original, &templates, tokens.len())
+                        .map_err(render)?;
+                Some(
+                    crate::council::generic::arrays::expand(&tokens, &original, &templates, &rows)
+                        .map_err(render)?,
+                )
+            };
+            let render = |e| {
+                render(match &expansion {
+                    Some(x) => x.original(e),
+                    None => e,
+                })
+            };
+            let programs = [match &expansion {
+                Some(x) => x.parse().map_err(render)?,
+                None => original,
+            }];
             let project = AdmittedProject::new(
                 &programs,
                 &imports,

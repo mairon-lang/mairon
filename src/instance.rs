@@ -10,6 +10,19 @@ use std::collections::BTreeMap as Map;
 type Result<T> = std::result::Result<T, String>;
 pub(crate) const MAX_SPECIALIZATIONS: usize = 1024;
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ArrayArgument {
+    pub dimensions: Vec<u128>,
+    pub leaf: ConcreteType,
+    pub arguments: Vec<ArrayArgument>,
+}
+
+pub(crate) struct ArrayInstance {
+    pub declaration: usize,
+    pub arguments: Vec<ArrayArgument>,
+    pub calls: Map<usize, usize>,
+}
+
 // Module-relative original sites. The ordered stream is scoped by If/Else,
 // Loop and End. Invoke instantiates the entire target stream at the ordered
 // operands, retaining the callee's scopes instead of copying every path.

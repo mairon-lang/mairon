@@ -6547,7 +6547,7 @@ fn arrays_reject_invalid_or_unproved_sources() {
             "capacity",
         ),
         ("bind a:Array<bool,18446744073709551615> to []", "differs"),
-        ("bind a:Array<Array<bool,0>,0> to []", "nested arrays"),
+        ("bind a:Array<Array<bool,0>,1> to [[true]]", "differs"),
         ("bind a:Array<FileHandle,0> to []", "public scalar"),
         ("bind a to [Unseen(1)]", "public scalar"),
         ("bind a to [1] bind b to a set b[0] to 2", "immutable"),
@@ -6572,6 +6572,99 @@ fn arrays_reject_invalid_or_unproved_sources() {
         &wide,
         Some("array proof expansion budget exhausted"),
     );
+}
+
+#[test]
+fn array_enclosing_contracts() {
+    let prefix="type S=natural where itself<=100 bundle P{x:S y:S}where itself.x+itself.y==100 function f()->S {start a at [P{x:1 y:99}]";
+    forge(
+        "check",
+        &format!("{prefix} set a[0] to P{{x:2 y:98}} set a[0].y to 98 return a[0].x}}"),
+        None,
+    );
+    for bad in ["set a[0].x to 2", "set a[0] to P{x:2 y:99}"] {
+        forge(
+            "check",
+            &format!("{prefix} {bad} return a[0].x}}"),
+            Some("predicate"),
+        );
+    }
+}
+#[test]
+fn arrays_of_nominal_values() {
+    let prefix="type S=natural where itself<=100 type Two=natural where itself==2 bundle Item {x:S y:S} bundle Row {a:Array<S,2>} either Opt {Some {data:Array<S,2>} Empty}";
+    for f in [
+        "function f()->Two {start a at [Item{x:1 y:2}] bind old to a set a[0].y to 9 return old[0].y}",
+        "function f()->Two {start a at [Item{x:1 y:1}] set a[0].y to 2 return a[0].y}",
+        "function f()->Two {start row at Row{a:[1,2]} set row.a[0] to 5 return row.a[1]}",
+        "function f(a:Array<Item,2>)->S {start i at 0 start x at 0 while i<a.length {set x to x+a[i].y set i to i+1} return x/2}",
+        "function f(a:Array<Opt,2>)->S {if a[0]==Opt.Some {return a[0].data[1]} return 0}",
+        "function f()->Two {bind a to [Opt.Some{data:[1,2]},Opt.Empty] return a[0].data[1]}",
+        "function copy(a:Row)->Row {return a} function main()->S {bind b to copy(Row{a:[2,3]}) return b.a[0]}",
+    ]{eprintln!("{f}");forge("check",&format!("{prefix} {f}"),None)}
+    for f in [
+        "function f(a:Array<Opt,2>)->S {return a[0].data[1]}",
+        "function f()->S {start a at [Item{x:1 y:2}] set a[0].y to 101 return 0}",
+        "function f()->S {bind row to Row{a:[1,2]} return row.a[2]}",
+        "bundle Other {x:S y:S} function f()->S {bind a:Array<Item,1> to [Other{x:1 y:2}] return 0}",
+    ]{rejected_array_json("check",&format!("{prefix} {f}"));}
+}
+
+#[test]
+fn aggregate_index_diagnostics_refer_to_original_source() {
+    let src="type S=natural where itself<=100 bundle Row<T>{data:Array<T,1>} function f(r:Row<S>)->S{return r.data[1]}";
+    let e = rejected_array_json("check", src);
+    assert_eq!(e["code"], "F1102", "{e}");
+    assert_eq!(e["byte_offset"], src.rfind('1').unwrap());
+    assert_eq!(e["details"]["owner"], src.find("r:Row").unwrap());
+    assert_eq!(e["details"]["access"], src.find("r.data").unwrap());
+}
+
+#[test]
+fn aggregate_rejections_and_capacity() {
+    for source in [
+        "function f()->Array<bool,2>{return [true]}",
+        "type S=natural where itself<=10 function f()->Array<S,1>{return [11]}",
+        "bundle Box<T>{v:T} function f(a:Array<Box<FileHandle>,2>)->bool{return true}",
+        "bundle Box<T>{v:T} function f(a:Array<Box<bool>,2>)->Array<Box<natural>,2>{return a}",
+        "function f(a:Array<Array<bool,1>,2>)->bool{start i at 0 while i<a.length {bind b to a[i][i] set i to i+1} return true}",
+    ]{rejected_array_json("check",source);}
+    let big = format!(
+        "function f()->Array<Array<bool,256>,65>{{return [{}]}}",
+        vec![format!("[{}]", vec!["true"; 256].join(",")); 65].join(",")
+    );
+    let diagnostic = rejected_array_json("check", &big);
+    assert!(diagnostic.to_string().contains("F1502"), "{diagnostic}");
+}
+
+#[test]
+fn recursive_array_values() {
+    for f in [
+        "either Maybe<T>{Empty Some{data:T}} function f()->S {bind a to [Maybe<Array<S,2>>.Some{data:[1,2]}] return a[0].data[0]}",
+        "bundle Box<T>{value:T} function get<T>(b:Box<T>)->T {return b.value} function f()->S {bind b to Box<Array<S,2>>{value:[1,2]} bind a to get(b) return a[1]}",
+        "bundle Box<T>{value:T} function get(a:Array<Box<S>,2>)->S {return a[1].value} function main()->S {bind a to [Box<S>{value:1},Box<S>{value:2}] return get(a)}",
+        "function id<T>(x:T)->T {return x} function f(a:Array<S,2>)->S {bind b to id(a) return b[0]}",
+        "function first<T>(a:Array<T,2>)->T {return a[0]} function f(a:Array<S,2>)->S {return first(a)}",
+        "function sum<T>(a:Array<T,2>)->natural {start i at 0 start x at 0 while i<a.length {set x to x+a[i] set i to i+1} return x} function f(a:Array<S,2>)->natural {return sum(a)}",
+        "function main()->S {bind a:Array<Array<S,3>,2> to [[10,20,30],[40,50,60]] return a[1][2]}",
+        "function main()->Two {start a at [[1,2],[3,4]] bind before to a set a[0][1] to 9 return before[0][1]}",
+        "function main()->Two {start a at [[1,2],[3,4]] set a[0][1] to 9 set a[1] to [2,3] return a[1][0]}",
+        "function main()->Two {start a at [[1,2],[3,4]] bind old to a[0] set a[0][1] to 9 return old[1]}",
+        "function main()->Two {bind a to [[1,2],[3,4]] return a[0].length}",
+        "function f(a:Array<Array<S,1000000000000>,1000000000000>)->S {return a[999999999999][0]}",
+        "function pick(a:Array<S,2>,flag:bool)->Array<S,2> {if flag {return a} return [1,2]} function use(a:Array<S,2>)->S {return a[0]} function main()->S {return use(pick([3,4],true))}",
+        "function f(a:Array<Array<S,3>,2>)->S {start b at a start i at 0 while i<a.length {start j at 0 while j<3 {set b[i][j] to a[i][j] set j to j+1} set i to i+1} return b[1][2]}",
+    ] {eprintln!("{f}");forge("check",&format!("type S=natural where itself<=100 type Two=natural where itself==2 {f}"),None);}
+    for body in [
+        "return a[2][0]",
+        "return a[1][3]",
+        "set a[0][3] to 0 return 0",
+        "set a[1][1] to 101 return 0",
+        "set a[0] to [1] return 0",
+        "return a[2].length",
+    ] {
+        rejected_array_json("check",&format!("type S=natural where itself<=100 function f()->natural {{start a:Array<Array<S,3>,2> at [[1,2,3],[4,5,6]] {body}}}"));
+    }
 }
 
 #[test]

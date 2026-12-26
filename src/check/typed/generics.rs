@@ -8,6 +8,7 @@ use crate::{
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 mod instances;
 mod requirements;
+pub(crate) use instances::array_instances;
 pub(crate) use instances::specialize as specialize_module;
 pub(crate) use requirements::discover;
 
@@ -52,6 +53,7 @@ enum Parameter {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Type {
+    Array(Id, u128),
     Variable(Parameter),
     Builtin(&'static str, Option<Id>),
     Named(Site, Vec<Id>),
@@ -134,6 +136,7 @@ impl Table {
             Type::Builtin(n, Some(x)) => {
                 Type::Builtin(n, Some(self.apply(site, x, owner, args, depth + 1)?))
             }
+            Type::Array(x, n) => Type::Array(self.apply(site, x, owner, args, depth + 1)?, n),
             _ => return Ok(id),
         };
         Ok(self.intern(ty))
@@ -159,7 +162,9 @@ impl Table {
             Type::Variable(Parameter::Type { index, .. }) => {
                 out.insert(*index);
             }
-            Type::Builtin(_, Some(x)) => self.storage(t, *x, visiting, done, out, depth + 1)?,
+            Type::Array(x, _) | Type::Builtin(_, Some(x)) => {
+                self.storage(t, *x, visiting, done, out, depth + 1)?
+            }
             Type::Named(d, _) if self.fields.contains_key(d) => {
                 let d = *d;
                 if !done.contains_key(&d) {
@@ -191,6 +196,9 @@ impl Table {
             return Err(capacity(t));
         }
         self.charge(t, 1)?;
+        if let Type::Array(x, _) = self.nodes[id.0] {
+            return self.layout(t, x, depth + 1);
+        }
         if let Type::Named(d, xs) = &self.nodes[id.0] {
             let d = *d;
             let Some(fields) = self.fields.get(&d) else {
@@ -228,7 +236,12 @@ impl<'a> Scope<'a, '_> {
         for arg in args {
             xs.push(self.resolve(table, owner, *arg)?)
         }
-        let (ty, arity) = if let Some(&v) = self.variables.get(&(owner, root.text)) {
+        let (ty, arity) = if let Some(n) = self.syntax.dimensions.get(&root.offset) {
+            (
+                Type::Array(xs[0], n.text.parse().map_err(|_| capacity(*n))?),
+                1,
+            )
+        } else if let Some(&v) = self.variables.get(&(owner, root.text)) {
             (Type::Variable(v), 0)
         } else if let Some(&name) = BUILTINS.iter().find(|&&n| n == root.text) {
             (

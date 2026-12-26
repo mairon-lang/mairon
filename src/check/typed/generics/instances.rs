@@ -453,6 +453,15 @@ impl<'a> Planner<'a, '_> {
     ) -> Result<(Id, Version)> {
         self.table.charge(e.site(), 1)?;
         match e {
+            E::Atom(n)
+                if self
+                    .p
+                    .arrays
+                    .as_ref()
+                    .is_some_and(|s| s.accesses.contains_key(&n.offset)) =>
+            {
+                Ok((self.expr(e, env, expected)?, Version::default()))
+            }
             E::Atom(n) if env.contains_key(n.text) => {
                 let local = &env[n.text];
                 Ok((local.ty, local.version.clone()))
@@ -500,6 +509,7 @@ impl<'a> Planner<'a, '_> {
                     self.unify(site, a, b, hints)?;
                 }
             }
+            (Type::Array(a, m), Type::Array(b, n)) if m == n => self.unify(site, *a, *b, hints)?,
             _ if formal == actual => (),
             _ => return Err(site.error("nominal type argument mismatch")),
         }
@@ -509,6 +519,13 @@ impl<'a> Planner<'a, '_> {
         let boolean = self.table.intern(Type::Builtin("bool", None));
         self.table.charge(e.site(), 1)?;
         Ok(match e {
+            E::Atom(t)
+                if self.p.arrays.as_ref().is_some_and(|s| {
+                    s.accesses.contains_key(&t.offset) || s.literals.contains_key(&t.offset)
+                }) =>
+            {
+                Hint::known(self.expr(e, env, None)?)
+            }
             E::Field(..) | E::Construct(..) => Hint::known(self.expr(e, env, None)?),
             E::Atom(t) if t.kind == "number" => Hint {
                 numeric: true,
@@ -539,7 +556,8 @@ impl<'a> Planner<'a, '_> {
                     .ok_or_else(|| t.error("unknown function in generic inference"))?;
                 let f = &self.p.functions[i];
                 let result = self.table.uses[&f.result.name.offset];
-                if matches!(&self.table.nodes[result.0],Type::Named(_,xs) if !xs.is_empty())
+                if matches!(&self.table.nodes[result.0], Type::Array(..))
+                    || matches!(&self.table.nodes[result.0],Type::Named(_,xs) if !xs.is_empty())
                     || (matches!(self.table.nodes[result.0], Type::Variable(_))
                         && f.parameters
                             .iter()
@@ -563,11 +581,69 @@ impl<'a> Planner<'a, '_> {
         })
     }
 
+    fn accessed(&mut self, t: Token<'a>, mut id: Id, env: &Locals<'a>) -> Result<Id> {
+        use parser::arrays::Access;
+        if let Some(s) = &self.p.arrays {
+            for part in s
+                .accesses
+                .get(&t.offset)
+                .into_iter()
+                .chain(s.suffixes.get(&t.offset).into_iter().flatten())
+            {
+                if let Access::Field(k) = part {
+                    let d = self.declaration(id, *k)?;
+                    let (_, _, field) = crate::check::typed::records::members(d)
+                        .find(|(_, f, _)| f.text == k.text)
+                        .ok_or_else(|| k.error("unknown field"))?;
+                    let Type::Named(owner, args) = self.table.nodes[id.0].clone() else {
+                        return Err(k.error("not a composite"));
+                    };
+                    id = self
+                        .table
+                        .apply(*k, self.table.uses[&field.offset], owner, &args, 0)?;
+                    continue;
+                }
+                let Type::Array(inner, _) = self.table.nodes[id.0] else {
+                    return Err(t.error("expected array during specialization"));
+                };
+                id = match part {
+                    Access::Field(k) => return Err(k.error("unknown array field")),
+                    Access::Length(_) => self.table.intern(Type::Builtin("natural", None)),
+                    Access::Index(_, e) => {
+                        self.expr(e, env, None)?;
+                        inner
+                    }
+                };
+            }
+        }
+        Ok(id)
+    }
     fn expr(&mut self, e: &E<'a>, env: &Locals<'a>, expected: Option<Id>) -> Result<Id> {
         let boolean = self.table.intern(Type::Builtin("bool", None));
         let natural = self.table.intern(Type::Builtin("natural", None));
         let integer = self.table.intern(Type::Builtin("integer", None));
         self.table.charge(e.site(), 1)?;
+        if let (Some(s), E::Atom(t)) = (&self.p.arrays, e) {
+            if let Some(items) = s.literals.get(&t.offset) {
+                let hint = expected.and_then(|id| match self.table.nodes[id.0] {
+                    Type::Array(x, _) => Some(x),
+                    _ => None,
+                });
+                let mut element = hint;
+                for (_, item) in items {
+                    let id = self.expr(item, env, hint)?;
+                    element.get_or_insert(id);
+                }
+                return Ok(self.table.intern(Type::Array(
+                    element
+                        .ok_or_else(|| t.error("empty array requires an explicit Array type"))?,
+                    items.len() as u128,
+                )));
+            }
+            if let Some(local) = env.get(t.text) {
+                return self.accessed(*t, local.ty, env);
+            }
+        }
         match e {
             E::Field(..) | E::Construct(..) => Ok(self.value(e, env, expected)?.0),
             E::Atom(t) if t.boolean() => Ok(boolean),
@@ -778,7 +854,7 @@ impl<'a> Planner<'a, '_> {
                         .get(name.text)
                         .ok_or_else(|| name.error("unknown binding"))?
                         .clone();
-                    let mut ty = next.ty;
+                    let mut ty = self.accessed(*name, next.ty, env)?;
                     let mut dest = &mut next.version;
                     if let S::FieldSet(_, path, _) = stmt {
                         for &k in path {
@@ -813,6 +889,136 @@ impl<'a> Planner<'a, '_> {
         }
         self.exit(&b.exit, env)
     }
+}
+
+pub(crate) fn array_instances<'a>(
+    p: &Program<'a>,
+    s: &parser::Templates<'a>,
+    tokens: usize,
+) -> Result<Vec<crate::instance::ArrayInstance>> {
+    use crate::instance::{ArrayArgument, ArrayInstance};
+    let mut budget = Specializations::default();
+    let mut table = resolve(p, s, budget.types)?;
+    let mut work = vec![];
+    let mut base = tokens;
+    for (i, f) in p.functions.iter().enumerate() {
+        if s.parameters.contains_key(&f.name.offset) {
+            if f.name.text == "main" {
+                return Err(f.name.error("entry requires a concrete signature"));
+            }
+            base = base
+                .checked_sub(s.function_tokens[&f.name.offset])
+                .ok_or_else(|| capacity(f.name))?;
+        } else {
+            work.push((i, vec![]))
+        }
+    }
+    let uses = Map::new();
+    let result = table.intern(Type::Builtin("unit", None));
+    let mut plan = Planner {
+        remaining: &mut budget.remaining,
+        expansion: crate::budget::TOKENS - base,
+        uses: &uses,
+        p,
+        s,
+        table,
+        functions: p
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name.text, i))
+            .collect(),
+        composites: p.composites.iter().map(|d| (d.name.offset, d)).collect(),
+        keys: work
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect(),
+        ordinary: work.len(),
+        work,
+        calls: Map::new(),
+        owner: 0,
+        args: vec![],
+        result,
+        results: Map::new(),
+        nominal_keys: Map::new(),
+        nominals: vec![],
+    };
+    let mut rows = vec![];
+    while let Some((i, args)) = plan.work.get(rows.len()).cloned() {
+        let f = &p.functions[i];
+        plan.owner = f.name.offset;
+        plan.args = args;
+        plan.results.clear();
+        plan.table.charge(f.name, s.function_tokens[&plan.owner])?;
+        let mut env = Locals::new();
+        for (name, ty) in &f.parameters {
+            env.insert(
+                name.text,
+                Local {
+                    ty: plan.concrete(ty.name)?,
+                    mutable: false,
+                    version: Version::default(),
+                },
+            );
+        }
+        plan.result = plan.concrete(f.result.name)?;
+        plan.block(&f.body, &mut env)?;
+        fn concrete(
+            table: &mut Table,
+            arg: Id,
+            site: Token<'_>,
+            depth: usize,
+        ) -> Result<ArrayArgument> {
+            if depth >= 64 {
+                return Err(capacity(site));
+            }
+            table.charge(site, 1)?;
+            let mut id = arg;
+            let mut dimensions = vec![];
+            while let Type::Array(inner, n) = table.nodes[id.0] {
+                if dimensions.len() + depth >= 64 {
+                    return Err(capacity(site));
+                }
+                table.charge(site, 1)?;
+                dimensions.push(n);
+                id = inner;
+            }
+            let mut arguments = vec![];
+            let leaf = match table.nodes[id.0] {
+                Type::Builtin("bool", None) => ConcreteType::Bool,
+                Type::Builtin("natural", None) => ConcreteType::Natural,
+                Type::Builtin("integer", None) => ConcreteType::Integer,
+                Type::Named(d, ref xs) if xs.is_empty() && !table.fields.contains_key(&d) => {
+                    ConcreteType::Refinement(d)
+                }
+                Type::Named(d, ref xs) if table.fields.contains_key(&d) => {
+                    for x in xs.clone() {
+                        arguments.push(concrete(table, x, site, depth + dimensions.len() + 1)?)
+                    }
+                    ConcreteType::Composite(d)
+                }
+                _ => return Err(site.error("unsupported concrete array argument")),
+            };
+            Ok(ArrayArgument {
+                dimensions,
+                leaf,
+                arguments,
+            })
+        }
+        let arguments = plan
+            .args
+            .iter()
+            .map(|&id| concrete(&mut plan.table, id, f.name, 0))
+            .collect::<Result<_>>()?;
+        rows.push(ArrayInstance {
+            declaration: f.name.offset,
+            arguments,
+            calls: std::mem::take(&mut plan.calls),
+        });
+    }
+    Ok(rows)
 }
 
 pub(crate) fn specialize(
