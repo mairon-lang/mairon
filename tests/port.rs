@@ -6683,6 +6683,88 @@ fn unused_array_initializers_require_context_or_exact_identity() {
 }
 
 #[test]
+fn declaration_call_anchors_agree_with_specialization() {
+    for reversed in [false, true] {
+        for nested in [false, true] {
+            let shape = if nested {
+                "Array<Array<T,1>,1>"
+            } else {
+                "Array<T,1>"
+            };
+            let params = if reversed {
+                format!("fallback:T,values:{shape}")
+            } else {
+                format!("values:{shape},fallback:T")
+            };
+            for (element, fallback, valid) in [
+                ("1", "a", false),
+                ("make()", "a", false),
+                ("a", "a", true),
+                ("a", "make()", true),
+            ] {
+                let list = if nested {
+                    format!("[[{element}]]")
+                } else {
+                    format!("[{element}]")
+                };
+                let args = if reversed {
+                    format!("{fallback},{list}")
+                } else {
+                    format!("{list},{fallback}")
+                };
+                for result in ["values[0]", "unused(true,1)"] {
+                    let source = format!(
+                        "type A=natural where itself<=10
+                        function make<V>()->V{{return 1}}
+                        function select<T>({params})->T{{return fallback}}
+                        function unused<U>(x:U,a:A)->A{{return select({args})}}
+                        function main()->natural{{bind values to [1] return {result}}}"
+                    );
+                    if valid {
+                        forge("check", &source, None);
+                    } else {
+                        let error = rejected_array_json("check", &source);
+                        assert_eq!(
+                            error["details"]["requirement_chain"],
+                            serde_json::json!(["unused"]),
+                            "{error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_call_waits_for_all_argument_identities() {
+    for args in ["make(),b", "b,make()", "relay(make()),b", "b,relay(make())"] {
+        for result in ["values[0]", "unused(true,1)"] {
+            for literal in [7, 10] {
+                let source = format!(
+                    "type A=natural where itself<=10 type B=natural where itself<=9
+                    function make<V>()->V{{return {literal}}}
+                    function relay<V>(v:V)->V{{return v}}
+                    function select<T>(a:T,b:T)->T{{return b}}
+                    function unused<U>(x:U,b:B)->A{{return select({args})}}
+                    function main()->natural{{bind values to [1] return {result}}}"
+                );
+                if literal == 7 {
+                    forge("check", &source, None);
+                } else {
+                    let error = rejected_array_json("check", &source);
+                    assert_eq!(
+                        error["details"]["requirement_chain"],
+                        serde_json::json!(["unused", "make"]),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn unused_wrappers_replay_contextual_substitutions() {
     let module = |body: &str| {
         format!(

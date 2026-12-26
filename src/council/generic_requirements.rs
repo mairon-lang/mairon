@@ -128,6 +128,17 @@ struct Context<'a> {
     inputs: Vec<Option<i128>>,
     trace: Vec<Token<'a>>,
 }
+// Consume operations and ownership effects in source order. A nested call
+// whose result still needs context waits for all its siblings' identities.
+struct Invocation<'a, 'p> {
+    site: Token<'a>,
+    function: &'p Function<'a>,
+    args: Vec<Option<Ty>>,
+    output: Option<usize>,
+    values: Vec<Value>,
+    pending: Vec<(usize, Self)>,
+    entry_path: bool,
+}
 struct Kernel<'a, 'p> {
     arrays: Option<&'p crate::parser::arrays::Syntax<'a>>,
     syntax: &'p Templates<'a>,
@@ -788,11 +799,22 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             .position(|p| p.text == formal.text)
         {
             if let Some(prior) = args[i] {
+                if actual == Ty::Dependent {
+                    return Ok(());
+                }
                 self.db.compatible(site, prior, actual)?;
                 if matches!((prior, actual), (Ty::Number(..), Ty::Number(..))) && prior != actual {
                     return Err(site.error("conflicting types in generic call"));
                 }
-                if !matches!(prior, Ty::Literal(..) | Ty::Dependent) {
+                if !matches!(prior, Ty::Literal(..) | Ty::Dependent)
+                    && !matches!(
+                        (prior, actual),
+                        (
+                            Ty::Formal(_),
+                            Ty::Number(..) | Ty::App(..) | Ty::Array(..) | Ty::Bool
+                        )
+                    )
+                {
                     return Ok(());
                 }
             }
@@ -803,6 +825,12 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 for (j, &child) in xs.iter().enumerate() {
                     self.match_formal(site, owner, child, self.db.vectors[i][j], args)?;
                 }
+            }
+        } else if matches!(actual, Ty::Formal(_) | Ty::Dependent) {
+            // Only parameters occurring in this unknown shape depend on
+            // substitution. Unrelated result parameters still need context.
+            for &child in self.db.children(formal) {
+                self.match_formal(site, owner, child, Ty::Dependent, args)?;
             }
         }
         Ok(())
@@ -863,7 +891,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             self.loans.push((origin.site, exclusive));
             return Ok(ty.into());
         }
-        let v = self.contextual(x, env, expected)?;
+        let v = self.initializer(x, env, expected)?;
         match (mode, v.ty) {
             (Some(_), Ty::Loan(i, write)) if write == exclusive => Ok(self.db.vectors[i][0].into()),
             (Some(_), _) | (_, Ty::Loan(..)) => {
@@ -873,13 +901,32 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
     }
 
-    fn invoke(
+    // Unlike a scalar operand, an independently typed initializer cannot
+    // borrow the result type of the expression surrounding the array.
+    fn initializer(&mut self, x: &E<'a>, env: &Scope<'a>, expected: Option<Ty>) -> Result<Value> {
+        if let (None, E::Call(None, name, xs)) = (expected, x) {
+            let call = self.collect_call(*name, xs, env)?;
+            return self.independent_result(call).map(Value::from);
+        }
+
+        self.contextual(x, env, expected)
+    }
+
+    fn independent_result(&mut self, call: Invocation<'a, 'p>) -> Result<Ty> {
+        if call.args.iter().any(Option::is_none) {
+            return Err(call
+                .site
+                .error("cannot infer generic result without argument or result type"));
+        }
+        self.finish_call(call, None)
+    }
+
+    fn collect_call(
         &mut self,
-        t: Token,
+        t: Token<'a>,
         xs: &[E<'a>],
         env: &Scope<'a>,
-        expected: Option<Ty>,
-    ) -> Result<Ty> {
+    ) -> Result<Invocation<'a, 'p>> {
         let f = *self
             .db
             .functions
@@ -893,44 +940,40 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         if f.parameters.len() != xs.len() {
             return Err(t.error("wrong argument count"));
         }
-        let mut args = vec![None; self.db.params(d).len()];
-        let output = self
-            .db
-            .params(d)
-            .iter()
-            .position(|p| p.text == f.result.name.text);
-        if let Some(result) = expected.filter(|_| !self.db.children(f.result.name).is_empty()) {
-            self.match_formal(t, d, f.result.name, result, &mut args)?;
-        }
+        let params = self.db.params(d);
+        self.db.charge(t, params.len() + xs.len())?;
+        let mut args = vec![None; params.len()];
+        let output = params.iter().position(|p| p.text == f.result.name.text);
         let mut values = vec![];
+        let mut pending = vec![];
         let mark = self.loans.len();
         for (x, (_, ty)) in xs.iter().zip(&f.parameters) {
-            let context = if matches!(x, E::Call(..))
-                || self
-                    .db
-                    .arrays
-                    .is_some_and(|s| s.literals.contains_key(&x.site().offset))
-            {
-                if let Some(i) = self
-                    .db
-                    .params(d)
-                    .iter()
-                    .position(|p| p.text == ty.name.text)
-                {
-                    args[i]
-                        .filter(|ty| !matches!(ty, Ty::Literal(..) | Ty::Dependent))
-                        .or(expected.filter(|_| output == Some(i)))
-                } else {
-                    self.db.charge(t, args.len())?;
-                    let partial: Vec<_> = args
-                        .iter()
-                        .map(|a| a.unwrap_or(Ty::Dependent).without_value())
-                        .collect();
-                    Some(self.db.ty(ty.name, d, &partial)?)
+            let variable = params.iter().any(|p| p.text == ty.name.text);
+            if let (E::Call(None, name, inner), true, None) = (x, variable, ty.borrow) {
+                let call = self.collect_call(*name, inner, env)?;
+                if let Some(i) = call.output {
+                    if matches!(call.args[i], None | Some(Ty::Literal(..) | Ty::Dependent)) {
+                        if let Some(hint) = call.args[i] {
+                            self.match_formal(t, d, ty.name, hint, &mut args)?;
+                        }
+                        pending.push((values.len(), call));
+                        values.push(Ty::Dependent.into());
+                        continue;
+                    }
                 }
-            } else {
-                None
-            };
+                let result = self.independent_result(call)?;
+                self.match_formal(t, d, ty.name, result, &mut args)?;
+                values.push(result.into());
+                continue;
+            }
+            // Structural arguments (including array literals) are evidence
+            // for substitution, not destinations for a partial substitution.
+            let context =
+                if matches!(x, E::Call(..)) && !variable && self.db.children(ty.name).is_empty() {
+                    Some(self.db.ty(ty.name, d, &[])?)
+                } else {
+                    None
+                };
             let actual = self.argument(x, env, ty.borrow, context)?;
             // Constant folding must not turn a local or computed expression
             // into a literal that can acquire the result's nominal identity.
@@ -945,6 +988,31 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             values.push(actual);
         }
         self.loans.truncate(mark);
+        Ok(Invocation {
+            site: t,
+            function: f,
+            args,
+            output,
+            values,
+            pending,
+            entry_path: self.entry_path,
+        })
+    }
+
+    fn finish_call(&mut self, call: Invocation<'a, 'p>, expected: Option<Ty>) -> Result<Ty> {
+        let Invocation {
+            site: t,
+            function: f,
+            mut args,
+            output,
+            mut values,
+            pending,
+            entry_path,
+        } = call;
+        let d = f.name.offset;
+        if let Some(result) = expected.filter(|_| !self.db.children(f.result.name).is_empty()) {
+            self.match_formal(t, d, f.result.name, result, &mut args)?;
+        }
         // A fixed argument determines a bare result parameter. Only a
         // missing or literal argument takes its identity from the result.
         if let (Some(i), Some(result)) = (output, expected) {
@@ -959,17 +1027,17 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                 None => Ty::Dependent,
             })
             .collect();
+        for (index, child) in pending {
+            let formal = self.db.ty(f.parameters[index].1.name, d, &args)?;
+            values[index] = self.finish_call(child, Some(formal))?.into();
+        }
         for (&value, (_, ty)) in values.iter().zip(&f.parameters) {
             let formal = self.db.ty(ty.name, d, &args)?;
             self.check_value(t, value, formal)?;
         }
         let out = self.db.ty(f.result.name, d, &args)?;
         if !args.is_empty() {
-            let inputs = if self.entry_path {
-                values.as_slice()
-            } else {
-                &[]
-            };
+            let inputs = if entry_path { values.as_slice() } else { &[] };
             self.db
                 .enqueue_call(f.name, args, &self.context.trace, inputs)?;
         }
@@ -1077,7 +1145,7 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     };
                     let mut element = declared;
                     for (k, e) in items {
-                        let v = self.contextual(e, env, declared)?;
+                        let v = self.initializer(e, env, declared)?;
                         self.db
                             .require(*k, v.ty, NUM | BOOL | PRODUCT, "array initializer")?;
                         if let Some(ty) = declared {
@@ -1152,7 +1220,10 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
                     Ok(x.ty.into())
                 }
             }
-            E::Call(None, _, xs) => self.invoke(t, xs, env, expected).map(Value::from),
+            E::Call(None, name, xs) => {
+                let call = self.collect_call(*name, xs, env)?;
+                self.finish_call(call, expected).map(Value::from)
+            }
             E::Construct(base, fields) => {
                 self.eat(
                     t,
