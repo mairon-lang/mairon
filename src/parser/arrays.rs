@@ -163,17 +163,17 @@ pub(crate) fn parse_templates<'a>(
         return Err(Diagnostic(0, 1, "project token budget exhausted".into()));
     }
     for t in tokens {
-        if t.kind == "keyword"
-            && matches!(
-                t.text,
-                "lend" | "show" | "shadow" | "linear" | "import" | "export"
-            )
-        {
-            return Err(
-                t.error("array modules require public scalar elements and pure local functions")
-            );
+        if t.kind == "keyword" && matches!(t.text, "lend" | "show" | "shadow" | "linear") {
+            return Err(t.error("array modules require public copyable values and pure functions"));
         }
     }
+    let empty: std::collections::HashSet<_> = tokens
+        .windows(4)
+        .filter(|w| {
+            w[0].kind == "keyword" && w[0].text == "bundle" && w[2].text == "{" && w[3].text == "}"
+        })
+        .map(|w| w[1].text)
+        .collect();
     let mut p = Parser {
         accesses: Some(Syntax::default()),
         templates: has_templates(tokens).then(Templates::default),
@@ -181,11 +181,21 @@ pub(crate) fn parse_templates<'a>(
         tokens: tokens.iter().copied().peekable(),
         end,
         structural: tokens.iter().any(|t| matches!(t.text, "bundle" | "either")),
-        qualified_calls: Default::default(),
+        qualified_calls: tokens
+            .windows(4)
+            .filter(|w| w[1].text == "." && w[3].text == "(")
+            .map(|w| w[0].offset)
+            .collect(),
         constructors: tokens
             .windows(3)
             .filter(|w| w[0].text == "{" && w[1].kind == "identifier" && w[2].text == ":")
             .map(|w| w[0].offset)
+            .chain(
+                tokens
+                    .windows(3)
+                    .filter(|w| empty.contains(w[0].text) && w[1].text == "{" && w[2].text == "}")
+                    .map(|w| w[1].offset),
+            )
             .collect(),
         predicate: false,
         enclosing_loop: None,
@@ -193,9 +203,30 @@ pub(crate) fn parse_templates<'a>(
     let mut program = Program::default();
     while let Some(t) = p.tokens.next() {
         match (t.kind, t.text) {
+            ("keyword", "import") => program.imports.push(p.name()?),
             ("keyword", "type") => program.types.push(p.refinement()?),
             ("keyword", "bundle" | "either") => {
                 program.composites.push(p.composite(t.text == "either")?)
+            }
+            ("keyword", "export") => {
+                p.expect("'function'", |tok| {
+                    tok.kind == "keyword" && tok.text == "function"
+                })?;
+                let f = p.function(true)?;
+                if !f.effects.is_empty() || f.result.name.text == "unit" {
+                    return Err(f
+                        .name
+                        .error("array functions require a public value and no effects"));
+                }
+                if p.templates
+                    .as_ref()
+                    .is_some_and(|tpl| tpl.parameters.contains_key(&f.name.offset))
+                {
+                    return Err(f
+                        .name
+                        .error("generic functions cannot be exported across modules"));
+                }
+                program.functions.push(f);
             }
             ("keyword", "function") => {
                 let f = p.function(false)?;
@@ -206,7 +237,11 @@ pub(crate) fn parse_templates<'a>(
                 }
                 program.functions.push(f)
             }
-            _ => return Err(t.error("expected a refinement or local function in array module")),
+            _ => {
+                return Err(t.error(
+                    "expected an import, refinement, composite, or function in array module",
+                ))
+            }
         }
     }
     if let Some(s) = &mut p.accesses {

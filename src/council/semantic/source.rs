@@ -17,18 +17,16 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
     if ir.array_source != programs.iter().any(|p| p.arrays.is_some()) {
         return Err(project_error("array module status differs from source"));
     }
+    let total_composites: usize = programs
+        .iter()
+        .filter(|p| p.arrays.is_some())
+        .map(|p| p.composites.len())
+        .sum();
+    if ir.array_source && total_composites != ir.records.declarations.len() {
+        return Err(project_error("nominal inventory mismatch"));
+    }
     for source in programs {
         if source.arrays.is_some() {
-            require(
-                source.composites.len() == ir.records.declarations.len(),
-                source
-                    .functions
-                    .first()
-                    .map(|f| f.name)
-                    .or_else(|| source.composites.first().map(|d| d.name))
-                    .ok_or_else(|| project_error("missing array declarations"))?,
-                "nominal inventory mismatch",
-            )?;
             for d in &source.composites {
                 require(
                     ir.records
@@ -95,23 +93,26 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
         sites: Vec::new(),
     };
     let mut fields = 0;
-    for d in programs.iter().flat_map(|p| &p.composites) {
-        for (_, k, t) in crate::check::typed::records::members(d) {
-            fields += 1;
-            require(
-                ir.records.fields.get(&k.offset).is_some_and(|ty| {
-                    matched.type_matches(
-                        *ty,
-                        SignatureType {
-                            name: t,
-                            inner: None,
-                            borrow: None,
-                        },
-                    )
-                }),
-                k,
-                "incorrect field identity or shape",
-            )?;
+    for p in programs {
+        matched.arrays = p.arrays.as_ref();
+        for d in &p.composites {
+            for (_, k, t) in crate::check::typed::records::members(d) {
+                fields += 1;
+                require(
+                    ir.records.fields.get(&k.offset).is_some_and(|ty| {
+                        matched.type_matches(
+                            *ty,
+                            SignatureType {
+                                name: t,
+                                inner: None,
+                                borrow: None,
+                            },
+                        )
+                    }),
+                    k,
+                    "incorrect field identity or shape",
+                )?;
+            }
         }
     }
     if fields != ir.records.fields.len() {
@@ -123,6 +124,7 @@ pub(super) fn check(ir: &TypedProject<'_>, programs: &[Program<'_>]) -> Result<(
             .enumerate()
             .flat_map(|(i, p)| p.functions.iter().map(move |f| (i, f))),
     ) {
+        matched.arrays = programs[module].arrays.as_ref();
         let c = &resolved.contract;
         let parameters_match = c.parameters.len() == source.parameters.len()
             && c.parameters.iter().zip(&source.parameters).all(

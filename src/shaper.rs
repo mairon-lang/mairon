@@ -1,3 +1,4 @@
+pub(crate) mod arrays;
 mod functions;
 pub(crate) mod image;
 mod machine;

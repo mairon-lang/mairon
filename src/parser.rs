@@ -761,21 +761,24 @@ impl<'a> Parser<'a, '_> {
             inner
         } else {
             let mut t = self.atom()?;
-            let atom_height =
-                if self.accesses.is_some() && !self.predicate && t.kind == "identifier" {
-                    let h = self.array_access(t, depth)?;
-                    if h > 1
-                        && self
-                            .tokens
-                            .peek()
-                            .is_some_and(|x| matches!(x.text, "(" | "." | "["))
-                    {
-                        return Err(t.error("unsupported array access suffix"));
-                    }
-                    h
-                } else {
-                    1
-                };
+            let atom_height = if self.accesses.is_some()
+                && !self.predicate
+                && t.kind == "identifier"
+                && !self.qualified_calls.contains(&t.offset)
+            {
+                let h = self.array_access(t, depth)?;
+                if h > 1
+                    && self
+                        .tokens
+                        .peek()
+                        .is_some_and(|x| matches!(x.text, "(" | "." | "["))
+                {
+                    return Err(t.error("unsupported array access suffix"));
+                }
+                h
+            } else {
+                1
+            };
             // Only consume angle brackets in expression position when a
             // complete application is followed by constructor or call syntax.
             if self.templates.is_some()

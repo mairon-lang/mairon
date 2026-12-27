@@ -78,6 +78,7 @@ pub fn read(reader: impl Read) -> Result<Vec<u8>, String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublicFormat {
+    Arrays,
     Domains,
     Composite,
     Entry,
@@ -97,6 +98,7 @@ impl PublicFormat {
             Self::General => [15, 8, 5],
             Self::Composite => [19, 12, 6],
             Self::Domains => [20, 13, 6],
+            Self::Arrays => [21, 14, 7],
         }
     }
 
@@ -227,10 +229,6 @@ impl Rule {
     ) -> Result<(), String> {
         if self == Self::Machine {
             let parsed = parse_machine_proof(proof)?;
-            let verified = super::public::replay_program(parsed.semantic_subject)?;
-            if verified.result() != result || verified.semantic_digest() != parsed.semantic_digest {
-                return Err("machine Inscription semantic binding mismatch".into());
-            }
             let (leaf, field) = if windows { (1024, 0x1b8) } else { (8192, 208) };
             let raw = image
                 .get(field..field + 4)
@@ -243,6 +241,20 @@ impl Rule {
             };
             if !(6..=crate::shaper::MAX_CODE_SIZE).contains(&size) || image.len() != expected_len {
                 return Err("invalid machine leaf extent".into());
+            }
+            if parsed.semantic_subject.starts_with(b"A1") {
+                let verified = super::array_machine::replay_array_machine(
+                    &image[leaf..leaf + size],
+                    proof,
+                    windows,
+                    result,
+                )?;
+                let signed = verified.contract.output_signed();
+                return Self::check_extended_layout(image, windows, leaf, size, signed);
+            }
+            let verified = super::public::replay_program(parsed.semantic_subject)?;
+            if verified.result() != result || verified.semantic_digest() != parsed.semantic_digest {
+                return Err("machine Inscription semantic binding mismatch".into());
             }
             super::machine::verify_module(
                 &image[leaf..leaf + size],
@@ -390,6 +402,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         PublicFormat::General,
         PublicFormat::Composite,
         PublicFormat::Domains,
+        PublicFormat::Arrays,
     ]
     .into_iter()
     .find(|format| footer[8..11] == format.bytes())
@@ -403,6 +416,7 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
                 | PublicFormat::General
                 | PublicFormat::Composite
                 | PublicFormat::Domains
+                | PublicFormat::Arrays
         ) && footer[11] != 6)
         || footer[13] != 2
     {
@@ -416,7 +430,10 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
     let result = if footer[15] == 0xfd {
         if !matches!(
             format,
-            PublicFormat::General | PublicFormat::Composite | PublicFormat::Domains
+            PublicFormat::General
+                | PublicFormat::Composite
+                | PublicFormat::Domains
+                | PublicFormat::Arrays
         ) || footer[14] != 0
             || footer[16..24] != [0; 8]
         {
@@ -474,33 +491,53 @@ pub fn replay(bytes: &[u8]) -> Result<Claim<'_>, String> {
         }
         6 => {
             let parsed = parse_machine_proof(proof)?;
-            let verified = super::public::replay_program(parsed.semantic_subject)?;
-            let expected = if parsed.semantic_subject.starts_with(b"C8") {
-                PublicFormat::Domains
-            } else if parsed.semantic_subject.starts_with(b"C7") {
-                PublicFormat::Composite
+            if parsed.semantic_subject.starts_with(b"A1") {
+                if format != PublicFormat::Arrays {
+                    return Err("array evidence disagrees with Inscription version".into());
+                }
+                if result != EntryResult::Unclaimed {
+                    return Err("array artifact requires unclaimed entry behavior".into());
+                }
+                let verified = super::array_machine::verify_subject(
+                    parsed.semantic_subject,
+                    parsed.source_digest,
+                    parsed.semantic_digest,
+                )?;
+                machine = Some((
+                    verified.contract,
+                    super::array_machine::program_has_loops(&verified.program),
+                ));
             } else {
-                PublicFormat::of(verified.functions(), verified.result())
-            };
-            if expected != format {
-                return Err("public binding evidence disagrees with Inscription version".into());
+                let verified = super::public::replay_program(parsed.semantic_subject)?;
+                let expected = if parsed.semantic_subject.starts_with(b"C8") {
+                    PublicFormat::Domains
+                } else if parsed.semantic_subject.starts_with(b"C7") {
+                    PublicFormat::Composite
+                } else {
+                    PublicFormat::of(verified.functions(), verified.result())
+                };
+                if expected != format {
+                    return Err("public binding evidence disagrees with Inscription version".into());
+                }
+                if verified.result() != result
+                    || verified.semantic_digest() != parsed.semantic_digest
+                {
+                    return Err("public derivation disagrees with Inscription".into());
+                }
+                machine = Some((
+                    verified.contract(),
+                    verified
+                        .functions()
+                        .iter()
+                        .any(|f| !verified.products.reads.contains_key(&f.id) && f.body.cyclic()),
+                ));
             }
-            if verified.result() != result || verified.semantic_digest() != parsed.semantic_digest {
-                return Err("public derivation disagrees with Inscription".into());
-            }
-            machine = Some((
-                verified.contract(),
-                verified
-                    .functions()
-                    .iter()
-                    .any(|f| !verified.products.reads.contains_key(&f.id) && f.body.cyclic()),
-            ));
             Rule::Machine
         }
         5 if i128::from(replay_expression(proof)?) == result.number()?.0 => Rule::NativeAdd,
         3 => {
-            if matches!(proof.get(32..34), Some(b"C7" | b"C8")) {
-                return Err("composites require machine correspondence".into());
+            if matches!(proof.get(32..34), Some(b"C7" | b"C8" | b"A1")) {
+                return Err("composites and arrays require machine correspondence".into());
             }
             let verified =
                 super::public::replay_program(proof.get(32..).ok_or("missing source binding")?)?;
@@ -624,7 +661,9 @@ pub fn verify(
         .into();
         record["semantic_sha256"] = semantic_hex.into();
         record["native_functions"] = parsed.layouts.len().into();
-        record["function_correspondence"] = if claim.format == PublicFormat::Domains {
+        record["function_correspondence"] = if claim.format == PublicFormat::Arrays {
+            super::array_machine::CORRESPONDENCE_RULE
+        } else if claim.format == PublicFormat::Domains {
             "universal-symbolic-v11"
         } else if claim.format == PublicFormat::Composite {
             "universal-symbolic-v10"
@@ -709,6 +748,35 @@ pub fn verify(
         match_source(program, &claim)?;
         record["source_correspondence"] = "closed-numeric-expression-v2".into();
     }
+    Ok(record)
+}
+
+pub(crate) fn verify_array_with_source(
+    path: &std::path::Path,
+    expected_evidence: &crate::check::native::arrays::ArrayProjectEvidence,
+    expected_digest: [u8; 32],
+) -> Result<serde_json::Value, String> {
+    let file = crate::staging::locked_file(path, false).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("verification requires a regular executable file".into());
+    }
+    let bytes = read(file)?;
+    let claim = replay(&bytes)?;
+    if claim.format != PublicFormat::Arrays || claim.rule != Rule::Machine {
+        return Err("array source requires native array Inscription evidence".into());
+    }
+    let parsed = parse_machine_proof(claim.proof)?;
+    if parsed.source_digest != expected_digest {
+        return Err("source snapshot differs from the recorded array artifact binding".into());
+    }
+    let (embedded_evidence, _) =
+        crate::check::native::arrays::decode_a1_subject(parsed.semantic_subject)?;
+    if embedded_evidence != *expected_evidence {
+        return Err("embedded array evidence disagrees with supplied source project".into());
+    }
+    let mut record = verify(path, None)?;
+    record["source_correspondence"] = "resolved-public-array-project-v1".into();
+    record["verification_coverage"]["source_correspondence"] = true.into();
     Ok(record)
 }
 

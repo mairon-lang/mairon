@@ -413,6 +413,11 @@ impl Replay<'_, '_> {
                     for u in carried {
                         if let Some(&word) = locals.get(&u.input) {
                             locals.define(u.output, None, word);
+                            super::join_bounds(
+                                &mut self.coverage.version_bounds,
+                                u.output,
+                                word.range,
+                            );
                         }
                         if let Some(&root) = self.collections.roots.get(&u.input) {
                             self.collections.roots.insert(u.output, root);
@@ -495,6 +500,16 @@ impl Replay<'_, '_> {
                 None,
                 Word::ranged(w.family, Range::from_bounds(d.exit))
                     .with_origin(Origin::Header(site.offset, u.input)),
+            );
+            super::join_bounds(
+                &mut self.coverage.version_bounds,
+                u.input,
+                Range::from_bounds(d.header),
+            );
+            super::join_bounds(
+                &mut self.coverage.version_bounds,
+                u.output,
+                Range::from_bounds(d.exit),
             );
         }
         for u in carried {

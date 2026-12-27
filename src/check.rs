@@ -120,7 +120,7 @@ fn inhabited(family: native::NumFamily, ty: &Refinement<'_>) -> bool {
 }
 mod evidence;
 pub(crate) use evidence::verify_call_record;
-mod flow;
+pub(crate) mod flow;
 pub(crate) use flow::Origins;
 pub(crate) mod composite;
 pub(crate) mod discovery;
@@ -207,6 +207,13 @@ pub(crate) fn check_arrays(
     project: &crate::project::AdmittedProject<'_>,
 ) -> Result<(), Diagnostic> {
     verify(project).map(drop)
+}
+
+pub(crate) fn check_arrays_native(
+    project: &crate::project::AdmittedProject<'_>,
+) -> Result<native::arrays::ArrayNativeProgram, Diagnostic> {
+    let verified = verify(project)?;
+    native::arrays::lower(&verified.typed, &verified.numeric)
 }
 
 fn verify<'a>(
@@ -334,7 +341,7 @@ fn verify<'a>(
                 .error("reachable function fallthrough requires an explicit return"));
         }
     }
-    if programs[0].arrays.is_some() {
+    if programs.iter().any(|p| p.arrays.is_some()) {
         numeric.require_complete()?;
     }
     numeric.require_binding_proofs()?;

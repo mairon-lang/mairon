@@ -1,0 +1,1002 @@
+//! End-to-end native execution, standalone verification, capacity/scaling,
+//! cross-module, and adversarial mutation regressions for fixed-length arrays.
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+fn temp_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "mairon-native-arrays-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn forge_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_forge")
+}
+
+/// Build a single-module Mairon array program, execute the native binary,
+/// assert its stdout equals `expected`, verify standalone `forge verify` (with
+/// NO source file and NO Z3), and verify `forge verify --source`.
+fn build_run_and_verify(label: &str, source: &str, expected: &str) -> (Vec<u8>, serde_json::Value) {
+    let dir = temp_dir(label);
+    let mai = dir.join("main.mai");
+    let exe = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&mai, source).unwrap();
+
+    let build = Command::new(forge_bin())
+        .args(["--json", "build"])
+        .arg(&mai)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{label}: build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let build_json: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
+    assert_eq!(build_json["validation_boundary"], "x86-64-public-machine");
+    assert!(
+        build_json.get("constant_evaluation").is_none(),
+        "{label}: array program must not fall back to constant evaluation"
+    );
+
+    let run = Command::new(&exe).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{label}: execution failed with status {:?}",
+        run.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        expected,
+        "{label}: unexpected native execution output"
+    );
+
+    let verify_src = Command::new(forge_bin())
+        .args(["--json", "verify"])
+        .arg(&exe)
+        .arg("--source")
+        .arg(&mai)
+        .output()
+        .unwrap();
+    assert!(
+        verify_src.status.success(),
+        "{label}: verify --source failed:\n{}",
+        String::from_utf8_lossy(&verify_src.stderr)
+    );
+    let src_json: serde_json::Value = serde_json::from_slice(&verify_src.stdout).unwrap();
+    assert_eq!(
+        src_json["function_correspondence"],
+        "universal-symbolic-v12"
+    );
+    assert_eq!(
+        src_json["verification_coverage"]["source_correspondence"],
+        true
+    );
+
+    // Standalone verification must succeed without original source files or Z3.
+    fs::remove_file(&mai).unwrap();
+    let verify_standalone = Command::new(forge_bin())
+        .env_remove("FORGE_TRUSTED_Z3")
+        .env_remove("FORGE_TRUSTED_Z3_SHA256")
+        .args(["--json", "verify"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        verify_standalone.status.success(),
+        "{label}: standalone verify failed:\n{}",
+        String::from_utf8_lossy(&verify_standalone.stderr)
+    );
+    let standalone_json: serde_json::Value =
+        serde_json::from_slice(&verify_standalone.stdout).unwrap();
+    assert_eq!(
+        standalone_json["function_correspondence"],
+        "universal-symbolic-v12"
+    );
+
+    let bytes = fs::read(&exe).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (bytes, standalone_json)
+}
+
+fn verify_bytes(bytes: &[u8]) -> std::process::Output {
+    let dir = temp_dir("mut");
+    let exe = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&exe, bytes).unwrap();
+    let out = Command::new(forge_bin())
+        .env_remove("FORGE_TRUSTED_Z3")
+        .env_remove("FORGE_TRUSTED_Z3_SHA256")
+        .args(["--json", "verify"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    out
+}
+
+/// Recompute the Inscription SHA-256 footer after mutating image or proof bytes,
+/// so rejection demonstrates semantic or machine-correspondence failure rather
+/// than a stale checksum.
+fn resign_inscription(image: &mut [u8]) {
+    let len = image.len();
+    let digest = Sha256::digest(&image[..len - 32]);
+    image[len - 32..].copy_from_slice(&digest);
+}
+
+/// Extract `(leaf_offset, leaf_size, proof_start, proof_end)` from a valid inscribed binary.
+fn locate_parts(image: &[u8]) -> (usize, usize, usize, usize) {
+    let base = image.len() - 64;
+    let footer = &image[base..];
+    let windows = footer[12] == 1;
+    let orig_len = u64::from_le_bytes(footer[24..32].try_into().unwrap()) as usize;
+    let proof_start = orig_len.next_multiple_of(4096);
+    let (leaf, field) = if windows { (1024, 0x1b8) } else { (8192, 208) };
+    let leaf_size = u32::from_le_bytes(image[field..field + 4].try_into().unwrap()) as usize;
+    (leaf, leaf_size, proof_start, base)
+}
+
+/// Rebuild a MachineProof inside an inscribed image with mutated `layouts` or `subject`,
+/// updating `semantic_digest`, `layout_len`, and the Inscription SHA-256 footer.
+fn rebuild_with_mutated_proof(
+    original: &[u8],
+    new_layouts_json: Option<Vec<u8>>,
+    new_subject: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let (_, _, proof_start, base) = locate_parts(original);
+    let proof = &original[proof_start..base];
+    let source_digest = &proof[0..32];
+    let old_layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let old_layout = &proof[68..68 + old_layout_len];
+    let old_subject = &proof[68 + old_layout_len..];
+
+    let layout_bytes = new_layouts_json.unwrap_or_else(|| old_layout.to_vec());
+    let subject_bytes = new_subject.unwrap_or_else(|| old_subject.to_vec());
+
+    let mut sem_hash = Sha256::new();
+    sem_hash.update(b"mairon-semantic-program-v14");
+    sem_hash.update(&subject_bytes);
+    let sem_digest = sem_hash.finalize();
+
+    let mut out = original[..proof_start].to_vec();
+    out.extend_from_slice(source_digest);
+    out.extend_from_slice(&sem_digest);
+    out.extend_from_slice(&(layout_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&layout_bytes);
+    out.extend_from_slice(&subject_bytes);
+    out.extend_from_slice(&original[base..]);
+    resign_inscription(&mut out);
+    out
+}
+
+fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected: &str) {
+    let dir = temp_dir(label);
+    for (name, content) in files {
+        fs::write(dir.join(name), content).unwrap();
+    }
+    let mai = dir.join(entry);
+    let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+
+    let build = Command::new(forge_bin())
+        .args(["--json", "build"])
+        .arg(&mai)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{label}: multi-module build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+
+    let v_src = Command::new(forge_bin())
+        .args(["--json", "verify"])
+        .arg(&exe)
+        .arg("--source")
+        .arg(&mai)
+        .output()
+        .unwrap();
+    assert!(
+        v_src.status.success(),
+        "{label}: multi-module verify --source failed:\n{}",
+        String::from_utf8_lossy(&v_src.stderr)
+    );
+
+    // Standalone verification without source or Z3
+    for (name, _) in files {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    let v_std = Command::new(forge_bin())
+        .env_remove("FORGE_TRUSTED_Z3")
+        .env_remove("FORGE_TRUSTED_Z3_SHA256")
+        .args(["--json", "verify"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        v_std.status.success(),
+        "{label}: multi-module standalone verify failed:\n{}",
+        String::from_utf8_lossy(&v_std.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_arrays_booleans_signed_boundaries_and_empty() {
+    build_run_and_verify(
+        "bool-empty",
+        r#"
+function main() -> natural {
+    bind flags: Array<bool, 3> to [true, false, true]
+    bind empty: Array<natural, 0> to []
+    if flags[0] {
+        if flags[1] {
+            return 99
+        }
+        return flags.length + empty.length + 10
+    }
+    return 0
+}
+"#,
+        "13",
+    );
+
+    build_run_and_verify(
+        "signed-bounds",
+        r#"
+type SignedSmall = integer where itself >= -128 && itself <= 127
+type SignedMed = integer where itself >= -32768 && itself <= 32767
+type SignedIdx = integer where itself >= 0 && itself < 3
+
+function pick(a: Array<SignedSmall, 3>, idx: SignedIdx) -> SignedSmall {
+    return a[idx]
+}
+
+function main() -> integer {
+    bind small: Array<SignedSmall, 3> to [-128, 0, 127]
+    bind med: Array<SignedMed, 2> to [-32768, 32767]
+    bind v to pick(small, 0)
+    return v + med[0] + med[1] + small[2]
+}
+"#,
+        "-2",
+    );
+}
+
+#[test]
+fn native_arrays_snapshots_mutation_and_overlapping_transfers() {
+    build_run_and_verify(
+        "snapshots-updates",
+        r#"
+type Score = natural where itself <= 100
+type Slot = natural where itself < 4
+
+function mutate_test(i: Slot, j: Slot) -> natural {
+    start a: Array<Score, 4> at [10, 20, 30, 40]
+    bind snap1 to a
+    set a[i] to 99
+    bind snap2 to a
+    set a[j] to a[i] - 9
+    set a to a
+    return snap1[i] + snap2[i] + a[j] + snap1[3]
+}
+
+function main() -> natural {
+    return mutate_test(1, 2)
+}
+"#,
+        "249", // 20 + 99 + 90 + 40 = 249
+    );
+
+    // Overlapping nested row replacement: set rows[i] to rows[j]
+    build_run_and_verify(
+        "nested-overlap",
+        r#"
+type Byte = natural where itself <= 255
+type Row = natural where itself < 2
+
+function swap_copy(i: Row, j: Row) -> natural {
+    start m: Array<Array<Byte, 3>, 2> at [[1, 2, 3], [10, 20, 30]]
+    bind before to m
+    set m[i] to m[j]
+    set m[i][1] to 77
+    return before[0][1] + m[0][0] + m[0][1] + m[1][1]
+}
+
+function main() -> natural {
+    return swap_copy(0, 1)
+}
+"#,
+        "109", // 2 + 10 + 77 + 20 = 109
+    );
+}
+
+#[test]
+fn native_arrays_mixed_composites_bundles_either_and_zero_sized() {
+    // Mixed-width bundle inside array + bundle containing array + aggregate predicate
+    build_run_and_verify(
+        "mixed-bundles",
+        r#"
+type Small = natural where itself <= 255
+type Big = natural where itself <= 100000
+type Signed = integer where itself >= -500 && itself <= 500
+
+bundle Entry {
+    tag: Small
+    amount: Big
+    delta: Signed
+}
+
+bundle Matrix {
+    rows: Array<Entry, 2>
+    bonus: Small
+}
+
+function main() -> integer {
+    start mat at Matrix {
+        rows: [
+            Entry { tag: 1 amount: 50000 delta: -200 },
+            Entry { tag: 2 amount: 30000 delta: 150 }
+        ]
+        bonus: 50
+    }
+    bind snap to mat
+    set mat.rows[0].delta to 100
+    return snap.rows[0].delta + mat.rows[0].delta + mat.rows[1].delta
+}
+"#,
+        "50", // -200 + 100 + 150 = 50
+    );
+
+    build_run_and_verify(
+        "either-arrays",
+        r#"
+type Byte = natural where itself <= 255
+
+either Item {
+    Empty
+    Pair { vals: Array<Byte, 2> }
+    Single { v: Byte }
+}
+
+function eval_item(it: Item) -> natural {
+    if it == Item.Pair {
+        return it.vals[0] + it.vals[1]
+    }
+    if it == Item.Single {
+        return it.v
+    }
+    return 0
+}
+
+function main() -> natural {
+    bind items: Array<Item, 3> to [
+        Item.Empty,
+        Item.Pair { vals: [12, 30] },
+        Item.Single { v: 7 }
+    ]
+    return eval_item(items[0]) + eval_item(items[1]) + eval_item(items[2])
+}
+"#,
+        "49",
+    );
+
+    build_run_and_verify(
+        "zero-sized-elements",
+        r#"
+bundle Done {}
+
+function main() -> natural {
+    bind empty: Array<Done, 0> to []
+    bind d to Done {}
+    bind arr: Array<Done, 3> to [d, d, d]
+    bind picked to arr[1]
+    return arr.length + empty.length
+}
+"#,
+        "3",
+    );
+}
+
+#[test]
+fn native_arrays_generics_conditionals_calls_and_abi() {
+    // Seven mixed scalar and aggregate arguments exercise stack-passed ABI slots
+    // on both Microsoft x64 (4 register args) and System V AMD64 (6 register args).
+    build_run_and_verify(
+        "generics-and-abi",
+        r#"
+type Byte = natural where itself <= 255
+
+bundle Box<T> {
+    item: T
+}
+
+function wrap_first<T>(a: Array<T, 2>) -> Box<T> {
+    return Box<T> { item: a[0] }
+}
+
+function make_pair(x: Byte, y: Byte) -> Array<Byte, 2> {
+    if x > y {
+        return [x, y]
+    } else {
+        return [y, x]
+    }
+}
+
+function combine_many(
+    a: Byte,
+    b: Array<Byte, 2>,
+    c: Byte,
+    d: Array<Byte, 2>,
+    e: Byte,
+    f: Byte,
+    g: Byte
+) -> natural {
+    return a + b[0] + b[1] + c + d[0] + d[1] + e + f + g
+}
+
+function main() -> natural {
+    bind r1 to make_pair(5, 20)
+    bind r2 to make_pair(30, 10)
+    bind boxed to wrap_first(r1)
+    return combine_many(1, r1, 2, r2, 3, 4, boxed.item)
+}
+"#,
+        "95",
+    );
+}
+
+#[test]
+fn native_arrays_loops_forward_reverse_nested_break_continue_and_zero_iter() {
+    build_run_and_verify(
+        "loops-full",
+        r#"
+type Byte = natural where itself <= 255
+
+function main() -> natural {
+    start a: Array<Byte, 5> at [1, 2, 3, 4, 5]
+    // Forward with continue (skip index 2) and break (stop at index 4)
+    start i at 0
+    start acc at 0
+    while i < a.length {
+        if i == 2 {
+            set i to i + 1
+            continue
+        }
+        if i == 4 {
+            break
+        }
+        set acc to acc + a[i]
+        set i to i + 1
+    }
+    // Zero-iteration loop
+    start z at 5
+    while z < a.length {
+        set acc to acc + 100
+        set z to z + 1
+    }
+    // Reverse traversal updating array
+    start r at a.length
+    while r > 0 {
+        set a[r - 1] to a[r - 1] + 10
+        set r to r - 1
+    }
+    // Nested 2D traversal with mutation
+    start m: Array<Array<Byte, 2>, 2> at [[1, 2], [3, 4]]
+    start row at 0
+    while row < m.length {
+        start col at 0
+        while col < 2 {
+            set m[row][col] to row * 2 + col + 2
+            set col to col + 1
+        }
+        set row to row + 1
+    }
+    // acc = 1 + 2 + 4 = 7
+    // a[0] = 11, a[4] = 15
+    // msum = 2 + 3 + 4 + 5 = 14
+    return acc + a[0] + a[4] + m[0][0] + m[0][1] + m[1][0] + m[1][1]
+}
+"#,
+        "47",
+    );
+}
+
+#[test]
+fn native_arrays_cross_module_imports_and_exports() {
+    build_multi_module(
+        "cross-module-arrays",
+        &[
+            (
+                "helper.mai",
+                r#"
+type Byte = natural where itself <= 255
+
+export function make_seq(base: Byte) -> Array<Byte, 3> {
+    if base <= 250 {
+        return [base, base + 1, base + 2]
+    }
+    return [0, 0, 0]
+}
+
+export function sum3(xs: Array<Byte, 3>) -> natural {
+    start i at 0
+    start total at 0
+    while i < xs.length {
+        set total to total + xs[i]
+        set i to i + 1
+    }
+    return total
+}
+"#,
+            ),
+            (
+                "main.mai",
+                r#"
+import helper
+
+function main() -> natural {
+    bind arr to helper.make_seq(10)
+    bind s1 to helper.sum3(arr)
+    bind s2 to helper.sum3([1, 2, 3])
+    return s1 + s2 + arr[2]
+}
+"#,
+            ),
+        ],
+        "main.mai",
+        "51",
+    );
+
+    // Exporting a module-local nominal composite in an array signature must fail closed.
+    let dir = temp_dir("cross-module-reject-record");
+    fs::write(
+        dir.join("bad.mai"),
+        "type Byte = natural where itself <= 255\nbundle Local { x: Byte }\nexport function f(a: Array<Local, 1>) -> natural { return a.length }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.mai"),
+        "import bad\nfunction main() -> natural { return 0 }",
+    )
+    .unwrap();
+    let res = Command::new(forge_bin())
+        .args(["check"])
+        .arg(dir.join("main.mai"))
+        .output()
+        .unwrap();
+    assert!(!res.status.success());
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("module-local nominal composites"),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_arrays_capacity_and_loop_scaling() {
+    // Compact source verification accepts large declared dimensions; native build rejects them.
+    let dir = temp_dir("huge-dim");
+    let huge = dir.join("huge.mai");
+    fs::write(
+        &huge,
+        r#"
+type Byte = natural where itself <= 255
+function f(a: Array<Byte, 1000000000000>) -> natural {
+    return a.length
+}
+function main() -> natural {
+    return 0
+}
+"#,
+    )
+    .unwrap();
+    let chk = Command::new(forge_bin())
+        .args(["check"])
+        .arg(&huge)
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "compact source check should pass");
+    let bld = Command::new(forge_bin())
+        .args(["build"])
+        .arg(&huge)
+        .arg("-o")
+        .arg(dir.join("huge.exe"))
+        .output()
+        .unwrap();
+    assert!(
+        !bld.status.success(),
+        "native build must reject oversized array layout"
+    );
+    assert!(
+        String::from_utf8_lossy(&bld.stderr).contains("capacity"),
+        "{}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+
+    // Nested dimension product exceeding the 4088-byte frame limit.
+    let nested = dir.join("nested.mai");
+    fs::write(
+        &nested,
+        r#"
+type Byte = natural where itself <= 255
+function f(a: Array<Array<Byte, 100>, 100>) -> natural { return a.length }
+function main() -> natural { return 0 }
+"#,
+    )
+    .unwrap();
+    let bld2 = Command::new(forge_bin())
+        .args(["build"])
+        .arg(&nested)
+        .arg("-o")
+        .arg(dir.join("nested.exe"))
+        .output()
+        .unwrap();
+    assert!(!bld2.status.success());
+
+    // First unsupported byte layout (4089 > 4088).
+    let first_unsup = dir.join("unsup.mai");
+    fs::write(
+        &first_unsup,
+        r#"
+type Byte = natural where itself <= 255
+function f(a: Array<Byte, 4089>) -> natural { return a.length }
+function main() -> natural { return 0 }
+"#,
+    )
+    .unwrap();
+    assert!(!Command::new(forge_bin())
+        .args(["build"])
+        .arg(&first_unsup)
+        .arg("-o")
+        .arg(dir.join("unsup.exe"))
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // Traversal code size must remain independent of array length (no unrolling).
+    let make_loop = |n: usize| {
+        format!(
+            r#"
+type Byte = natural where itself <= 255
+function sum(a: Array<Byte, {n}>) -> natural {{
+    start i at 0
+    start acc at 0
+    while i < a.length {{
+        set acc to acc + a[i]
+        set i to i + 1
+    }}
+    return acc
+}}
+function main() -> natural {{
+    return 0
+}}
+"#
+        )
+    };
+    let (img10, _) = build_run_and_verify("scale-10", &make_loop(10), "0");
+    let (img200, _) = build_run_and_verify("scale-200", &make_loop(200), "0");
+    let (_, size10, _, _) = locate_parts(&img10);
+    let (_, size200, _, _) = locate_parts(&img200);
+    assert_eq!(
+        size10, size200,
+        "loop traversal code size must be O(1) independent of array length"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_arrays_adversarial_mutations_rejected_even_with_valid_checksums() {
+    let source = r#"
+type U16Val = natural where itself <= 1000
+type I8Val = integer where itself >= -100 && itself <= 100
+
+function helper1(xs: Array<U16Val, 3>) -> natural {
+    start i at 0
+    start acc at 0
+    while i < xs.length {
+        set acc to acc + xs[i]
+        set i to i + 1
+    }
+    return acc
+}
+
+function helper2(xs: Array<U16Val, 3>) -> natural {
+    return xs[0]
+}
+
+function main() -> integer {
+    start a: Array<U16Val, 3> at [100, 200, 300]
+    bind snap to a
+    set a[1] to 250
+    bind neg: Array<I8Val, 2> to [-50, 25]
+    bind r1 to helper1(a)
+    bind r2 to helper2(snap)
+    if r1 > r2 {
+        return neg[0] + neg[1] + 1000
+    }
+    return 0
+}
+"#;
+    let (base_img, _) = build_run_and_verify("adv-base", source, "975");
+    let (leaf, leaf_size, proof_start, base) = locate_parts(&base_img);
+
+    assert!(verify_bytes(&base_img).status.success());
+
+    // Output-preserving mutation: replacing the guard-page probe with NOPs leaves
+    // ordinary execution output unchanged, but Council must reject the artifact.
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        let pos = code
+            .windows(4)
+            .position(|w| w == [0xc6, 0x04, 0x24, 0x00])
+            .expect("guard-page probe must exist");
+        code[pos..pos + 4].copy_from_slice(&[0x90, 0x90, 0x90, 0x90]);
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "removed guard-page probe / unsupported NOP must be rejected"
+        );
+    }
+
+    // Mutate element stride: MOV ECX, 2 -> MOV ECX, 4.
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        let pos = code
+            .windows(5)
+            .position(|w| w == [0xb9, 0x02, 0x00, 0x00, 0x00])
+            .expect("stride=2 immediate must exist");
+        code[pos + 1] = 0x04;
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "mutated element stride must be rejected"
+        );
+    }
+
+    // Flip signed load extension: MOVSX RAX, byte [R10] -> MOVZX EAX, byte [R10].
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        let pos = code
+            .windows(4)
+            .position(|w| w == [0x49, 0x0f, 0xbe, 0x02])
+            .expect("signed I8 load must exist");
+        code[pos..pos + 4].copy_from_slice(&[0x41, 0x0f, 0xb6, 0x02]);
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "flipped signed/unsigned load extension must be rejected"
+        );
+    }
+
+    // Truncate aggregate copy extent: MOV ECX, 6 -> MOV ECX, 4.
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        let pos = code
+            .windows(5)
+            .position(|w| w == [0xb9, 0x06, 0x00, 0x00, 0x00])
+            .expect("copy_len=6 immediate must exist");
+        code[pos + 1] = 0x04;
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "truncated aggregate copy extent must be rejected"
+        );
+    }
+
+    // Redirect a CALL target away from its verified callee.
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        let calls: Vec<usize> = code
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (b == 0xe8 && i + 5 <= code.len()).then_some(i))
+            .collect();
+        assert!(calls.len() >= 2, "expected at least 2 CALL sites");
+        let c0 = calls[0];
+        let old_rel = i32::from_le_bytes(code[c0 + 1..c0 + 5].try_into().unwrap());
+        let bad_rel = old_rel.wrapping_add(16);
+        code[c0 + 1..c0 + 5].copy_from_slice(&bad_rel.to_le_bytes());
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "redirected CALL target must be rejected"
+        );
+    }
+
+    // Corrupt a storage base address (LEA R10, [RSP + disp]).
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        let pos = code
+            .windows(4)
+            .position(|w| w[0] == 0x4c && w[1] == 0x8d && w[2] == 0x54 && w[3] == 0x24)
+            .expect("LEA R10, [RSP + disp8] must exist");
+        code[pos + 4] = code[pos + 4].wrapping_add(2);
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "corrupted base address / aliased storage must be rejected"
+        );
+    }
+
+    // Mutate declared dimension in embedded ArrayNativeProgram with recomputed digests.
+    {
+        let proof = &base_img[proof_start..base];
+        let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+        let subject = &proof[68 + layout_len..];
+        let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+        let prog_str = String::from_utf8(subject[6 + ev_len..].to_vec()).unwrap();
+        assert!(prog_str.contains("\"count\":3"));
+        let mut mutated_subj = subject[..6 + ev_len].to_vec();
+        mutated_subj.extend_from_slice(
+            prog_str
+                .replacen("\"count\":3", "\"count\":4", 1)
+                .as_bytes(),
+        );
+        let img = rebuild_with_mutated_proof(&base_img, None, Some(mutated_subj));
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "mutated dimension in A1 program must be rejected even with recomputed digests"
+        );
+    }
+
+    // Reorder FunctionLayout table in MachineProof with recomputed digests.
+    {
+        let proof = &base_img[proof_start..base];
+        let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+        let mut layouts: Vec<serde_json::Value> =
+            serde_json::from_slice(&proof[68..68 + layout_len]).unwrap();
+        layouts.reverse();
+        let new_layout_json = serde_json::to_vec(&layouts).unwrap();
+        let img = rebuild_with_mutated_proof(&base_img, Some(new_layout_json), None);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "reordered FunctionLayout table must be rejected"
+        );
+    }
+
+    // Mismatched Inscription envelope version.
+    {
+        let mut img = base_img.clone();
+        let footer_start = img.len() - 64;
+        img[footer_start + 8..footer_start + 11].copy_from_slice(&[20, 13, 6]);
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "mismatched Inscription envelope version for A1 must be rejected"
+        );
+    }
+
+    // Mutate memory store width: StoreR10(U16) -> StoreR10(U32) + NOP.
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        if let Some(pos) = code.windows(4).position(|w| w == [0x66, 0x41, 0x89, 0x02]) {
+            code[pos..pos + 4].copy_from_slice(&[0x41, 0x89, 0x02, 0x90]);
+            resign_inscription(&mut img);
+            assert!(
+                !verify_bytes(&img).status.success(),
+                "mutated memory access width must be rejected"
+            );
+        }
+    }
+
+    // Mutate loop backedge JMP target.
+    {
+        let mut img = base_img.clone();
+        let code = &mut img[leaf..leaf + leaf_size];
+        let back_jmp = code
+            .windows(5)
+            .position(|w| w[0] == 0xe9 && i32::from_le_bytes([w[1], w[2], w[3], w[4]]) < 0)
+            .expect("cyclic loop backedge JMP must exist");
+        code[back_jmp + 1] = code[back_jmp + 1].wrapping_add(1);
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "mutated loop backedge target must be rejected"
+        );
+    }
+
+    // Source-assisted verification rejects a modified source snapshot.
+    {
+        let dir = temp_dir("adv-source-mismatch");
+        let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+        let mai = dir.join("main.mai");
+        fs::write(&exe, &base_img).unwrap();
+        fs::write(&mai, source.replace("250", "251")).unwrap();
+        let out = Command::new(forge_bin())
+            .args(["verify"])
+            .arg(&exe)
+            .arg("--source")
+            .arg(&mai)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "verify --source must reject altered source file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn native_arrays_adversarial_inactive_either_and_missing_bounds_rejected() {
+    let dir = temp_dir("adv-either");
+    let bad_either = dir.join("bad_either.mai");
+    fs::write(
+        &bad_either,
+        r#"
+type Byte = natural where itself <= 255
+either E { A { x: Byte } B { y: Byte } }
+function f(e: E) -> Byte {
+    return e.x
+}
+function main() -> natural { return 0 }
+"#,
+    )
+    .unwrap();
+    let res = Command::new(forge_bin())
+        .args(["build"])
+        .arg(&bad_either)
+        .arg("-o")
+        .arg(dir.join("bad.exe"))
+        .output()
+        .unwrap();
+    assert!(
+        !res.status.success(),
+        "reading inactive Either payload must be rejected"
+    );
+
+    let bad_bounds = dir.join("bad_bounds.mai");
+    fs::write(
+        &bad_bounds,
+        r#"
+type Byte = natural where itself <= 255
+type Idx = natural where itself <= 4
+function f(a: Array<Byte, 4>, i: Idx) -> Byte {
+    return a[i]
+}
+function main() -> natural { return 0 }
+"#,
+    )
+    .unwrap();
+    let res2 = Command::new(forge_bin())
+        .args(["build"])
+        .arg(&bad_bounds)
+        .arg("-o")
+        .arg(dir.join("bad2.exe"))
+        .output()
+        .unwrap();
+    assert!(
+        !res2.status.success(),
+        "off-by-one array index must be rejected"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn _unused(_p: &Path) {}

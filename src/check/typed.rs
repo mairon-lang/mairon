@@ -250,7 +250,14 @@ impl<'a> TypedProject<'a> {
             .zip(imports)
             .map(|(p, i)| collect(p, i))
             .collect::<Result<Vec<_>, _>>()?;
-        let records = records::Schema::resolve(&programs[0], &modules[0])?;
+        let records = records::Schema::resolve_all(programs, &modules)?;
+        fn contains_record(ty: Type<'_>) -> bool {
+            match ty {
+                Type::Record(_) => true,
+                Type::Array(a) => contains_record(a.element.ty()),
+                _ => false,
+            }
+        }
         let mut contracts = Vec::new();
         let mut indices = HashMap::new();
         for (i, p) in programs.iter().enumerate() {
@@ -265,6 +272,11 @@ impl<'a> TypedProject<'a> {
                         let ty = modules[i].signature_type(spelling)?;
                         if p.arrays.is_some() {
                             arrays::check_parameter(ty, name)?;
+                            if f.public && contains_record(ty) {
+                                return Err(name.error(
+                                    "exported functions cannot expose module-local nominal composites",
+                                ));
+                            }
                         }
 
                         Ok((
@@ -279,16 +291,21 @@ impl<'a> TypedProject<'a> {
                     })
                     .collect::<Result<_, Diagnostic>>()?;
                 let result = modules[i].signature_type(f.result)?;
-                if p.arrays.is_some()
-                    && !matches!(
+                if p.arrays.is_some() {
+                    if !matches!(
                         result,
                         Type::Num(..) | Type::Bool | Type::Array(_) | Type::Record(_)
-                    )
-                {
-                    return Err(f
-                        .result
-                        .name
-                        .error("array modules require public scalar returns"));
+                    ) {
+                        return Err(f
+                            .result
+                            .name
+                            .error("array modules require public scalar returns"));
+                    }
+                    if f.public && contains_record(result) {
+                        return Err(f.result.name.error(
+                            "exported functions cannot expose module-local nominal composites",
+                        ));
+                    }
                 }
                 contracts.push(Contract {
                     module: i,

@@ -20,46 +20,53 @@ pub(crate) fn members<'a>(
 }
 
 impl<'a> Schema<'a> {
-    pub(super) fn resolve(p: &'a Program<'a>, module: &Module<'a>) -> Result<Self, Diagnostic> {
+    pub(super) fn resolve_all(
+        programs: &'a [Program<'a>],
+        modules: &[Module<'a>],
+    ) -> Result<Self, Diagnostic> {
         let mut schema = Self::default();
-        for d in &p.composites {
-            schema.declarations.insert(d.name.offset, d);
-            let mut names = HashSet::new();
-            for (tag, _) in &d.variants {
-                if !names.insert(tag.text) {
-                    return Err(tag.error("duplicate alternative"));
-                }
-            }
-            names.clear();
-            for (_, k, t) in members(d) {
-                if !names.insert(k.text) {
-                    return Err(k.error("ambiguous or duplicate field"));
-                }
-                let ty = module.signature_type(SignatureType {
-                    name: t,
-                    inner: None,
-                    borrow: None,
-                })?;
-                if !matches!(
-                    ty,
-                    Type::Record(_) | Type::Num(..) | Type::Bool | Type::Array(_)
-                ) {
-                    return Err(t.error("expected public copyable field"));
-                }
-                schema.fields.insert(k.offset, ty);
-            }
-            if let Some(e) = &d.contract {
-                schema.predicate(d, e)?;
-            }
-        }
         let mut work = crate::budget::GENERIC_WORK;
-        for d in &p.composites {
-            schema.visit(Type::Record(d), d.name, 0, false, &mut work)?;
+        for (p, module) in programs.iter().zip(modules) {
+            for d in &p.composites {
+                schema.declarations.insert(d.name.offset, d);
+                let mut names = HashSet::new();
+                for (tag, _) in &d.variants {
+                    if !names.insert(tag.text) {
+                        return Err(tag.error("duplicate alternative"));
+                    }
+                }
+                names.clear();
+                for (_, k, t) in members(d) {
+                    if !names.insert(k.text) {
+                        return Err(k.error("ambiguous or duplicate field"));
+                    }
+                    let ty = module.signature_type(SignatureType {
+                        name: t,
+                        inner: None,
+                        borrow: None,
+                    })?;
+                    if !matches!(
+                        ty,
+                        Type::Record(_) | Type::Num(..) | Type::Bool | Type::Array(_)
+                    ) {
+                        return Err(t.error("expected public copyable field"));
+                    }
+                    schema.fields.insert(k.offset, ty);
+                }
+                if let Some(e) = &d.contract {
+                    schema.predicate(d, e)?;
+                }
+            }
         }
-        for f in &p.functions {
-            for &(k, t) in &f.parameters {
-                if !p.composites.is_empty() {
-                    schema.visit(module.signature_type(t)?, k, 0, true, &mut work)?;
+        for (p, module) in programs.iter().zip(modules) {
+            for d in &p.composites {
+                schema.visit(Type::Record(d), d.name, 0, false, &mut work)?;
+            }
+            for f in &p.functions {
+                for &(k, t) in &f.parameters {
+                    if !p.composites.is_empty() {
+                        schema.visit(module.signature_type(t)?, k, 0, true, &mut work)?;
+                    }
                 }
             }
         }

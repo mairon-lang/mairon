@@ -47,9 +47,26 @@ pub(crate) struct Coverage {
     #[serde(skip)]
     inferred_returns: HashMap<usize, crate::check::native::Bounds>,
     #[serde(skip)]
+    pub(crate) expr_bounds: HashMap<usize, crate::check::native::Bounds>,
+    #[serde(skip)]
+    pub(crate) version_bounds: HashMap<usize, crate::check::native::Bounds>,
+    #[serde(skip)]
     unproved_binding: Option<Diagnostic>,
     #[serde(skip)]
     unproved_index: Option<(usize, usize)>,
+}
+
+fn join_bounds(map: &mut HashMap<usize, crate::check::native::Bounds>, key: usize, range: Range) {
+    if !range.fits_native() {
+        return;
+    }
+    let b = range.bounds();
+    map.entry(key)
+        .and_modify(|old| {
+            old.lo = old.lo.min(b.lo);
+            old.hi = old.hi.max(b.hi);
+        })
+        .or_insert(b);
 }
 
 impl Coverage {
@@ -428,10 +445,12 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
                         None,
                         Word::ranged(family, r).with_origin(Origin::Local(id)),
                     );
+                    join_bounds(&mut replay.coverage.version_bounds, id, r);
                 }
                 if let Type::Num(family, Some(refinement)) = p.ty {
                     if let Some(word) = replay.refined_word(family, refinement.name.offset) {
                         locals.define(id, None, word.with_origin(Origin::Local(id)));
+                        join_bounds(&mut replay.coverage.version_bounds, id, word.range);
                     }
                 }
             }
@@ -616,6 +635,14 @@ impl Replay<'_, '_> {
     }
 
     fn term(&mut self, term: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Word> {
+        let result = self.term_inner(term, c, locals);
+        if let Some(word) = result {
+            join_bounds(&mut self.coverage.expr_bounds, term.site.offset, word.range);
+        }
+        result
+    }
+
+    fn term_inner(&mut self, term: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Word> {
         match &term.kind {
             TermKind::Record(op) => self.record(term, op, c, locals),
             TermKind::Array(items) => {
@@ -944,6 +971,7 @@ impl Replay<'_, '_> {
                                 ..word
                             };
                             locals.define(join.version, None, word);
+                            join_bounds(&mut self.coverage.version_bounds, join.version, range);
                         } else if self.coverage.unproved_binding.is_none() {
                             self.coverage.unproved_binding = Some(site.property(
                                 "F1105",
@@ -988,6 +1016,7 @@ impl Replay<'_, '_> {
                 }
             }
             if let Some(word) = word {
+                join_bounds(&mut self.coverage.version_bounds, id, word.range);
                 let word = word.with_origin(Origin::Local(id));
                 if let Ok(e) = self.ir.native_expr(value) {
                     locals.computed(id, &e, word)

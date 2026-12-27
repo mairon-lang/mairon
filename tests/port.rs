@@ -6521,7 +6521,7 @@ fn arrays_replay_order_bounds_and_contracts() {
     }
     let body = "function main()->natural {bind a to [1] return a[0]}";
     forge("parse", body, None);
-    forge("build", body, Some("single-module source checking"));
+    forge("check", body, None);
 }
 
 #[test]
@@ -6637,8 +6637,17 @@ fn aggregate_requirement_reporting_and_import_boundaries() {
     assert!(requirements.contains("Select") && requirements.contains("Literal"));
     assert!(run("check", &lib).status.success());
     let result = run("check", &entry);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    fs::write(
+        &lib,
+        format!("{ordinary} export function first<T>(v:Array<T,1>)->T{{return v[0]}}"),
+    )
+    .unwrap();
+    let result = run("check", &entry);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("single-module"));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("generic functions cannot be exported")
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -6956,7 +6965,21 @@ fn arrays_source_only_receipt_and_original_locations() {
         .arg(&artifact)
         .output()
         .unwrap();
-    assert!(!output.status.success() && !artifact.exists());
+    assert!(
+        output.status.success() && artifact.exists(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run_out = Command::new(&artifact).output().unwrap();
+    assert!(run_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "7");
+    let verified = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["verify"])
+        .arg(&artifact)
+        .output()
+        .unwrap();
+    assert!(verified.status.success());
+    let _ = fs::remove_file(&artifact);
     for (invalid, token) in [
         (source.replace("[1]", "[22]"), "22"),
         (source.replace("a to", "a:Array<natural,33> to"), "33"),
@@ -7088,7 +7111,7 @@ fn arrays_symbolic_identity_rejections() {
     forge(
         "build",
         &format!("{ARRAY_TYPES}function f(a:Array<P,4>,i:I)->P {{return a[i]}}"),
-        Some("single-module source checking"),
+        Some("requires a main function"),
     );
 }
 
@@ -7335,16 +7358,16 @@ fn arrays_mutation_requires_current_bounds_and_identity() {
         ("bind p to a set a[i] to 0 bind z:Z to p[i]", "violates"),
         ("set a[0] to Unseen(1)", "secret value"),
         ("set a[0] to [1]", "scalar"),
-        ("set a[0] to lend b", "public scalar"),
+        ("set a[0] to lend b", "public copyable"),
         ("start f:Array<FileHandle,0> at []", "public scalar"),
     ] {
         eprintln!("{body}");
         forge("check",&format!("{ARRAY_TYPES} function f(b:Array<P,4>,q:Array<Q,4>,i:I,j:I,x:C,flag:bool)->P {{start a at b {body} return 0}}"),Some(reason));
     }
     forge(
-        "build",
+        "check",
         "function main()->natural {start a at [1] set a[0] to 2 return a[0]}",
-        Some("single-module source checking"),
+        None,
     );
     let source = format!(
         "function main()->natural {{start a at [1,2] {}return 0}}",
@@ -7436,7 +7459,7 @@ fn arrays_inductive_rejections() {
     assert!(rejected_array_json("build", source)["message"]
         .as_str()
         .unwrap()
-        .contains("single-module source checking"));
+        .contains("requires a main function"));
 }
 
 #[test]

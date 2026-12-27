@@ -12,7 +12,7 @@ pub struct AdmittedProject<'a> {
     source_digest: [u8; 32],
 }
 impl<'a> AdmittedProject<'a> {
-    fn new(
+    pub(crate) fn new(
         programs: &'a [parser::Program<'a>],
         imports: &'a [HashMap<String, usize>],
         approved: &'a [bool],
@@ -93,7 +93,19 @@ pub(crate) fn verify_with_source(
     artifact: &Path,
     source: &Path,
 ) -> Result<serde_json::Value, Report> {
-    let (sources, imports) = load_sources(source, true, false)?;
+    let (sources, imports) = load_sources(source, true, true)?;
+    if is_array_project(&sources)? {
+        let evidence = build_array_evidence(&sources, &imports)?;
+        let mut record = crate::council::inscription::verify_array_with_source(
+            artifact,
+            &evidence,
+            project_digest(&sources, &imports),
+        )?;
+        let manifest = module_manifest(&sources, &imports);
+        record["source_sha256"] = manifest[0]["sha256"].clone();
+        record["source_modules"] = manifest;
+        return Ok(record);
+    }
     let mut budget = crate::budget::TOKENS;
     let programs = sources
         .iter()
@@ -107,6 +119,199 @@ pub(crate) fn verify_with_source(
     record["source_sha256"] = manifest[0]["sha256"].clone();
     record["source_modules"] = manifest;
     Ok(record)
+}
+
+fn is_array_project(sources: &[Source]) -> Result<bool, Report> {
+    for source in sources {
+        if source.text.contains('[') || source.text.contains("Array") {
+            let tokens = lexer::lex(&source.text).map_err(|e| source.render(e))?;
+            if parser::arrays::detect(&tokens).is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn build_array_evidence(
+    sources: &[Source],
+    imports: &Imports,
+) -> Result<check::native::arrays::ArrayProjectEvidence, Report> {
+    let mut names = vec![std::collections::BTreeSet::new(); sources.len()];
+    for (alias, &idx) in imports.iter().flatten() {
+        names[idx].insert(alias.clone());
+    }
+    let mut modules = Vec::with_capacity(sources.len());
+    for ((source, aliases), mod_names) in sources.iter().zip(imports).zip(names) {
+        let stripped = lexer::public_spelling(&source.text).map_err(|e| source.render(e))?;
+        modules.push(check::native::arrays::ArrayModuleEvidence {
+            names: mod_names.into_iter().collect(),
+            start: source.start,
+            source: stripped,
+            imports: aliases.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+        });
+    }
+    Ok(check::native::arrays::ArrayProjectEvidence { modules })
+}
+
+fn process_array_project(
+    sources: &[Source],
+    imports: &Imports,
+    output: Option<&Path>,
+) -> Result<(), Report> {
+    let mut token_vecs: Vec<Vec<lexer::Token<'_>>> = Vec::with_capacity(sources.len());
+    let mut total_tokens = 0usize;
+    for source in sources {
+        let mut tokens = lexer::lex(&source.text).map_err(|e| source.render(e))?;
+        total_tokens = total_tokens
+            .checked_add(tokens.len())
+            .filter(|&t| t <= crate::budget::TOKENS)
+            .ok_or_else(|| {
+                source.render(Diagnostic(
+                    source.start,
+                    1,
+                    "project token budget exhausted".into(),
+                ))
+            })?;
+        for tok in &mut tokens {
+            tok.offset += source.start;
+        }
+        token_vecs.push(tokens);
+    }
+
+    let mut expansions: Vec<Option<crate::council::generic::arrays::Expansion<'_>>> =
+        Vec::with_capacity(sources.len());
+    let mut raw_programs: Vec<Option<parser::Program<'_>>> = Vec::with_capacity(sources.len());
+    for (i, source) in sources.iter().enumerate() {
+        let tokens = &token_vecs[i];
+        let end = source.start + source.text.len();
+        let (original, templates) =
+            parser::arrays::parse_templates(tokens, end).map_err(|e| source.render(e))?;
+        if templates.parameters.is_empty() {
+            expansions.push(None);
+            raw_programs.push(Some(original));
+        } else {
+            let rows = check::typed::generics::array_instances(&original, &templates, tokens.len())
+                .map_err(|e| source.render(e))?;
+            let exp = crate::council::generic::arrays::expand(tokens, &original, &templates, &rows)
+                .map_err(|e| source.render(e))?;
+            expansions.push(Some(exp));
+            raw_programs.push(None);
+        }
+    }
+
+    let report_error = |error: Diagnostic| -> Report {
+        let idx = sources
+            .partition_point(|s| s.start <= error.0)
+            .saturating_sub(1);
+        let mapped = match &expansions[idx] {
+            Some(exp) => exp.original(error),
+            None => error,
+        };
+        let mapped_idx = sources
+            .partition_point(|s| s.start <= mapped.0)
+            .saturating_sub(1);
+        sources[mapped_idx].render(mapped)
+    };
+
+    let mut programs: Vec<parser::Program<'_>> = Vec::with_capacity(sources.len());
+    for (i, raw) in raw_programs.into_iter().enumerate() {
+        if let Some(p) = raw {
+            programs.push(p);
+        } else {
+            let p = expansions[i]
+                .as_ref()
+                .unwrap()
+                .parse()
+                .map_err(report_error)?;
+            programs.push(p);
+        }
+    }
+
+    let approved = vec![false; programs.len()];
+    let digest = project_digest(sources, imports);
+    let project =
+        AdmittedProject::new(&programs, imports, &approved, digest).map_err(report_error)?;
+
+    let Some(output) = output else {
+        check::check_arrays(&project).map_err(report_error)?;
+        if crate::json_errors() {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": "forge.array-check.v1",
+                    "outcome": "verified",
+                    "trusted_operations": [],
+                    "modules": module_manifest(sources, imports)
+                })
+            );
+        }
+        return Ok(());
+    };
+
+    if !cfg!(all(
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    )) {
+        return Err("native array compilation requires Windows x64 or Linux x86-64".into());
+    }
+
+    let array_program = check::check_arrays_native(&project).map_err(report_error)?;
+    let evidence = build_array_evidence(sources, imports)?;
+    let subject = check::native::arrays::encode_a1_subject(&evidence, &array_program)?;
+    let sem_digest = crate::council::array_machine::semantic_digest(&subject);
+
+    let compiled = shaper::arrays::compile(&array_program, cfg!(windows)).map_err(|err| {
+        let reason = match err {
+            shaper::EncodeError::Capacity(msg) | shaper::EncodeError::Invalid(msg) => msg,
+            shaper::EncodeError::Unsupported(msg) => msg.to_owned(),
+        };
+        format!("native array compilation failed: {reason}")
+    })?;
+
+    let entry_fn = array_program
+        .functions
+        .iter()
+        .find(|f| f.id == array_program.entry)
+        .ok_or("missing entry function in native array program")?;
+    let signed = match entry_fn.result {
+        check::native::arrays::NativeType::Int { rep, .. } => rep.signed(),
+        _ => return Err("native array entry requires a public numerical return".into()),
+    };
+
+    let image = shaper::image::public_leaf(&compiled.code, signed, cfg!(windows));
+    let proof = crate::council::inscription::encode_machine_proof(
+        &digest,
+        &sem_digest,
+        &compiled.functions,
+        &subject,
+    )?;
+
+    let mut record = publish_public(
+        crate::council::public::EntryResult::Unclaimed,
+        &proof,
+        crate::council::inscription::Rule::Machine,
+        &image,
+        output,
+        crate::council::inscription::PublicFormat::Arrays,
+    )?;
+    use sha2::{Digest, Sha256};
+    let modules: Vec<_> = sources
+        .iter()
+        .zip(imports)
+        .map(|(source, edges)| {
+            serde_json::json!({
+                "path": source.path.to_string_lossy(),
+                "sha256": format!("{:x}", Sha256::digest(source.text.as_bytes())),
+                "imports": edges
+            })
+        })
+        .collect();
+    record["modules"] = modules.into();
+    if crate::json_errors() {
+        println!("{record}");
+    }
+    Ok(())
 }
 pub fn read_input(path: &Path) -> std::io::Result<String> {
     read_snapshot(&path.canonicalize()?, crate::budget::SOURCE_BYTES)
@@ -288,18 +493,80 @@ fn load_sources(
     let mut tokens = crate::budget::TOKENS;
     let mut specializations = check::typed::generics::Specializations::default();
     let mut replay_work = crate::budget::GENERIC_WORK;
+    let mut array_mode = false;
     while imports.len() < sources.len() {
         let count = sources.len();
         let source = &mut sources[imports.len()];
-        if source.text.contains('[') || source.text.contains("Array") {
+        if !array_mode && (source.text.contains('[') || source.text.contains("Array")) {
             let input = lexer::lex(&source.text)
                 .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
             if let Some(site) = parser::arrays::detect(&input) {
-                if array_check && !native_evidence && imports.is_empty() {
-                    return Ok((sources, vec![HashMap::new()]));
+                if !array_check {
+                    return Err(render(
+                        &source.path.to_string_lossy(),
+                        &source.text,
+                        site.error("array modules do not support legacy scalar certificates"),
+                    ));
                 }
-                return Err(render(&source.path.to_string_lossy(),&source.text,site.error("arrays support only single-module source checking, without artifact or certificate issuance")));
+                array_mode = true;
             }
+        }
+        if array_mode {
+            let mut input = lexer::lex(&source.text)
+                .map_err(|e| render(&source.path.to_string_lossy(), &source.text, e))?;
+            tokens = tokens.checked_sub(input.len()).ok_or_else(|| {
+                source.render(Diagnostic(
+                    source.start,
+                    1,
+                    "project token budget exhausted".into(),
+                ))
+            })?;
+            for tok in &mut input {
+                tok.offset += source.start;
+            }
+            let (original, _) =
+                parser::arrays::parse_templates(&input, source.start + source.text.len())
+                    .map_err(|e| source.render(e))?;
+            let mut aliases = HashMap::new();
+            let mut discovered = Vec::new();
+            for import in original.imports {
+                let name = import.text;
+                if aliases.contains_key(name) {
+                    return Err(source.render(import.error("duplicate import")));
+                }
+                if cfg!(windows) && reserved_windows_name(name) {
+                    return Err(source.render(import.error("module name is reserved by Windows")));
+                }
+                let candidate = root.join(format!("{name}.mai"));
+                let path = candidate.canonicalize().map_err(|error| {
+                    source.render(import.error(format!("cannot resolve '{name}.mai': {error}")))
+                })?;
+                if path.parent() != Some(&root) || !path.is_file() {
+                    return Err(source.render(
+                        import.error("import must resolve to a file in the project directory"),
+                    ));
+                }
+                let next_index = count + discovered.len();
+                if next_index >= crate::budget::MODULES && !indices.contains_key(&path) {
+                    return Err(source.render(import.property(
+                        "F1502",
+                        "resource-limit",
+                        "project module budget exhausted",
+                    )));
+                }
+                let index = *indices.entry(path.clone()).or_insert_with(|| {
+                    discovered.push(path);
+                    next_index
+                });
+                aliases.insert(name.to_owned(), index);
+            }
+            for path in discovered {
+                let previous = sources.last().expect("entry source exists");
+                let start = previous.start + previous.text.len() + 1;
+                sources.push(Source::read(path, start)?);
+            }
+            imports.push(aliases);
+            continue;
         }
         source.generic =
             check::typed::generics::specialize_module(&source.text, tokens, &mut specializations)
@@ -365,6 +632,9 @@ fn load_sources(
             sources.push(Source::read(path, start)?);
         }
         imports.push(aliases);
+    }
+    if array_mode {
+        return Ok((sources, imports));
     }
     // Close the graph before lowering any composite. A caller sees only
     // the original exported interfaces, independent of discovery order.
@@ -493,54 +763,11 @@ pub fn verify_record(
 
 pub fn process(entry: &Path, config: Option<&Path>, output: Option<&Path>) -> Result<(), Report> {
     let (sources, imports) = load_sources(entry, output.is_some(), true)?;
-    let entry_source = &sources[0];
-    if entry_source.text.contains('[') || entry_source.text.contains("Array") {
-        let render = |e| entry_source.render(e);
-        let tokens = lexer::lex(&entry_source.text).map_err(render)?;
-        if parser::arrays::detect(&tokens).is_some() {
-            if output.is_some() || config.is_some() {
-                return Err("arrays require source checking without shadow configuration".into());
-            }
-            let (original, templates) =
-                parser::arrays::parse_templates(&tokens, entry_source.text.len())
-                    .map_err(render)?;
-            let expansion = if templates.parameters.is_empty() {
-                None
-            } else {
-                let rows =
-                    check::typed::generics::array_instances(&original, &templates, tokens.len())
-                        .map_err(render)?;
-                Some(
-                    crate::council::generic::arrays::expand(&tokens, &original, &templates, &rows)
-                        .map_err(render)?,
-                )
-            };
-            let render = |e| {
-                render(match &expansion {
-                    Some(x) => x.original(e),
-                    None => e,
-                })
-            };
-            let programs = [match &expansion {
-                Some(x) => x.parse().map_err(render)?,
-                None => original,
-            }];
-            let project = AdmittedProject::new(
-                &programs,
-                &imports,
-                &[false],
-                project_digest(&sources, &imports),
-            )
-            .map_err(render)?;
-            check::check_arrays(&project).map_err(render)?;
-            if crate::json_errors() {
-                println!(
-                    "{}",
-                    serde_json::json!({"schema":"forge.array-check.v1","outcome":"verified","trusted_operations":[],"modules":module_manifest(&sources,&imports)})
-                );
-            }
-            return Ok(());
+    if is_array_project(&sources)? {
+        if config.is_some() {
+            return Err("arrays do not support shadow configuration".into());
         }
+        return process_array_project(&sources, &imports, output);
     }
     let approvals = read_approvals(
         sources[0].path.parent().ok_or("missing entry directory")?,

@@ -1,3 +1,4 @@
+pub mod arrays;
 use super::{Body, End, Instruction, Term, TermKind, Type, VerifiedProject};
 use crate::{lexer::Token, parser, Diagnostic};
 use std::collections::BTreeMap;

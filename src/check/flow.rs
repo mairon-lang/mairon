@@ -19,7 +19,7 @@ impl Origins {
     }
 }
 
-pub(super) fn summaries(typed: &typed::TypedProject<'_>) -> HashMap<usize, Origins> {
+pub(crate) fn summaries(typed: &typed::TypedProject<'_>) -> HashMap<usize, Origins> {
     let mut order: Vec<_> = typed.functions.iter().collect();
     order.sort_unstable_by_key(|f| std::cmp::Reverse(typed.bounds[&f.contract.name.offset].0));
     let mut state = Analysis {
