@@ -9,8 +9,8 @@ use crate::{
     check::{
         native::{
             arrays::{
-                ArrayBlock, ArrayExit, ArrayExpr, ArrayNativeProgram, ArrayPathStep, ArrayStmt,
-                NativeType,
+                AggregateLayout, ArrayBlock, ArrayExit, ArrayExpr, ArrayNativeProgram,
+                ArrayPathStep, ArrayStmt, NativeType, MAX_FRAME_BYTES, MAX_LAYOUT_DEPTH,
             },
             compare_strategy, Bounds, CompareStrategy, NumFamily,
         },
@@ -143,8 +143,199 @@ fn validate_type(
     required_bounds: Option<Bounds>,
 ) -> Result<(), String> {
     validate_type_inner(typed, claimed, source, required_bounds, false)?;
-    claimed.layout()?;
+    let layout = claimed.layout()?;
+    verify_layout(claimed, &layout)?;
     Ok(())
+}
+
+/// Independently validate all physical layout invariants of `layout` against `ty`
+/// without trusting the layout producer's calculations: scalar widths, alignment,
+/// power-of-two alignment, array stride and checked extent, bundle field identity,
+/// alignment, containment and pairwise non-overlap, Either tag width and strict
+/// tag-to-payload separation, per-variant payload non-overlap, zero-sized rules,
+/// and native frame capacity.
+pub(crate) fn verify_layout(ty: &NativeType, layout: &AggregateLayout) -> Result<(), String> {
+    verify_layout_depth(ty, layout, 0)
+}
+
+fn verify_layout_depth(
+    ty: &NativeType,
+    layout: &AggregateLayout,
+    depth: usize,
+) -> Result<(), String> {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Err("physical layout nesting exceeds supported depth".into());
+    }
+    if layout.align == 0 || !layout.align.is_power_of_two() {
+        return Err("physical layout alignment must be a nonzero power of two".into());
+    }
+    if layout.size > MAX_FRAME_BYTES {
+        return Err("physical layout size exceeds 4088-byte frame capacity".into());
+    }
+    if !layout.size.is_multiple_of(layout.align) {
+        return Err("physical layout size is not aligned to aggregate alignment".into());
+    }
+    match ty {
+        NativeType::Bool => {
+            if layout.size != 1
+                || layout.align != 1
+                || layout.stride != 0
+                || layout.tag_rep.is_some()
+                || !layout.fields.is_empty()
+                || !layout.variants.is_empty()
+            {
+                return Err("invalid Bool physical layout".into());
+            }
+            Ok(())
+        }
+        NativeType::Int { rep, .. } => {
+            let w = rep.bytes();
+            if layout.size != w
+                || layout.align != w
+                || layout.stride != 0
+                || layout.tag_rep.is_some()
+                || !layout.fields.is_empty()
+                || !layout.variants.is_empty()
+            {
+                return Err("invalid scalar integer physical layout".into());
+            }
+            Ok(())
+        }
+        NativeType::Array { count, element } => {
+            if layout.tag_rep.is_some() || !layout.fields.is_empty() || !layout.variants.is_empty()
+            {
+                return Err("array layout must not carry composite metadata".into());
+            }
+            let elem_layout = element.layout()?;
+            verify_layout_depth(element, &elem_layout, depth + 1)?;
+            if layout.align != elem_layout.align || layout.stride != elem_layout.size {
+                return Err("array stride or alignment disagrees with element layout".into());
+            }
+            if *count == 0 || elem_layout.size == 0 {
+                if layout.size != 0 {
+                    return Err("zero-length or zero-sized-element array must have size 0".into());
+                }
+            } else {
+                let n = u32::try_from(*count)
+                    .map_err(|_| "array element count exceeds native layout capacity")?;
+                let expected = n
+                    .checked_mul(layout.stride)
+                    .ok_or("array extent arithmetic overflow")?;
+                if layout.size != expected {
+                    return Err("array physical extent disagrees with count * stride".into());
+                }
+            }
+            Ok(())
+        }
+        NativeType::Bundle { fields, .. } => {
+            if layout.stride != 0
+                || layout.tag_rep.is_some()
+                || !layout.variants.is_empty()
+                || layout.fields.len() != fields.len()
+            {
+                return Err("bundle layout metadata disagrees with declaration".into());
+            }
+            let mut max_align = 1u32;
+            let mut placed: Vec<(u32, u32)> = Vec::new();
+            for ((fid, fty), fl) in fields.iter().zip(&layout.fields) {
+                if fl.id != *fid {
+                    return Err("bundle layout field identity disagrees with declaration".into());
+                }
+                let child = fty.layout()?;
+                verify_layout_depth(fty, &child, depth + 1)?;
+                if fl.size != child.size || fl.align != child.align {
+                    return Err("bundle field size or alignment disagrees with field type".into());
+                }
+                if !fl.offset.is_multiple_of(fl.align) {
+                    return Err("bundle field offset violates field alignment".into());
+                }
+                let end = fl
+                    .offset
+                    .checked_add(fl.size)
+                    .ok_or("bundle field extent overflow")?;
+                if end > layout.size {
+                    return Err("bundle field escapes enclosing aggregate extent".into());
+                }
+                max_align = max_align.max(fl.align);
+                if fl.size > 0 {
+                    for &(poff, pend) in &placed {
+                        if fl.offset < pend && poff < end {
+                            return Err("overlapping nonzero-sized bundle fields".into());
+                        }
+                    }
+                    placed.push((fl.offset, end));
+                }
+            }
+            if layout.align != max_align {
+                return Err("bundle alignment disagrees with maximum field alignment".into());
+            }
+            Ok(())
+        }
+        NativeType::Either { variants, .. } => {
+            if variants.is_empty()
+                || layout.stride != 0
+                || !layout.fields.is_empty()
+                || layout.variants.len() != variants.len()
+            {
+                return Err("Either layout metadata disagrees with declaration".into());
+            }
+            let tag_rep = layout
+                .tag_rep
+                .ok_or("Either layout missing tag representation")?;
+            if tag_rep.signed() || (variants.len() as i128 - 1) > tag_rep.max() {
+                return Err("Either tag representation cannot hold all variant ordinals".into());
+            }
+            let tag_bytes = tag_rep.bytes();
+            if layout.size < tag_bytes {
+                return Err("Either layout size smaller than tag storage".into());
+            }
+            let mut max_align = tag_bytes;
+            for ((v_idx, vfields), vl) in variants.iter().zip(&layout.variants) {
+                if vl.index != *v_idx || vl.fields.len() != vfields.len() {
+                    return Err("Either variant layout disagrees with declaration".into());
+                }
+                let mut placed: Vec<(u32, u32)> = Vec::new();
+                for ((fid, fty), fl) in vfields.iter().zip(&vl.fields) {
+                    if fl.id != *fid {
+                        return Err("Either payload field identity disagrees".into());
+                    }
+                    let child = fty.layout()?;
+                    verify_layout_depth(fty, &child, depth + 1)?;
+                    if fl.size != child.size || fl.align != child.align {
+                        return Err("Either payload field size or alignment disagrees".into());
+                    }
+                    if fl.offset < tag_bytes {
+                        return Err("Either payload field overlaps tag storage".into());
+                    }
+                    if !fl.offset.is_multiple_of(fl.align) {
+                        return Err("Either payload field offset violates alignment".into());
+                    }
+                    let end = fl
+                        .offset
+                        .checked_add(fl.size)
+                        .ok_or("Either payload field extent overflow")?;
+                    if end > layout.size {
+                        return Err("Either payload field escapes enclosing extent".into());
+                    }
+                    max_align = max_align.max(fl.align);
+                    if fl.size > 0 {
+                        for &(poff, pend) in &placed {
+                            if fl.offset < pend && poff < end {
+                                return Err(
+                                    "overlapping nonzero-sized fields within Either variant".into(),
+                                );
+                            }
+                        }
+                        placed.push((fl.offset, end));
+                    }
+                }
+            }
+            if layout.align != max_align {
+                return Err("Either alignment disagrees with tag and payload alignments".into());
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_type_inner(
@@ -821,38 +1012,76 @@ impl<'a, 'r> Validator<'a, 'r> {
         bindings: &HashMap<usize, NativeType>,
     ) -> Result<(), String> {
         let claimed_ty = claimed.ty();
+        // Every physically evaluated numerical expression must have independently
+        // established bounds fitting both its own representation and any target slot.
+        if let Type::Num(sf, sr) = source.ty {
+            let NativeType::Int {
+                family: cf,
+                rep: crep,
+                ..
+            } = claimed_ty
+            else {
+                return Err("claimed non-integer expression for numeric source term".into());
+            };
+            if cf != sf {
+                return Err("claimed integer expression family disagrees with source".into());
+            }
+            let raw_bounds = self
+                .coverage
+                .expr_bounds
+                .get(&source.site.offset)
+                .copied()
+                .or_else(|| match &source.kind {
+                    TermKind::Literal(v) => Some(Bounds::singleton(*v)),
+                    TermKind::Length(owner, _) => {
+                        let Type::Array(shape) = owner.declaration.ty else {
+                            return None;
+                        };
+                        u64::try_from(shape.count)
+                            .ok()
+                            .map(|c| Bounds::singleton(i128::from(c)))
+                    }
+                    _ => None,
+                });
+            let ref_bounds = sr.and_then(|r| domain(r).map(|d| d.range.bounds()));
+            let verified_bounds = match (raw_bounds, ref_bounds) {
+                (Some(a), Some(b)) => Bounds::new(a.lo.max(b.lo), a.hi.min(b.hi)).ok_or(
+                    "empty intersection between expression bounds and declared refinement",
+                )?,
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => {
+                    return Err("missing verified numerical bounds for expression".into());
+                }
+            };
+            if !crep.contains(verified_bounds) {
+                return Err(
+                    "claimed integer representation cannot hold verified expression bounds".into(),
+                );
+            }
+            if let Some(NativeType::Int {
+                family: ef,
+                rep: erep,
+                ..
+            }) = expected
+            {
+                if cf != *ef {
+                    return Err(
+                        "claimed integer expression family disagrees with destination".into(),
+                    );
+                }
+                if !erep.contains(verified_bounds) {
+                    return Err(
+                        "destination representation cannot hold verified expression bounds".into(),
+                    );
+                }
+            }
+        }
         if let Some(exp) = expected {
             if exp.is_aggregate() && &claimed_ty != exp {
                 return Err(
                     "claimed aggregate expression layout disagrees with destination type".into(),
                 );
-            }
-            if let (
-                NativeType::Int {
-                    family: cf,
-                    rep: crep,
-                    ..
-                },
-                NativeType::Int {
-                    family: ef,
-                    rep: erep,
-                    ..
-                },
-            ) = (&claimed_ty, exp)
-            {
-                if cf != ef {
-                    return Err(
-                        "claimed integer expression family disagrees with destination".into(),
-                    );
-                }
-                if let Some(&b) = self.coverage.expr_bounds.get(&source.site.offset) {
-                    if !erep.contains(b) || !crep.contains(b) {
-                        return Err(
-                            "claimed integer representation cannot hold verified expression bounds"
-                                .into(),
-                        );
-                    }
-                }
             }
         }
 
@@ -1228,5 +1457,126 @@ impl<'a, 'r> Validator<'a, 'r> {
             },
             _ => Err("claimed expression kind disagrees with verified source IR".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_layout;
+    use crate::check::native::{
+        arrays::{AggregateLayout, FieldLayout, NativeType, VariantLayout},
+        IntRep, NumFamily,
+    };
+
+    fn int_ty(rep: IntRep) -> NativeType {
+        NativeType::Int {
+            family: NumFamily::Natural,
+            rep,
+            refinement: None,
+        }
+    }
+
+    #[test]
+    fn independent_layout_validator_accepts_valid_and_rejects_mutated_layouts() {
+        // Valid nested bundle + Either + zero-sized + array layouts.
+        let bundle = NativeType::Bundle {
+            declaration: 10,
+            fields: vec![(11, int_ty(IntRep::U8)), (12, int_ty(IntRep::U32))],
+        };
+        let b_layout = bundle.layout().unwrap();
+        verify_layout(&bundle, &b_layout).unwrap();
+
+        // Mutate bundle: overlapping nonzero-sized fields.
+        let mut overlap = b_layout.clone();
+        overlap.fields[1].offset = 0;
+        assert!(verify_layout(&bundle, &overlap)
+            .unwrap_err()
+            .contains("overlapping"));
+
+        // Mutate bundle: misaligned U32 field at offset 2.
+        let mut misalign = b_layout.clone();
+        misalign.fields[1].offset = 2;
+        assert!(verify_layout(&bundle, &misalign)
+            .unwrap_err()
+            .contains("alignment"));
+
+        // Valid Either with mutually exclusive variants sharing payload storage.
+        let either = NativeType::Either {
+            declaration: 20,
+            variants: vec![
+                (0, vec![(21, int_ty(IntRep::U16))]),
+                (1, vec![(22, int_ty(IntRep::U32))]),
+            ],
+        };
+        let e_layout = either.layout().unwrap();
+        verify_layout(&either, &e_layout).unwrap();
+
+        // Mutate Either: payload overlapping tag byte at offset 0.
+        let mut tag_overlap = e_layout.clone();
+        tag_overlap.variants[0].fields[0].offset = 0;
+        assert!(verify_layout(&either, &tag_overlap)
+            .unwrap_err()
+            .contains("overlaps tag"));
+
+        // Mutate Either: signed tag representation.
+        let mut signed_tag = e_layout.clone();
+        signed_tag.tag_rep = Some(IntRep::I8);
+        assert!(verify_layout(&either, &signed_tag)
+            .unwrap_err()
+            .contains("tag representation"));
+
+        // Valid array + mutated stride / extent.
+        let arr = NativeType::Array {
+            count: 3,
+            element: Box::new(int_ty(IntRep::U16)),
+        };
+        let a_layout = arr.layout().unwrap();
+        verify_layout(&arr, &a_layout).unwrap();
+        let mut bad_stride = a_layout.clone();
+        bad_stride.stride = 4;
+        assert!(verify_layout(&arr, &bad_stride)
+            .unwrap_err()
+            .contains("stride"));
+        let mut bad_size = a_layout.clone();
+        bad_size.size = 4;
+        assert!(verify_layout(&arr, &bad_size)
+            .unwrap_err()
+            .contains("extent"));
+
+        // Zero-length array must have size 0.
+        let empty = NativeType::Array {
+            count: 0,
+            element: Box::new(int_ty(IntRep::U32)),
+        };
+        let z_layout = empty.layout().unwrap();
+        verify_layout(&empty, &z_layout).unwrap();
+        let bad_empty = AggregateLayout {
+            size: 4,
+            ..z_layout
+        };
+        assert!(verify_layout(&empty, &bad_empty)
+            .unwrap_err()
+            .contains("size 0"));
+
+        // Mutated layout exceeding 4088-byte frame capacity.
+        let huge_layout = AggregateLayout {
+            size: 4096,
+            align: 1,
+            stride: 0,
+            tag_rep: None,
+            fields: vec![FieldLayout {
+                id: 1,
+                offset: 0,
+                size: 4096,
+                align: 1,
+            }],
+            variants: vec![VariantLayout {
+                index: 0,
+                fields: vec![],
+            }],
+        };
+        assert!(verify_layout(&bundle, &huge_layout)
+            .unwrap_err()
+            .contains("4088-byte"));
     }
 }

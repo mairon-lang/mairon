@@ -86,7 +86,9 @@ fn build_run_and_verify(label: &str, source: &str, expected: &str) -> (Vec<u8>, 
     );
 
     // Standalone verification must succeed without original source files or Z3.
+    assert!(mai.exists());
     fs::remove_file(&mai).unwrap();
+    assert!(!mai.exists());
     let verify_standalone = Command::new(forge_bin())
         .env_remove("FORGE_TRUSTED_Z3")
         .env_remove("FORGE_TRUSTED_Z3_SHA256")
@@ -892,19 +894,23 @@ function main() -> integer {
         );
     }
 
-    // Mutate memory store width: StoreR10(U16) -> StoreR10(U32) + NOP.
+    // Mutate memory load width without introducing any unsupported opcode:
+    // LoadR10(U16) (41 0f b7 02, 4 bytes) -> LoadR10(U8) (41 0f b6 02, 4 bytes).
     {
         let mut img = base_img.clone();
         let code = &mut img[leaf..leaf + leaf_size];
         let pos = code
             .windows(4)
-            .position(|w| w == [0x66, 0x41, 0x89, 0x02])
-            .expect("StoreR10(U16) must exist in base image");
-        code[pos..pos + 4].copy_from_slice(&[0x41, 0x89, 0x02, 0x90]);
+            .position(|w| w == [0x41, 0x0f, 0xb7, 0x02])
+            .expect("LoadR10(U16) must exist in base image");
+        code[pos..pos + 4].copy_from_slice(&[0x41, 0x0f, 0xb6, 0x02]);
         resign_inscription(&mut img);
+        let out = verify_bytes(&img);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !verify_bytes(&img).status.success(),
-            "mutated memory access width must be rejected"
+            stderr.contains("mismatched ReadPath load width"),
+            "expected memory-width rejection, got: {stderr}"
         );
     }
 
@@ -1325,33 +1331,29 @@ function main() -> natural {
         "42",
     );
 
-    // Multi-module project where each module stays under the 1,024 specialization limit
-    // (600 + 600 = 1,200 distinct specializations total) must be rejected collectively!
-    let make_gen_module = |prefix: &str, count: usize, exported: bool| -> String {
+    // Multi-module project where each imported module stays under the 1,024 specialization limit
+    // (520 + 520 = 1,040 distinct specializations total) must fail on the project specialization cap.
+    let make_gen_module = |prefix: &str, count: usize| -> String {
         let mut s = String::new();
         for i in 0..count {
             s.push_str(&format!("type {prefix}{i} = natural where itself <= 10\n"));
         }
         s.push_str("function id<T>(x: T) -> T { return x }\n");
-        if exported {
-            s.push_str("export function run() -> natural {\n");
-        } else {
-            s.push_str("import lib\nfunction main() -> natural {\n");
-        }
-        s.push_str("    bind a to [1]\n");
+        s.push_str("export function run() -> natural {\n    bind a to [1]\n");
         for i in 0..count {
             s.push_str(&format!("    bind v{i}: {prefix}{i} to id(1)\n"));
         }
-        if exported {
-            s.push_str("    return a[0]\n}\n");
-        } else {
-            s.push_str("    return lib.run() + a[0]\n}\n");
-        }
+        s.push_str("    return a[0]\n}\n");
         s
     };
     let dir = temp_dir("proj-spec-budget");
-    fs::write(dir.join("lib.mai"), make_gen_module("L", 600, true)).unwrap();
-    fs::write(dir.join("main.mai"), make_gen_module("M", 600, false)).unwrap();
+    fs::write(dir.join("lib1.mai"), make_gen_module("L", 520)).unwrap();
+    fs::write(dir.join("lib2.mai"), make_gen_module("M", 520)).unwrap();
+    fs::write(
+        dir.join("main.mai"),
+        "import lib1\nimport lib2\nfunction main() -> natural { return lib1.run() + lib2.run() }\n",
+    )
+    .unwrap();
     let res = Command::new(forge_bin())
         .args(["--json", "check"])
         .arg(dir.join("main.mai"))
@@ -1359,12 +1361,244 @@ function main() -> natural {
         .unwrap();
     assert!(
         !res.status.success(),
-        "collective 1,200 generic specializations across two modules must fail project budget"
+        "collective 1,040 generic specializations across two modules must fail project budget"
     );
     let stderr = String::from_utf8_lossy(&res.stderr);
     assert!(
-        stderr.contains("F1502") || stderr.contains("budget") || stderr.contains("capacity"),
-        "expected F1502 capacity rejection, got: {stderr}"
+        stderr.contains("F1502") && stderr.contains("specialization"),
+        "expected F1502 specialization budget rejection, got: {stderr}"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_arrays_partial_binding_isolation_during_construction() {
+    // Positive control: fresh aggregate binding whose later element executes arithmetic
+    // and function calls after earlier elements have been physically written.
+    let source = r#"
+type U16Val = natural where itself <= 1000
+
+function helper(v: U16Val) -> natural {
+    return v + 5
+}
+
+function main() -> natural {
+    bind x: U16Val to 100
+    bind y: U16Val to 200
+    bind arr: Array<natural, 3> to [x, (x + 1) + (y + 2), helper(y)]
+    return arr[0] + arr[1] + arr[2]
+}
+"#;
+    let (base_img, _) = build_run_and_verify("partial-bind-iso", source, "608");
+    let (leaf, _, proof_start, base) = locate_parts(&base_img);
+
+    // Negative mutation: inside `main` (function 0), locate the first U16 element store
+    // of `arr[0]` (`66 89 44 24 disp8`), then find the first 64-bit arithmetic temp store
+    // (`48 89 44 24 disp8`) during `arr[1]`'s `(x + 1) + (y + 2)` and redirect that temp
+    // store (and its reload) to clobber `arr[0]`'s stack offset while `arr` is still
+    // partially initialized.
+    let proof = &base_img[proof_start..base];
+    let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let layouts: Vec<serde_json::Value> =
+        serde_json::from_slice(&proof[68..68 + layout_len]).unwrap();
+    let main_off = layouts[0]["offset"].as_u64().unwrap() as usize;
+    let main_size = layouts[0]["size"].as_u64().unwrap() as usize;
+
+    let mut img = base_img.clone();
+    let code = &mut img[leaf + main_off..leaf + main_off + main_size];
+    // Find U16 stores (`MOV [RSP + disp], AX`): store 0 = `x`, store 1 = `y`, store 2 = `arr[0]`.
+    // Handle both disp=0 (`66 89 04 24`, System V AMD64) and disp8 (`66 89 44 24 disp8`).
+    let mut u16_stores: Vec<(usize, usize, u8)> = Vec::new();
+    let mut i = 0;
+    while i + 4 <= code.len() {
+        if code[i..i + 4] == [0x66, 0x89, 0x04, 0x24] {
+            u16_stores.push((i, 4, 0));
+            i += 4;
+        } else if i + 5 <= code.len() && code[i..i + 4] == [0x66, 0x89, 0x44, 0x24] {
+            u16_stores.push((i, 5, code[i + 4]));
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    assert!(
+        u16_stores.len() >= 3,
+        "expected U16 stores for x, y, and arr[0]"
+    );
+    let (arr0_pos, arr0_len, arr0_disp) = u16_stores[2];
+    // Find the first 64-bit temp store after `arr[0]`'s store.
+    let (rel_tmp, tmp_disp) = code[arr0_pos + arr0_len..]
+        .windows(5)
+        .enumerate()
+        .find_map(|(j, w)| (w[0..4] == [0x48, 0x89, 0x44, 0x24]).then_some((j, w[4])))
+        .expect("expected 64-bit arithmetic temp store while initializing arr[1]");
+    let tmp_pos = arr0_pos + arr0_len + rel_tmp;
+    assert_ne!(tmp_disp, arr0_disp);
+    code[tmp_pos + 4] = arr0_disp;
+    let reload_rel = code[tmp_pos + 5..]
+        .windows(5)
+        .position(|w| w == [0x48, 0x8b, 0x44, 0x24, tmp_disp])
+        .expect("expected reload of 64-bit arithmetic temp");
+    code[tmp_pos + 5 + reload_rel + 4] = arr0_disp;
+    resign_inscription(&mut img);
+
+    let out = verify_bytes(&img);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("overlapping live temporary"),
+        "expected partial-binding live temporary isolation rejection, got: {stderr}"
+    );
+}
+
+#[test]
+fn native_arrays_entry_rooted_reachability_and_multi_level_imports() {
+    // Positive: diamond shared dependency + multi-level canonical discovery.
+    build_multi_module(
+        "diamond-imports",
+        &[
+            (
+                "shared.mai",
+                "type Byte = natural where itself <= 255\nexport function base() -> Array<Byte, 2> { return [3, 4] }\n",
+            ),
+            (
+                "left.mai",
+                "import shared\nexport function get_left() -> natural { bind a to shared.base() return a[0] }\n",
+            ),
+            (
+                "right.mai",
+                "import shared\nexport function get_right() -> natural { bind a to shared.base() return a[1] }\n",
+            ),
+            (
+                "main.mai",
+                "import left\nimport right\nfunction main() -> natural { return left.get_left() + right.get_right() }\n",
+            ),
+        ],
+        "main.mai",
+        "7",
+    );
+
+    // Negative: disconnected self-referencing module & disconnected 2-module cycle.
+    // Both have valid canonical offsets, valid public_spelling, valid imports, and valid
+    // `names` metadata so ONLY entry-rooted reachability fails.
+    let (base_img, _) = build_run_and_verify(
+        "reach-base",
+        "function main() -> natural { bind a to [1, 2] return a[0] + a[1] }",
+        "3",
+    );
+    let (_, _, proof_start, base) = locate_parts(&base_img);
+    let proof = &base_img[proof_start..base];
+    let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let subject = &proof[68 + layout_len..];
+    let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+    let prog_bytes = &subject[6 + ev_len..];
+    let ev_str = String::from_utf8(subject[6..6 + ev_len].to_vec()).unwrap();
+    let ev_val: serde_json::Value = serde_json::from_str(&ev_str).unwrap();
+    let m0_len = ev_val["modules"][0]["source"].as_str().unwrap().len();
+
+    let rebuild_ev_str = |mutated_ev_json: String| -> Vec<u8> {
+        let ev_b = mutated_ev_json.into_bytes();
+        let mut new_subj = Vec::with_capacity(6 + ev_b.len() + prog_bytes.len());
+        new_subj.extend_from_slice(b"A1");
+        new_subj.extend_from_slice(&(ev_b.len() as u32).to_le_bytes());
+        new_subj.extend_from_slice(&ev_b);
+        new_subj.extend_from_slice(prog_bytes);
+        rebuild_with_mutated_proof(&base_img, None, Some(new_subj))
+    };
+
+    // Disconnected self-referencing module (module 1 imports itself).
+    {
+        let ghost_src = "import ghost function g() -> natural { return 0 }";
+        let extra = format!(
+            ",{{\"names\":[\"ghost\"],\"start\":{},\"source\":\"{ghost_src}\",\"imports\":{{\"ghost\":1}}}}]}}",
+            m0_len + 1
+        );
+        let mutated = ev_str.replacen("]}", &extra, 1);
+        let out = verify_bytes(&rebuild_ev_str(mutated));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unreachable module"),
+            "expected unreachable module rejection for self-loop, got: {stderr}"
+        );
+    }
+
+    // Disconnected 2-module component (module 1 <-> module 2).
+    {
+        let m1_src = "import m2 function f1() -> natural { return 0 }";
+        let m2_src = "import m1 function f2() -> natural { return 0 }";
+        let m1_start = m0_len + 1;
+        let m2_start = m1_start + m1_src.len() + 1;
+        let extra = format!(
+            ",{{\"names\":[\"m1\"],\"start\":{m1_start},\"source\":\"{m1_src}\",\"imports\":{{\"m2\":2}}}},{{\"names\":[\"m2\"],\"start\":{m2_start},\"source\":\"{m2_src}\",\"imports\":{{\"m1\":1}}}}]}}"
+        );
+        let mutated = ev_str.replacen("]}", &extra, 1);
+        let out = verify_bytes(&rebuild_ev_str(mutated));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unreachable module"),
+            "expected unreachable module rejection for disconnected cycle, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn native_arrays_either_active_payload_representations_and_unconstructed_variants() {
+    // Active unrefined payloads requiring U16, U32, U64, and signed I16,
+    // variant replacement after init, branch-dependent variants, snapshots,
+    // and a genuinely unconstructed alternative (`Unused`).
+    let source = r#"
+either Value {
+    Small { v: natural }
+    Wide { w: natural }
+    Signed { s: integer }
+    Unused { z: natural }
+}
+
+function main() -> integer {
+    start cur at Value.Small { v: 1000 }
+    bind snap to cur
+    set cur to Value.Wide { w: 5000000000 }
+    start branch_val at Value.Wide { w: 100000 }
+    if 1 > 2 {
+        set branch_val to Value.Wide { w: 200000 }
+    } else {
+        set branch_val to Value.Signed { s: -500 }
+    }
+    bind neg to Value.Signed { s: -500 }
+    bind items to [snap, cur, branch_val, neg]
+    if snap == Value.Small {
+        if cur == Value.Wide {
+            if neg == Value.Signed {
+                if items.length == 4 {
+                    return neg.s + 1000
+                }
+            }
+        }
+    }
+    return 0
+}
+"#;
+    let (base_img, _) = build_run_and_verify("either-unrefined-reps", source, "500");
+    let (_, _, proof_start, base) = locate_parts(&base_img);
+
+    // Negative: weaken claimed IntRep of active unrefined Either payload (`"U16"` -> `"U8"`)
+    // in the A1 program with recomputed digests; Council must independently reject!
+    let proof = &base_img[proof_start..base];
+    let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let subject = &proof[68 + layout_len..];
+    let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+    let prog_str = String::from_utf8(subject[6 + ev_len..].to_vec()).unwrap();
+    assert!(prog_str.contains("\"U16\""));
+    let mut mutated_subj = subject[..6 + ev_len].to_vec();
+    mutated_subj.extend_from_slice(prog_str.replacen("\"U16\"", "\"U8\"", 1).as_bytes());
+    let img = rebuild_with_mutated_proof(&base_img, None, Some(mutated_subj));
+    let out = verify_bytes(&img);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("representation") || stderr.contains("disagrees"),
+        "expected independent Either payload representation rejection, got: {stderr}"
+    );
 }

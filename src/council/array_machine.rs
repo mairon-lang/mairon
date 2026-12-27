@@ -143,6 +143,9 @@ fn replay_evidence(
     let mut next_new = 1usize;
 
     for (i, m) in evidence.modules.iter().enumerate() {
+        if !discovered_order[i] {
+            return Err("unreachable module present in array project evidence".into());
+        }
         let tokens = &token_vecs[i];
         let end = m.start + m.source.len();
         let (original, templates) =
@@ -919,26 +922,32 @@ impl<'a> FnVerifier<'a> {
                             self.slots
                                 .insert(*binding, VerifiedSlot::Scalar { offset: disp, rep });
                         }
-                    } else {
-                        let dst_off = self.verify_aggregate_init(value, ty, None, false)?;
-                        if let Some(&prev) = self.slots.get(binding) {
-                            match prev {
-                                VerifiedSlot::LocalRegion { offset, size }
-                                    if offset == dst_off && size == l.size => {}
-                                _ => {
-                                    return Err("inconsistent repeated aggregate Bind region".into())
-                                }
-                            }
-                        } else {
-                            self.register_binding_range(dst_off, l.size, *binding, *writable)?;
-                            self.slots.insert(
-                                *binding,
-                                VerifiedSlot::LocalRegion {
-                                    offset: dst_off,
-                                    size: l.size,
-                                },
-                            );
+                    } else if let Some(&prev) = self.slots.get(binding) {
+                        let VerifiedSlot::LocalRegion { offset, size } = prev else {
+                            return Err("inconsistent repeated aggregate Bind region".into());
+                        };
+                        if size != l.size {
+                            return Err("inconsistent repeated aggregate Bind region".into());
                         }
+                        let dst_off = self.verify_aggregate_init(value, ty, Some(offset), false)?;
+                        if dst_off != offset {
+                            return Err("inconsistent repeated aggregate Bind region".into());
+                        }
+                    } else {
+                        // Reserve the inferred destination in `live_temps` during construction so
+                        // intervening temporaries cannot overwrite partially initialized bytes,
+                        // then immediately promote it to a permanent binding region.
+                        let mark = self.live_temps.len();
+                        let dst_off = self.verify_aggregate_init(value, ty, None, true)?;
+                        self.release_temps_to(mark);
+                        self.register_binding_range(dst_off, l.size, *binding, *writable)?;
+                        self.slots.insert(
+                            *binding,
+                            VerifiedSlot::LocalRegion {
+                                offset: dst_off,
+                                size: l.size,
+                            },
+                        );
                     }
                 }
                 ArrayStmt::SetWhole {
@@ -1536,6 +1545,7 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
                 self.verify_path_addr_r10(owner_loc, owner_ty, steps, &idx_temps)?;
+                self.release_temps_to(idx_mark);
                 match *self.step()? {
                     Inst::MovR11R10 => {}
                     _ => return Err("expected MOV R11, R10 for aggregate ReadPath".into()),
@@ -1551,12 +1561,10 @@ impl<'a> FnVerifier<'a> {
                     if dst_off != exp {
                         return Err("aggregate ReadPath destination mismatch".into());
                     }
-                }
-                self.verify_copy_loop(layout.size)?;
-                self.release_temps_to(idx_mark);
-                if expected_dst.is_none() && is_temp {
+                } else if is_temp {
                     self.reserve_temp(dst_off, layout.size)?;
                 }
+                self.verify_copy_loop(layout.size)?;
                 Ok(dst_off)
             }
             ArrayExpr::Call { callee, args, .. } => self

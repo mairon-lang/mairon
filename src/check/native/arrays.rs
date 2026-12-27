@@ -13,7 +13,7 @@ use crate::{
     council::{interval::domain, semantic::numeric::Coverage},
     Diagnostic,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Maximum aligned stack frame size supported by single-guard-page probing.
 pub const MAX_FRAME_BYTES: u32 = 4088;
@@ -562,18 +562,23 @@ pub fn decode_a1_subject(
 
 type LeafKey = (usize, Vec<usize>);
 
+type VariantKey = (usize, Vec<usize>, usize);
+
 struct Lowerer<'a, 'r> {
     typed: &'r TypedProject<'a>,
     coverage: &'r Coverage,
     /// Combined verified bounds for every unrefined numeric leaf of each owner
     /// (binding declaration offset or function declaration offset for return values).
-    leaf_bounds: HashMap<LeafKey, Bounds>,
+    leaf_bounds: BTreeMap<LeafKey, Bounds>,
+    /// Either alternatives `(owner, path_to_either, variant_index)` proved constructed
+    /// directly or reachable through copy/call/return/path edges.
+    constructed_variants: BTreeSet<VariantKey>,
     /// Copy edges `(dst_owner, dst_prefix, src_owner, src_prefix)` for fixed-point
-    /// bound propagation across copies, snapshots, and aggregate returns.
+    /// bound and active-variant propagation across copies, snapshots, and returns.
     copy_edges: Vec<(usize, Vec<usize>, usize, Vec<usize>)>,
 }
 
-fn join_opt_bounds(map: &mut HashMap<LeafKey, Bounds>, key: LeafKey, b: Bounds) {
+fn join_opt_bounds(map: &mut BTreeMap<LeafKey, Bounds>, key: LeafKey, b: Bounds) {
     map.entry(key)
         .and_modify(|old| {
             old.lo = old.lo.min(b.lo);
@@ -616,10 +621,11 @@ impl<'a, 'r> Lowerer<'a, 'r> {
             self.collect_body(&f.body, fn_id);
         }
 
-        // Index copy edges by source owner and run a budgeted worklist fixed point.
+        // Index copy edges by source owner in deterministic order and run a budgeted
+        // worklist fixed point for both numerical bounds and constructed Either variants.
         // Termination with an empty queue proves convergence; budget exhaustion fails closed.
         type CopyTarget = (usize, Vec<usize>, Vec<usize>);
-        let mut by_src: HashMap<usize, Vec<CopyTarget>> = HashMap::new();
+        let mut by_src: BTreeMap<usize, Vec<CopyTarget>> = BTreeMap::new();
         for (dst_owner, dst_prefix, src_owner, src_prefix) in &self.copy_edges {
             by_src.entry(*src_owner).or_default().push((
                 *dst_owner,
@@ -628,13 +634,28 @@ impl<'a, 'r> Lowerer<'a, 'r> {
             ));
         }
         let mut queue: VecDeque<LeafKey> = VecDeque::new();
-        let mut in_queue: HashSet<LeafKey> = HashSet::new();
+        let mut in_queue: BTreeSet<LeafKey> = BTreeSet::new();
         for key in self.leaf_bounds.keys() {
             if in_queue.insert(key.clone()) {
                 queue.push_back(key.clone());
             }
         }
         let mut work = crate::budget::GENERIC_WORK;
+        let charge = |work: &mut usize| -> Result<(), Diagnostic> {
+            *work = work.checked_sub(1).ok_or_else(|| {
+                Diagnostic(
+                    0,
+                    1,
+                    crate::Message {
+                        code: "F1502",
+                        category: "resource-limit",
+                        details: None,
+                        text: "native representation bound propagation budget exhausted".into(),
+                    },
+                )
+            })?;
+            Ok(())
+        };
         while let Some(key) = queue.pop_front() {
             in_queue.remove(&key);
             let b = self.leaf_bounds[&key];
@@ -643,18 +664,7 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                 continue;
             };
             for (dst_owner, dst_prefix, src_prefix) in edges {
-                work = work.checked_sub(1).ok_or_else(|| {
-                    Diagnostic(
-                        0,
-                        1,
-                        crate::Message {
-                            code: "F1502",
-                            category: "resource-limit",
-                            details: None,
-                            text: "native representation bound propagation budget exhausted".into(),
-                        },
-                    )
-                })?;
+                charge(&mut work)?;
                 if src_path.starts_with(src_prefix) {
                     let mut new_path = dst_prefix.clone();
                     new_path.extend_from_slice(&src_path[src_prefix.len()..]);
@@ -677,6 +687,38 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                         && in_queue.insert(dst_key.clone())
                     {
                         queue.push_back(dst_key);
+                    }
+                }
+            }
+        }
+
+        // Propagate constructed Either alternatives through the same copy graph.
+        let mut vqueue: VecDeque<VariantKey> = self.constructed_variants.iter().cloned().collect();
+        while let Some(vkey) = vqueue.pop_front() {
+            let (src_owner, ref src_path, variant_idx) = vkey;
+            let Some(edges) = by_src.get(&src_owner) else {
+                continue;
+            };
+            for (dst_owner, dst_prefix, src_prefix) in edges {
+                charge(&mut work)?;
+                if src_path.starts_with(src_prefix) {
+                    let mut new_path = dst_prefix.clone();
+                    new_path.extend_from_slice(&src_path[src_prefix.len()..]);
+                    if new_path.len() > MAX_LAYOUT_DEPTH {
+                        return Err(Diagnostic(
+                            0,
+                            1,
+                            crate::Message {
+                                code: "F1502",
+                                category: "resource-limit",
+                                details: None,
+                                text: "native representation path depth exceeds limit".into(),
+                            },
+                        ));
+                    }
+                    let dst_vkey = (*dst_owner, new_path, variant_idx);
+                    if self.constructed_variants.insert(dst_vkey.clone()) {
+                        vqueue.push_back(dst_vkey);
                     }
                 }
             }
@@ -811,7 +853,13 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                 );
             }
             TermKind::Record(op) => match op.as_ref() {
-                Operation::Build { fields, .. } => {
+                Operation::Build {
+                    variant, fields, ..
+                } => {
+                    if let Some(vi) = variant {
+                        self.constructed_variants
+                            .insert((owner, prefix.to_vec(), *vi));
+                    }
                     for (_, fdecl, val) in fields {
                         let mut child = prefix.to_vec();
                         child.push(fdecl.offset);
@@ -933,13 +981,21 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                 } else {
                     let mut variants = Vec::with_capacity(d.variants.len());
                     for (v_idx, (_, vfields)) in d.variants.iter().enumerate() {
+                        // An Either alternative's unrefined leaves are physically absent only
+                        // when the enclosing array is empty or this alternative is proved never
+                        // constructed for `owner` (across all direct builds, copies, and returns).
+                        let variant_absent = physically_absent
+                            || owner.is_some_and(|o| {
+                                !self
+                                    .constructed_variants
+                                    .contains(&(o, prefix.clone(), v_idx))
+                            });
                         let mut fields = Vec::with_capacity(vfields.len());
                         for &(f, _) in vfields {
                             let fty = self.typed.records.fields[&f.offset];
                             prefix.push(f.offset);
-                            // An Either alternative that is never constructed for this owner
-                            // has no observable payload; Council enforces active-variant gating.
-                            let resolved = self.resolve_type(fty, owner, prefix, f, true)?;
+                            let resolved =
+                                self.resolve_type(fty, owner, prefix, f, variant_absent)?;
                             prefix.pop();
                             fields.push((f.offset, resolved));
                         }
@@ -1862,7 +1918,8 @@ pub(crate) fn lower(
     let mut lowerer = Lowerer {
         typed,
         coverage,
-        leaf_bounds: HashMap::new(),
+        leaf_bounds: BTreeMap::new(),
+        constructed_variants: BTreeSet::new(),
         copy_edges: Vec::new(),
     };
     lowerer.collect_all()?;

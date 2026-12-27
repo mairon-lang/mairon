@@ -357,3 +357,54 @@ Lemma call_chain_accounting : forall own_bytes child_bytes child_frames max_byte
 Proof.
   intros. lia.
 Qed.
+
+(* During aggregate construction in [dst, dst + total), any temporary disjoint from
+   the enclosing destination preserves every previously initialized prefix byte. *)
+Lemma construction_prefix_preserved :
+  forall m dst total prefix_len tmp tlen bs,
+    0 <= prefix_len <= total ->
+    disjoint_range tmp tlen dst total ->
+    Z.of_nat (length bs) <= tlen ->
+    region_equal (write_bytes m tmp bs) m dst prefix_len /\
+    (region_initialized m dst prefix_len ->
+     region_initialized (write_bytes m tmp bs) dst prefix_len).
+Proof.
+  intros m dst total prefix_len tmp tlen bs Hpref Hdisj Hlen. split.
+  - intros off Hoff. apply write_bytes_outside. destruct Hdisj; lia.
+  - intros Hinit. apply write_bytes_preserves_init; exact Hinit.
+Qed.
+
+(* A nested child region contained within a parent under construction is disjoint
+   from every temporary disjoint from the parent. *)
+Lemma nested_child_disjoint_from_temps :
+  forall dst total child_off child_len tmp tlen,
+    0 <= child_off -> 0 <= child_len ->
+    child_off + child_len <= total ->
+    disjoint_range tmp tlen dst total ->
+    disjoint_range tmp tlen (dst + child_off) child_len.
+Proof.
+  intros dst total child_off child_len tmp tlen Hco Hcl Hcont Hdisj.
+  unfold disjoint_range in *. destruct Hdisj; lia.
+Qed.
+
+(* Composition of maximum cumulative stack bytes and maximum call-chain depth
+   across a list of callees. *)
+Fixpoint max_callees (cs : list (Z * nat)) : Z * nat :=
+  match cs with
+  | [] => (0, 0%nat)
+  | (b, d) :: rest =>
+      let '(rb, rd) := max_callees rest in
+      (Z.max (b + 8) rb, Nat.max d rd)
+  end.
+
+Lemma max_callees_bounds_all : forall cs b d,
+  In (b, d) cs ->
+  b + 8 <= fst (max_callees cs) /\ (d <= snd (max_callees cs))%nat.
+Proof.
+  induction cs as [|[b0 d0] rest IH]; intros b d Hin; simpl in *.
+  - contradiction.
+  - destruct (max_callees rest) as [rb rd] eqn:E. simpl in *.
+    destruct Hin as [Heq | Hin].
+    + inversion Heq; subst. split; [apply Z.le_max_l | apply Nat.le_max_l].
+    + destruct (IH b d Hin) as [Hb Hd]. split; lia.
+Qed.

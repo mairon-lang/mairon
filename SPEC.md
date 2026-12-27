@@ -67,7 +67,7 @@ Use `bind name to expression` for an immutable local and `start name at expressi
 
 `set name to expression` is a statement that evaluates the right-hand expression in the preceding state and then replaces an available mutable local. Each replacement establishes a new logical version. A binding initialized from another public scalar captures its current value. Copies of the same version share applicable guard facts, and a guard continues to describe the version it tested after reassignment. Each branch owns its current versions and path facts. A continuation uses the joined versions of outer mutable bindings. Inferred function return bounds cover the values returned along the applicable branches for the full input contract.
 
-Forge supports direct assignment of public whole numbers and Booleans, and array assignment in the source-only subset below. Parameters and immutable locals cannot be reassigned. Resource bindings retain their ownership and loan rules, including lending an owned resource from a `start` binding. Resource replacement, mutation through loans, protected or decimal assignment, implicit mutation, compound or chained assignment and uninitialized locals are outside this subset.
+Forge supports direct assignment of public whole numbers and Booleans, and fixed-length array and aggregate assignment in the subset below. Parameters and immutable locals cannot be reassigned. Resource bindings retain their ownership and loan rules, including lending an owned resource from a `start` binding. Resource replacement, mutation through loans, protected or decimal assignment, implicit mutation, compound or chained assignment and uninitialized locals are outside this subset.
 
 ```mairon
 type Percentage = natural where itself <= 100

@@ -282,3 +282,84 @@ fn generated_permutations_preserve_distinct_ordered_applications() {
         }
     }
 }
+
+#[test]
+fn project_wide_array_specialization_boundary_and_deduplication() {
+    let make_mod = |prefix: &str, count: usize, dup_first: bool| -> String {
+        let mut s = String::new();
+        for i in 0..count {
+            s.push_str(&format!("type {prefix}{i}=natural where itself<=10\n"));
+        }
+        s.push_str("function id<T>(x:T)->T{return x}\nfunction main()->natural{\n");
+        for i in 0..count {
+            s.push_str(&format!("bind v{i}:{prefix}{i} to id(1)\n"));
+        }
+        if dup_first && count > 0 {
+            // Repeated canonical request must reuse the existing specialization slot.
+            s.push_str(&format!("bind dup:{prefix}0 to id(1)\n"));
+        }
+        s.push_str("bind a to [1]\nreturn a[0]\n}\n");
+        s
+    };
+
+    let run_two_modules = |c1: usize,
+                           c2: usize,
+                           dup: bool|
+     -> std::result::Result<usize, crate::Diagnostic> {
+        let s1 = make_mod("A", c1, dup);
+        let s2 = make_mod("B", c2, dup);
+        let t1 = lexer::lex(&s1)?;
+        let mut t2 = lexer::lex(&s2)?;
+        let start2 = s1.len() + 1;
+        for tok in &mut t2 {
+            tok.offset += start2;
+        }
+        let (p1, tpl1) = parser::arrays::parse_templates(&t1, s1.len())?;
+        let (p2, tpl2) = parser::arrays::parse_templates(&t2, start2 + s2.len())?;
+        let mut budget = Specializations::default();
+        let mut remaining_tokens = crate::budget::TOKENS - t1.len() - t2.len();
+        let r1 =
+            array_instances_in_project(&p1, &tpl1, t1.len(), &mut remaining_tokens, &mut budget)?;
+        let r2 =
+            array_instances_in_project(&p2, &tpl2, t2.len(), &mut remaining_tokens, &mut budget)?;
+        let mut slots = crate::instance::MAX_SPECIALIZATIONS;
+        let mut fuel = crate::budget::GENERIC_WORK;
+        let mut exp_tokens = crate::budget::TOKENS;
+        let mut exp_bytes = crate::budget::SOURCE_BYTES;
+        let _ = crate::council::generic::arrays::expand_in_project(
+            &t1,
+            &p1,
+            &tpl1,
+            &r1,
+            &mut slots,
+            &mut fuel,
+            &mut exp_tokens,
+            &mut exp_bytes,
+        )?;
+        let _ = crate::council::generic::arrays::expand_in_project(
+            &t2,
+            &p2,
+            &tpl2,
+            &r2,
+            &mut slots,
+            &mut fuel,
+            &mut exp_tokens,
+            &mut exp_bytes,
+        )?;
+        Ok(slots)
+    };
+
+    // Exactly 1,024 unique specializations across two modules (512 + 512) with repeated
+    // canonical requests must succeed and leave 0 remaining specialization slots!
+    assert_eq!(run_two_modules(512, 512, true).unwrap(), 0);
+
+    // 1,025 unique specializations across two modules (512 + 513), each individually below 1,024,
+    // must fail specifically on the project-wide specialization limit.
+    let err = run_two_modules(512, 513, false).unwrap_err();
+    assert_eq!(err.2.code, "F1502");
+    assert!(
+        err.2.text.contains("specialization"),
+        "expected specialization limit diagnostic, got: {}",
+        err.2.text
+    );
+}

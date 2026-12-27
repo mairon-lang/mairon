@@ -1,5 +1,6 @@
-//! Source-only specialization. Reconstruct each body from original tokens;
-//! a request can choose type arguments, never replacement expressions.
+//! Source-level token specialization for generic array modules, shared by source
+//! checking and standalone Council replay. Reconstructs each body from original
+//! tokens; a request can choose type arguments, never replacement expressions.
 use crate::{
     instance::{ArrayArgument, ArrayInstance, ConcreteType},
     lexer::Token,
