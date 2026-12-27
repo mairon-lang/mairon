@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -896,14 +896,16 @@ function main() -> integer {
     {
         let mut img = base_img.clone();
         let code = &mut img[leaf..leaf + leaf_size];
-        if let Some(pos) = code.windows(4).position(|w| w == [0x66, 0x41, 0x89, 0x02]) {
-            code[pos..pos + 4].copy_from_slice(&[0x41, 0x89, 0x02, 0x90]);
-            resign_inscription(&mut img);
-            assert!(
-                !verify_bytes(&img).status.success(),
-                "mutated memory access width must be rejected"
-            );
-        }
+        let pos = code
+            .windows(4)
+            .position(|w| w == [0x66, 0x41, 0x89, 0x02])
+            .expect("StoreR10(U16) must exist in base image");
+        code[pos..pos + 4].copy_from_slice(&[0x41, 0x89, 0x02, 0x90]);
+        resign_inscription(&mut img);
+        assert!(
+            !verify_bytes(&img).status.success(),
+            "mutated memory access width must be rejected"
+        );
     }
 
     // Mutate loop backedge JMP target.
@@ -999,4 +1001,370 @@ function main() -> natural { return 0 }
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn _unused(_p: &Path) {}
+#[test]
+fn native_arrays_whole_replacement_preserves_preceding_state() {
+    // Swapping two elements through whole-array replacement must produce [20, 10].
+    build_run_and_verify(
+        "swap-whole",
+        r#"
+type Byte = natural where itself <= 255
+
+function main() -> natural {
+    start a: Array<Byte, 2> at [10, 20]
+    bind snap to a
+    set a to [a[1], a[0]]
+    return a[0] * 100 + a[1] + snap[0]
+}
+"#,
+        "2020",
+    );
+
+    // Reversing four elements, swapping nested rows, bundle field swap, calls,
+    // retained snapshots, and repeated whole-array replacement inside a loop.
+    build_run_and_verify(
+        "reverse-nested-loop-whole",
+        r#"
+type Byte = natural where itself <= 200
+
+bundle Pair {
+    left: Byte
+    right: Byte
+}
+
+function bump(x: Byte) -> natural {
+    return x + 1
+}
+
+function main() -> natural {
+    start a: Array<Byte, 4> at [1, 2, 3, 4]
+    bind before_rev to a
+    set a to [a[3], a[2], a[1], a[0]]
+
+    start m: Array<Array<Byte, 2>, 2> at [[10, 20], [30, 40]]
+    set m to [m[1], m[0]]
+
+    start p at Pair { left: 5 right: 9 }
+    set p to Pair { left: p.right right: p.left }
+
+    start ring: Array<Byte, 2> at [7, 13]
+    start i at 0
+    while i < 3 {
+        set ring to [ring[1], ring[0]]
+        set i to i + 1
+    }
+
+    // a = [4, 3, 2, 1], before_rev = [1, 2, 3, 4]
+    // m = [[30, 40], [10, 20]]
+    // p = { left: 9, right: 5 }
+    // ring after 3 swaps = [13, 7]
+    // bump(a[0]) = 5
+    return a[0] + before_rev[0] + m[0][1] + m[1][0] + p.left + ring[0] + bump(a[0])
+}
+"#,
+        "82",
+    );
+}
+
+#[test]
+fn native_arrays_temporary_isolation_and_independent_correspondence_rejections() {
+    // Program with two simultaneously live scalar temps (binary left operand + nested read)
+    // and an unrefined >8-bit array leaf + signed comparison.
+    let source = r#"
+type U16Val = natural where itself <= 1000
+type I16Val = integer where itself >= -500 && itself <= 500
+
+function sum_pair(x: U16Val, y: U16Val) -> natural {
+    return (x + 1) + (y + 2)
+}
+
+function main() -> integer {
+    bind a: Array<U16Val, 2> to [400, 500]
+    bind s: Array<I16Val, 2> to [-300, 200]
+    bind v to sum_pair(a[0], a[1])
+    if s[0] < s[1] {
+        return s[0] + 1000
+    }
+    return 0
+}
+"#;
+    let (base_img, _) = build_run_and_verify("temp-and-corr-base", source, "700");
+    let (leaf, _, proof_start, base) = locate_parts(&base_img);
+
+    // Overlapping live temporary mutation: locate the two distinct 64-bit operand temp
+    // stores inside `sum_pair` (function 1, which has no calls) for `(x + 1) + (y + 2)`
+    // and redirect the inner store+reload to clobber the outer live temp's stack offset.
+    {
+        let mut img = base_img.clone();
+        let proof = &base_img[proof_start..base];
+        let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+        let layouts: Vec<serde_json::Value> =
+            serde_json::from_slice(&proof[68..68 + layout_len]).unwrap();
+        let fn1_off = layouts[1]["offset"].as_u64().unwrap() as usize;
+        let fn1_size = layouts[1]["size"].as_u64().unwrap() as usize;
+        let code = &mut img[leaf + fn1_off..leaf + fn1_off + fn1_size];
+        let stores: Vec<(usize, u8)> = code
+            .windows(5)
+            .enumerate()
+            .filter_map(|(i, w)| (w[0..4] == [0x48, 0x89, 0x44, 0x24]).then_some((i, w[4])))
+            .collect();
+        // In `(x + 1) + (y + 2)`: store[0] is `(x)` for `x + 1`, store[1] is `(x + 1)` (outer),
+        // store[2] is `(y)` for `y + 2` (inner, while store[1] is simultaneously live!).
+        assert!(
+            stores.len() >= 3,
+            "expected at least 3 64-bit operand temp stores in sum_pair"
+        );
+        let outer_disp = stores[1].1;
+        let inner_store_pos = stores[2].0;
+        let inner_disp = stores[2].1;
+        assert_ne!(outer_disp, inner_disp);
+        code[inner_store_pos + 4] = outer_disp;
+        let reload_rel = code[inner_store_pos + 5..]
+            .windows(5)
+            .position(|w| w == [0x48, 0x8b, 0x44, 0x24, inner_disp])
+            .expect("inner operand temp reload must exist");
+        code[inner_store_pos + 5 + reload_rel + 4] = outer_disp;
+        resign_inscription(&mut img);
+        let out = verify_bytes(&img);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("overlapping live temporary"),
+            "expected live temporary isolation rejection, got: {stderr}"
+        );
+    }
+
+    // 2. Independent correspondence rejection: weaken claimed IntRep U16 -> U8 in A1 program
+    //    (serialized JSON and digests remain valid, but representation is insufficient for U16Val).
+    {
+        let proof = &base_img[proof_start..base];
+        let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+        let subject = &proof[68 + layout_len..];
+        let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+        let prog_str = String::from_utf8(subject[6 + ev_len..].to_vec()).unwrap();
+        assert!(prog_str.contains("\"U16\""));
+        let mut mutated_subj = subject[..6 + ev_len].to_vec();
+        mutated_subj.extend_from_slice(prog_str.replacen("\"U16\"", "\"U8\"", 1).as_bytes());
+        let img = rebuild_with_mutated_proof(&base_img, None, Some(mutated_subj));
+        let out = verify_bytes(&img);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("representation") || stderr.contains("disagrees"),
+            "expected independent representation rejection, got: {stderr}"
+        );
+    }
+
+    // 3. Independent correspondence rejection: flip signed comparison flag in A1 program.
+    {
+        let proof = &base_img[proof_start..base];
+        let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+        let subject = &proof[68 + layout_len..];
+        let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+        let prog_str = String::from_utf8(subject[6 + ev_len..].to_vec()).unwrap();
+        assert!(prog_str.contains("\"signed\":true"));
+        let mut mutated_subj = subject[..6 + ev_len].to_vec();
+        mutated_subj.extend_from_slice(
+            prog_str
+                .replacen("\"signed\":true", "\"signed\":false", 1)
+                .as_bytes(),
+        );
+        let img = rebuild_with_mutated_proof(&base_img, None, Some(mutated_subj));
+        let out = verify_bytes(&img);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("signedness"),
+            "expected independent comparison signedness rejection, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn native_arrays_long_copy_chain_and_bidirectional_widening() {
+    // 80-step copy chain exceeds the historical 64-iteration cap with a 16-bit value (1000).
+    let mut chain = String::from("function main() -> natural {\n    bind b0 to [1000, 2000]\n");
+    for i in 1..=80 {
+        chain.push_str(&format!("    bind b{i} to b{}\n", i - 1));
+    }
+    chain.push_str("    return b80[0] + b80[1]\n}\n");
+    build_run_and_verify("copy-chain-80", &chain, "3000");
+
+    // Bidirectional widening: narrow array [10, 20] copied into wide array [100000, 200000]
+    // and vice versa must unify layouts cleanly across U8/U16/U32 boundaries.
+    build_run_and_verify(
+        "bidir-widen",
+        r#"
+function main() -> natural {
+    start narrow at [10, 20]
+    start wide at [100000, 200000]
+    set wide to narrow
+    set narrow to [50000, 60000]
+    return wide[0] + wide[1] + narrow[0]
+}
+"#,
+        "50030",
+    );
+}
+
+#[test]
+fn native_arrays_evidence_validation_and_comments_whitespace() {
+    // Multi-module project with line comments, block comments, tabs, and blank lines.
+    build_multi_module(
+        "comments-and-ws",
+        &[
+            (
+                "lib.mai",
+                "// leading comment\n\ttype Byte = natural where itself <= 255\n/* block\n   comment */\nexport function first(xs: Array<Byte, 2>) -> Byte {\n\treturn xs[0] // trailing\n}\n",
+            ),
+            (
+                "main.mai",
+                "/* entry */ import lib\n\nfunction main() -> natural {\n\tbind xs: Array<natural, 2> to [12, 34]\n\treturn lib.first([7, 8]) + xs[1]\n}\n",
+            ),
+        ],
+        "main.mai",
+        "41",
+    );
+
+    // Negative evidence mutations on a valid artifact (with recomputed digests).
+    let (base_img, _) = build_run_and_verify(
+        "ev-mut-base",
+        "function main() -> natural { bind a to [1, 2] return a[0] + a[1] }",
+        "3",
+    );
+    let (_, _, proof_start, base) = locate_parts(&base_img);
+    let proof = &base_img[proof_start..base];
+    let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let subject = &proof[68 + layout_len..];
+    let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+    let prog_bytes = &subject[6 + ev_len..];
+    let ev_str = String::from_utf8(subject[6..6 + ev_len].to_vec()).unwrap();
+
+    let rebuild_ev_str = |mutated_ev_json: String| -> Vec<u8> {
+        let ev_b = mutated_ev_json.into_bytes();
+        let mut new_subj = Vec::with_capacity(6 + ev_b.len() + prog_bytes.len());
+        new_subj.extend_from_slice(b"A1");
+        new_subj.extend_from_slice(&(ev_b.len() as u32).to_le_bytes());
+        new_subj.extend_from_slice(&ev_b);
+        new_subj.extend_from_slice(prog_bytes);
+        rebuild_with_mutated_proof(&base_img, None, Some(new_subj))
+    };
+
+    // Non-canonical source spelling (embedded comment in public_spelling).
+    {
+        let mutated = ev_str.replacen("\"source\":\"", "\"source\":\"/*c*/", 1);
+        let out = verify_bytes(&rebuild_ev_str(mutated));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("canonical public spelling"),
+            "expected canonical public spelling error, got: {stderr}"
+        );
+    }
+
+    // Forged module `names` metadata on entry module.
+    {
+        let mutated = ev_str.replacen("\"names\":[]", "\"names\":[\"forged\"]", 1);
+        let out = verify_bytes(&rebuild_ev_str(mutated));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("module names disagree"),
+            "expected module names error, got: {stderr}"
+        );
+    }
+
+    // Non-canonical entry start offset.
+    {
+        let mutated = ev_str.replacen("\"start\":0", "\"start\":4", 1);
+        let out = verify_bytes(&rebuild_ev_str(mutated));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("non-canonical array module source offset"),
+            "expected offset error, got: {stderr}"
+        );
+    }
+
+    // Unreachable extra module in embedded project evidence.
+    {
+        let ev_val: serde_json::Value = serde_json::from_str(&ev_str).unwrap();
+        let m0_len = ev_val["modules"][0]["source"].as_str().unwrap().len();
+        let extra = format!(
+            ",{{\"names\":[],\"start\":{},\"source\":\"function extra() -> natural {{ return 0 }}\",\"imports\":{{}}}}]}}",
+            m0_len + 1
+        );
+        let mutated = ev_str.replacen("]}", &extra, 1);
+        let out = verify_bytes(&rebuild_ev_str(mutated));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unreachable module"),
+            "expected unreachable module error, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn native_arrays_project_wide_generic_specialization_budget_and_zero_frame_calls() {
+    // Zero-frame calling wrapper (no locals, no params, makes a 0-arg CALL) must
+    // preserve 16-byte ABI stack alignment on both Windows x64 and Linux x86-64.
+    build_run_and_verify(
+        "zero-frame-call",
+        r#"
+function leaf() -> natural {
+    bind a to [40, 2]
+    return a[0] + a[1]
+}
+function wrap() -> natural {
+    return leaf()
+}
+function main() -> natural {
+    return wrap()
+}
+"#,
+        "42",
+    );
+
+    // Multi-module project where each module stays under the 1,024 specialization limit
+    // (600 + 600 = 1,200 distinct specializations total) must be rejected collectively!
+    let make_gen_module = |prefix: &str, count: usize, exported: bool| -> String {
+        let mut s = String::new();
+        for i in 0..count {
+            s.push_str(&format!("type {prefix}{i} = natural where itself <= 10\n"));
+        }
+        s.push_str("function id<T>(x: T) -> T { return x }\n");
+        if exported {
+            s.push_str("export function run() -> natural {\n");
+        } else {
+            s.push_str("import lib\nfunction main() -> natural {\n");
+        }
+        s.push_str("    bind a to [1]\n");
+        for i in 0..count {
+            s.push_str(&format!("    bind v{i}: {prefix}{i} to id(1)\n"));
+        }
+        if exported {
+            s.push_str("    return a[0]\n}\n");
+        } else {
+            s.push_str("    return lib.run() + a[0]\n}\n");
+        }
+        s
+    };
+    let dir = temp_dir("proj-spec-budget");
+    fs::write(dir.join("lib.mai"), make_gen_module("L", 600, true)).unwrap();
+    fs::write(dir.join("main.mai"), make_gen_module("M", 600, false)).unwrap();
+    let res = Command::new(forge_bin())
+        .args(["--json", "check"])
+        .arg(dir.join("main.mai"))
+        .output()
+        .unwrap();
+    assert!(
+        !res.status.success(),
+        "collective 1,200 generic specializations across two modules must fail project budget"
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("F1502") || stderr.contains("budget") || stderr.contains("capacity"),
+        "expected F1502 capacity rejection, got: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

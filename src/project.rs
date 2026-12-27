@@ -179,6 +179,13 @@ fn process_array_project(
         token_vecs.push(tokens);
     }
 
+    let mut spec_budget = check::typed::generics::Specializations::default();
+    let mut remaining_tokens = crate::budget::TOKENS.saturating_sub(total_tokens);
+    let mut expand_slots = crate::instance::MAX_SPECIALIZATIONS;
+    let mut expand_fuel = crate::budget::GENERIC_WORK;
+    let mut expand_tokens = crate::budget::TOKENS;
+    let mut expand_bytes = crate::budget::SOURCE_BYTES;
+
     let mut expansions: Vec<Option<crate::council::generic::arrays::Expansion<'_>>> =
         Vec::with_capacity(sources.len());
     let mut raw_programs: Vec<Option<parser::Program<'_>>> = Vec::with_capacity(sources.len());
@@ -191,10 +198,25 @@ fn process_array_project(
             expansions.push(None);
             raw_programs.push(Some(original));
         } else {
-            let rows = check::typed::generics::array_instances(&original, &templates, tokens.len())
-                .map_err(|e| source.render(e))?;
-            let exp = crate::council::generic::arrays::expand(tokens, &original, &templates, &rows)
-                .map_err(|e| source.render(e))?;
+            let rows = check::typed::generics::array_instances_in_project(
+                &original,
+                &templates,
+                tokens.len(),
+                &mut remaining_tokens,
+                &mut spec_budget,
+            )
+            .map_err(|e| source.render(e))?;
+            let exp = crate::council::generic::arrays::expand_in_project(
+                tokens,
+                &original,
+                &templates,
+                &rows,
+                &mut expand_slots,
+                &mut expand_fuel,
+                &mut expand_tokens,
+                &mut expand_bytes,
+            )
+            .map_err(|e| source.render(e))?;
             expansions.push(Some(exp));
             raw_programs.push(None);
         }

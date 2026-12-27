@@ -156,8 +156,25 @@ pub(crate) fn compile(
         });
     }
 
+    let mut active = std::collections::HashSet::new();
     let mut memo = HashMap::new();
-    let total_stack = max_stack(program.entry, &frame_sizes, &call_edges, &mut memo, 0)?
+    let (entry_stack, entry_frames) = max_stack(
+        program.entry,
+        &frame_sizes,
+        &call_edges,
+        &mut active,
+        &mut memo,
+    )?;
+    if entry_frames > 64 {
+        return Err(EncodeError::Capacity("call depth exceeds 64 frames".into()));
+    }
+    for f in &program.functions {
+        let (_, frames) = max_stack(f.id, &frame_sizes, &call_edges, &mut active, &mut memo)?;
+        if frames > 64 {
+            return Err(EncodeError::Capacity("call depth exceeds 64 frames".into()));
+        }
+    }
+    let total_stack = entry_stack
         .checked_add(abi.entry_stub_stack() + 8)
         .ok_or_else(|| EncodeError::Capacity("cumulative stack consumption overflow".into()))?;
     if total_stack > MAX_CUMULATIVE_STACK {
@@ -183,36 +200,50 @@ pub(crate) fn compile(
     })
 }
 
+/// Compute `(max_cumulative_stack_bytes, max_call_chain_frames)` for `id`,
+/// counting `id` itself as 1 frame. Memoizing both values ensures a shared callee
+/// reached via a shorter path never masks a deeper call chain.
 fn max_stack(
     id: usize,
     frames: &HashMap<usize, u32>,
     edges: &HashMap<usize, Vec<usize>>,
-    memo: &mut HashMap<usize, u32>,
-    depth: usize,
-) -> Result<u32, EncodeError> {
-    if depth > 64 {
-        return Err(EncodeError::Capacity("call depth exceeds 64 frames".into()));
+    active: &mut std::collections::HashSet<usize>,
+    memo: &mut HashMap<usize, (u32, usize)>,
+) -> Result<(u32, usize), EncodeError> {
+    if !active.insert(id) {
+        return Err(EncodeError::Invalid("cyclic native call graph".into()));
     }
     if let Some(&v) = memo.get(&id) {
+        active.remove(&id);
         return Ok(v);
     }
     let own = *frames
         .get(&id)
         .ok_or_else(|| EncodeError::Invalid("missing frame size".into()))?;
-    let mut child_max = 0u32;
+    let mut child_max_bytes = 0u32;
+    let mut child_max_frames = 0usize;
     if let Some(callees) = edges.get(&id) {
         for &c in callees {
-            let sub = max_stack(c, frames, edges, memo, depth + 1)?
+            let (sub_bytes, sub_frames) = max_stack(c, frames, edges, active, memo)?;
+            let with_ret = sub_bytes
                 .checked_add(8)
                 .ok_or_else(|| EncodeError::Capacity("stack size overflow".into()))?;
-            child_max = child_max.max(sub);
+            child_max_bytes = child_max_bytes.max(with_ret);
+            child_max_frames = child_max_frames.max(sub_frames);
         }
     }
-    let total = own
-        .checked_add(child_max)
+    active.remove(&id);
+    let total_bytes = own
+        .checked_add(child_max_bytes)
         .ok_or_else(|| EncodeError::Capacity("stack size overflow".into()))?;
-    memo.insert(id, total);
-    Ok(total)
+    let total_frames = child_max_frames
+        .checked_add(1)
+        .ok_or_else(|| EncodeError::Capacity("call depth overflow".into()))?;
+    if total_frames > 64 {
+        return Err(EncodeError::Capacity("call depth exceeds 64 frames".into()));
+    }
+    memo.insert(id, (total_bytes, total_frames));
+    Ok((total_bytes, total_frames))
 }
 
 struct LoopCtx {
@@ -327,7 +358,10 @@ impl FnEncoder {
         let mut temp_max = temp_base;
         measure_block_temps(&f.body, temp_base, &mut temp_max)?;
 
-        let frame_size = align_frame_size(temp_max)?;
+        // Any function that executes CALL must allocate at least an 8-byte aligned frame
+        // so RSP is 16-byte aligned before CALL on both Microsoft x64 and System V AMD64.
+        let required_bytes = if has_call { temp_max.max(8) } else { temp_max };
+        let frame_size = align_frame_size(required_bytes)?;
         Ok(Self {
             abi,
             frame_size,
@@ -439,20 +473,62 @@ impl FnEncoder {
                     binding, ty, value, ..
                 } => {
                     let loc = self.slots[binding];
-                    // Elide self-replacement (`set a to a`).
-                    if let (
+                    match loc {
                         SlotLoc::LocalRegion {
-                            offset: dst_off, ..
-                        },
-                        ArrayExpr::Local { binding: src_b, .. },
-                    ) = (loc, value)
-                    {
-                        if src_b == binding {
-                            let _ = dst_off;
-                            continue;
+                            offset: dst_off,
+                            size,
+                        } => {
+                            if let ArrayExpr::Local { binding: src_b, .. } = value {
+                                // Elide self-replacement (`set a to a`); copying from another
+                                // binding reads a disjoint region.
+                                if src_b == binding {
+                                    continue;
+                                }
+                                self.eval_into_slot(
+                                    value,
+                                    ty,
+                                    loc,
+                                    code,
+                                    call_patches,
+                                    callees,
+                                    fn_sigs,
+                                )?;
+                            } else {
+                                // Stage non-trivial aggregate replacements into a disjoint
+                                // temporary so the entire RHS observes the preceding state of
+                                // `binding` before any destination byte is overwritten.
+                                let layout = ty.layout().map_err(EncodeError::Capacity)?;
+                                let tmp_off = self.alloc_temp(layout.size, layout.align)?;
+                                let tmp_loc = SlotLoc::LocalRegion {
+                                    offset: tmp_off,
+                                    size,
+                                };
+                                self.eval_into_slot(
+                                    value,
+                                    ty,
+                                    tmp_loc,
+                                    code,
+                                    call_patches,
+                                    callees,
+                                    fn_sigs,
+                                )?;
+                                emit_lea_r10_rsp(code, dst_off);
+                                emit_lea_r11_rsp(code, tmp_off);
+                                emit_copy_r10_r11(code, size);
+                            }
+                        }
+                        _ => {
+                            self.eval_into_slot(
+                                value,
+                                ty,
+                                loc,
+                                code,
+                                call_patches,
+                                callees,
+                                fn_sigs,
+                            )?;
                         }
                     }
-                    self.eval_into_slot(value, ty, loc, code, call_patches, callees, fn_sigs)?;
                 }
                 ArrayStmt::SetPath {
                     binding,
@@ -1398,7 +1474,14 @@ fn measure_block_temps(
     for stmt in &block.stmts {
         let mut cur = base;
         match stmt {
-            ArrayStmt::Bind { value, .. } | ArrayStmt::SetWhole { value, .. } => {
+            ArrayStmt::Bind { value, .. } => {
+                measure_expr_temps(value, &mut cur, max_end)?;
+            }
+            ArrayStmt::SetWhole { ty, value, .. } => {
+                let vl = ty.layout().map_err(EncodeError::Capacity)?;
+                if ty.is_aggregate() && vl.size > 0 && !matches!(value, ArrayExpr::Local { .. }) {
+                    alloc_aligned(&mut cur, vl.size, vl.align)?;
+                }
                 measure_expr_temps(value, &mut cur, max_end)?;
             }
             ArrayStmt::SetPath {

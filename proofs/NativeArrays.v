@@ -295,3 +295,65 @@ Proof.
       apply Hout. destruct Hdisj; lia.
     + intros H1. apply IHinit, Hinit, H1.
 Qed.
+
+(* Disjoint staging for whole-aggregate replacement preserves the destination's
+   preceding state throughout RHS evaluation, then publishes the staged bytes
+   without altering any disjoint snapshot. *)
+Lemma staged_replacement_preserves_preceding_and_publishes :
+  forall m dst tmp snap len snap_len bs,
+    0 <= len ->
+    Z.of_nat (length bs) = len ->
+    disjoint_range tmp len dst len ->
+    disjoint_range tmp len snap snap_len ->
+    disjoint_range dst len snap snap_len ->
+    let m_staged := write_bytes m tmp bs in
+    let m_final := copy_region m_staged dst tmp len in
+    region_equal m_staged m dst len /\
+    (forall off, 0 <= off < len -> m_final (dst + off) = m_staged (tmp + off)) /\
+    region_equal m_final m snap snap_len.
+Proof.
+  intros m dst tmp snap len snap_len bs Hlen Hbs Htd Hts Hds m_staged m_final.
+  repeat split.
+  - intros off Hoff. unfold m_staged.
+    apply write_bytes_outside. destruct Htd; lia.
+  - intros off Hoff. unfold m_final.
+    destruct (copy_region_exact m_staged dst tmp len Hlen) as [Hcopy _].
+    apply Hcopy; exact Hoff.
+  - intros off Hoff. unfold m_final, m_staged.
+    destruct (copy_region_exact (write_bytes m tmp bs) dst tmp len Hlen) as [_ Hout].
+    rewrite Hout by (destruct Hds; lia).
+    apply write_bytes_outside. destruct Hts; lia.
+Qed.
+
+(* Simultaneously live temporaries occupying disjoint ranges do not interfere. *)
+Lemma disjoint_live_temps_isolated : forall m t1 s1 t2 s2 bs,
+  disjoint_range t1 s1 t2 s2 ->
+  Z.of_nat (length bs) <= s1 ->
+  region_equal (write_bytes m t1 bs) m t2 s2.
+Proof.
+  intros m t1 s1 t2 s2 bs Hdisj Hlen off Hoff.
+  apply write_bytes_outside. destruct Hdisj; lia.
+Qed.
+
+(* Representation sufficiency is monotone under sub-intervals. *)
+Lemma rep_sufficient_monotone : forall c lo hi lo' hi' v,
+  c_min c <= lo' -> hi' <= c_max c ->
+  lo' <= lo -> hi <= hi' ->
+  lo <= v <= hi ->
+  c_decode c (c_encode c v) = v.
+Proof.
+  intros c lo hi lo' hi' v Hmin Hmax Hlo Hhi Hv.
+  apply codec_preserves_value. lia.
+Qed.
+
+(* Call-chain resource accounting: adding a caller frame with return address
+   preserves both the maximum frame depth and cumulative stack bound. *)
+Lemma call_chain_accounting : forall own_bytes child_bytes child_frames max_bytes max_frames,
+  0 <= own_bytes -> 0 <= child_bytes ->
+  own_bytes + (child_bytes + 8) <= max_bytes ->
+  (child_frames + 1 <= max_frames)%nat ->
+  own_bytes + child_bytes + 8 <= max_bytes /\
+  (S child_frames <= max_frames)%nat.
+Proof.
+  intros. lia.
+Qed.

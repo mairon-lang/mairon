@@ -915,13 +915,25 @@ impl<'a> Planner<'a, '_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn array_instances<'a>(
     p: &Program<'a>,
     s: &parser::Templates<'a>,
     tokens: usize,
 ) -> Result<Vec<crate::instance::ArrayInstance>> {
-    use crate::instance::{ArrayArgument, ArrayInstance};
     let mut budget = Specializations::default();
+    let mut remaining_tokens = crate::budget::TOKENS.saturating_sub(tokens);
+    array_instances_in_project(p, s, tokens, &mut remaining_tokens, &mut budget)
+}
+
+pub(crate) fn array_instances_in_project<'a>(
+    p: &Program<'a>,
+    s: &parser::Templates<'a>,
+    tokens: usize,
+    remaining_tokens: &mut usize,
+    budget: &mut Specializations,
+) -> Result<Vec<crate::instance::ArrayInstance>> {
+    use crate::instance::{ArrayArgument, ArrayInstance};
     let mut table = resolve(p, s, budget.types)?;
     let requirements = discover(p, s)?;
     crate::council::generic_requirements::check(
@@ -947,9 +959,13 @@ pub(crate) fn array_instances<'a>(
     }
     let uses = Map::new();
     let result = table.intern(Type::Builtin("unit", None));
+    // Project token budget accounts for the larger of original and expanded token counts.
+    let available_expansion = (*remaining_tokens)
+        .checked_add(tokens.saturating_sub(base))
+        .ok_or_else(|| capacity(p.functions[0].name))?;
     let mut plan = Planner {
         remaining: &mut budget.remaining,
-        expansion: crate::budget::TOKENS - base,
+        expansion: available_expansion,
         uses: &uses,
         p,
         s,
@@ -1050,6 +1066,13 @@ pub(crate) fn array_instances<'a>(
             calls: std::mem::take(&mut plan.calls),
         });
     }
+    budget.types = plan.table.remaining;
+    let expanded_extra = available_expansion
+        .saturating_sub(plan.expansion)
+        .saturating_sub(tokens.saturating_sub(base));
+    *remaining_tokens = (*remaining_tokens)
+        .checked_sub(expanded_extra)
+        .ok_or_else(|| capacity(p.functions[0].name))?;
     crate::council::generic_requirements::check_arrays(
         p,
         s,

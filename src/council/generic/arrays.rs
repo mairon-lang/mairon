@@ -1,8 +1,7 @@
 //! Source-only specialization. Reconstruct each body from original tokens;
 //! a request can choose type arguments, never replacement expressions.
 use crate::{
-    budget,
-    instance::{ArrayArgument, ArrayInstance, ConcreteType, MAX_SPECIALIZATIONS},
+    instance::{ArrayArgument, ArrayInstance, ConcreteType},
     lexer::Token,
     parser::{Program, Templates},
     Diagnostic,
@@ -172,11 +171,39 @@ impl Expansion<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn expand<'a>(
     tokens: &[Token<'a>],
     p: &Program<'a>,
     s: &Templates<'a>,
     rows: &[ArrayInstance],
+) -> Result<Expansion<'a>, Diagnostic> {
+    let mut slots = crate::instance::MAX_SPECIALIZATIONS;
+    let mut fuel = crate::budget::GENERIC_WORK;
+    let mut remaining_tokens = crate::budget::TOKENS;
+    let mut remaining_bytes = crate::budget::SOURCE_BYTES;
+    expand_in_project(
+        tokens,
+        p,
+        s,
+        rows,
+        &mut slots,
+        &mut fuel,
+        &mut remaining_tokens,
+        &mut remaining_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expand_in_project<'a>(
+    tokens: &[Token<'a>],
+    p: &Program<'a>,
+    s: &Templates<'a>,
+    rows: &[ArrayInstance],
+    slots: &mut usize,
+    fuel: &mut usize,
+    remaining_tokens: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> Result<Expansion<'a>, Diagnostic> {
     let error = |t: Token<'_>| {
         t.property(
@@ -205,8 +232,8 @@ pub(crate) fn expand<'a>(
     }
     let mut keys = BTreeSet::new();
     let mut targets = BTreeSet::new();
-    let mut slots = MAX_SPECIALIZATIONS;
-    let mut fuel = budget::GENERIC_WORK;
+    let mut local_slots = *slots;
+    let mut local_fuel = *fuel;
     for (i, row) in rows.iter().enumerate() {
         let d = row.declaration;
         let &name = declarations
@@ -219,12 +246,12 @@ pub(crate) fn expand<'a>(
         if arity == 0 {
             roots.remove(&d);
         } else {
-            slots = slots.checked_sub(1).ok_or_else(|| error(name))?;
+            local_slots = local_slots.checked_sub(1).ok_or_else(|| error(name))?;
             if !targets.contains(&i) {
                 return Err(name.error("unjustified specialization"));
             }
         }
-        fuel = fuel
+        local_fuel = local_fuel
             .checked_sub(s.function_tokens[&d])
             .ok_or_else(|| error(name))?;
         if calls.get(&d).map_or(0, BTreeMap::len) != row.calls.len() {
@@ -249,20 +276,26 @@ pub(crate) fn expand<'a>(
         return Err(first.error("missing ordinary function"));
     }
     let mut out = vec![];
-    let mut bytes = budget::SOURCE_BYTES;
+    let mut bytes = *remaining_bytes;
+    let mut tok_budget = *remaining_tokens;
     let mut emit = |site: Token<'a>, kind, text: &str| -> Result<(), Diagnostic> {
         bytes = bytes.checked_sub(text.len()).ok_or_else(|| error(site))?;
-        if out.len() >= budget::TOKENS {
-            return Err(error(site));
-        }
+        tok_budget = tok_budget.checked_sub(1).ok_or_else(|| error(site))?;
         out.push((Token { kind, ..site }, text.to_owned()));
         Ok(())
     };
     let mut spans = BTreeMap::new();
+    let mut exported = BTreeSet::new();
     let mut pos = 0;
     while pos < tokens.len() {
         let t = tokens[pos];
-        if matches!(t.text, "function" | "bundle" | "either") {
+        if t.text == "export" && pos + 2 < tokens.len() && tokens[pos + 1].text == "function" {
+            let d = tokens[pos + 2].offset;
+            exported.insert(d);
+            let end = pos + 2 + s.function_tokens[&d];
+            spans.insert(d, &tokens[pos + 1..end]);
+            pos = end;
+        } else if matches!(t.text, "function" | "bundle" | "either") {
             let d = tokens[pos + 1].offset;
             let end = pos
                 + 1
@@ -300,8 +333,8 @@ pub(crate) fn expand<'a>(
         names,
         keys: BTreeMap::new(),
         pending: vec![],
-        fuel,
-        slots,
+        fuel: local_fuel,
+        slots: local_slots,
     };
     inference::check(&mut inventory, p, rows)?;
     for d in &p.composites {
@@ -341,6 +374,9 @@ pub(crate) fn expand<'a>(
             .zip(&row.arguments)
             .map(|(p, arg)| (p.text, arg))
             .collect();
+        if exported.contains(&d) {
+            emit(body[0], "keyword", "export")?;
+        }
         emit(body[0], "keyword", body[0].text)?;
         let name = if i < rows.len() {
             symbol(i)
@@ -401,5 +437,9 @@ pub(crate) fn expand<'a>(
             }
         }
     }
+    *slots = inventory.slots;
+    *fuel = inventory.fuel;
+    *remaining_tokens = tok_budget;
+    *remaining_bytes = bytes;
     Ok(Expansion(out, substituted))
 }

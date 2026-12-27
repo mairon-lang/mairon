@@ -13,7 +13,7 @@ use crate::{
     council::{interval::domain, semantic::numeric::Coverage},
     Diagnostic,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Maximum aligned stack frame size supported by single-guard-page probing.
 pub const MAX_FRAME_BYTES: u32 = 4088;
@@ -583,7 +583,26 @@ fn join_opt_bounds(map: &mut HashMap<LeafKey, Bounds>, key: LeafKey, b: Bounds) 
 }
 
 impl<'a, 'r> Lowerer<'a, 'r> {
-    fn collect_all(&mut self) {
+    fn push_edge(
+        &mut self,
+        dst_owner: usize,
+        dst_prefix: Vec<usize>,
+        src_owner: usize,
+        src_prefix: Vec<usize>,
+        bidirectional: bool,
+    ) {
+        if dst_owner == src_owner && dst_prefix == src_prefix {
+            return;
+        }
+        if bidirectional {
+            self.copy_edges
+                .push((src_owner, src_prefix.clone(), dst_owner, dst_prefix.clone()));
+        }
+        self.copy_edges
+            .push((dst_owner, dst_prefix, src_owner, src_prefix));
+    }
+
+    fn collect_all(&mut self) -> Result<(), Diagnostic> {
         for f in &self.typed.functions {
             let fn_id = f.contract.name.offset;
             for (p, _) in &f.contract.parameters {
@@ -596,32 +615,73 @@ impl<'a, 'r> Lowerer<'a, 'r> {
             }
             self.collect_body(&f.body, fn_id);
         }
-        // Propagate bounds across copy/call edges to a fixed point.
-        for _ in 0..=self.copy_edges.len().min(64) {
-            let mut changed = false;
-            let snapshot: Vec<(LeafKey, Bounds)> = self
-                .leaf_bounds
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-            for (dst_owner, dst_prefix, src_owner, src_prefix) in &self.copy_edges {
-                for ((owner, path), b) in &snapshot {
-                    if owner == src_owner && path.starts_with(src_prefix) {
-                        let mut new_path = dst_prefix.clone();
-                        new_path.extend_from_slice(&path[src_prefix.len()..]);
-                        let key = (*dst_owner, new_path);
-                        let prev = self.leaf_bounds.get(&key).copied();
-                        join_opt_bounds(&mut self.leaf_bounds, key.clone(), *b);
-                        if self.leaf_bounds.get(&key).copied() != prev {
-                            changed = true;
-                        }
+
+        // Index copy edges by source owner and run a budgeted worklist fixed point.
+        // Termination with an empty queue proves convergence; budget exhaustion fails closed.
+        type CopyTarget = (usize, Vec<usize>, Vec<usize>);
+        let mut by_src: HashMap<usize, Vec<CopyTarget>> = HashMap::new();
+        for (dst_owner, dst_prefix, src_owner, src_prefix) in &self.copy_edges {
+            by_src.entry(*src_owner).or_default().push((
+                *dst_owner,
+                dst_prefix.clone(),
+                src_prefix.clone(),
+            ));
+        }
+        let mut queue: VecDeque<LeafKey> = VecDeque::new();
+        let mut in_queue: HashSet<LeafKey> = HashSet::new();
+        for key in self.leaf_bounds.keys() {
+            if in_queue.insert(key.clone()) {
+                queue.push_back(key.clone());
+            }
+        }
+        let mut work = crate::budget::GENERIC_WORK;
+        while let Some(key) = queue.pop_front() {
+            in_queue.remove(&key);
+            let b = self.leaf_bounds[&key];
+            let (src_owner, ref src_path) = key;
+            let Some(edges) = by_src.get(&src_owner) else {
+                continue;
+            };
+            for (dst_owner, dst_prefix, src_prefix) in edges {
+                work = work.checked_sub(1).ok_or_else(|| {
+                    Diagnostic(
+                        0,
+                        1,
+                        crate::Message {
+                            code: "F1502",
+                            category: "resource-limit",
+                            details: None,
+                            text: "native representation bound propagation budget exhausted".into(),
+                        },
+                    )
+                })?;
+                if src_path.starts_with(src_prefix) {
+                    let mut new_path = dst_prefix.clone();
+                    new_path.extend_from_slice(&src_path[src_prefix.len()..]);
+                    if new_path.len() > MAX_LAYOUT_DEPTH {
+                        return Err(Diagnostic(
+                            0,
+                            1,
+                            crate::Message {
+                                code: "F1502",
+                                category: "resource-limit",
+                                details: None,
+                                text: "native representation path depth exceeds limit".into(),
+                            },
+                        ));
+                    }
+                    let dst_key = (*dst_owner, new_path);
+                    let prev = self.leaf_bounds.get(&dst_key).copied();
+                    join_opt_bounds(&mut self.leaf_bounds, dst_key.clone(), b);
+                    if self.leaf_bounds.get(&dst_key).copied() != prev
+                        && in_queue.insert(dst_key.clone())
+                    {
+                        queue.push_back(dst_key);
                     }
                 }
             }
-            if !changed {
-                break;
-            }
         }
+        Ok(())
     }
 
     fn collect_body(&mut self, body: &Body<'a>, fn_id: usize) {
@@ -698,8 +758,13 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                 Instruction::Close { .. } => {}
             }
         }
-        if let End::Return { value, .. } = &body.exit {
-            self.collect_term_into(fn_id, &[], value);
+        match &body.exit {
+            End::Return { value, .. } => self.collect_term_into(fn_id, &[], value),
+            End::When { yes, no, .. } | End::If { yes, no, .. } => {
+                self.collect_body(yes, fn_id);
+                self.collect_body(no, fn_id);
+            }
+            _ => {}
         }
     }
 
@@ -707,6 +772,7 @@ impl<'a, 'r> Lowerer<'a, 'r> {
         if let Some(&b) = self.coverage.expr_bounds.get(&term.site.offset) {
             join_opt_bounds(&mut self.leaf_bounds, (owner, prefix.to_vec()), b);
         }
+        let is_agg = matches!(term.ty, Type::Array(_) | Type::Record(_));
         match &term.kind {
             TermKind::Array(items) => {
                 let mut child = prefix.to_vec();
@@ -716,26 +782,33 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                 }
             }
             TermKind::Read(local) => {
-                self.copy_edges.push((
+                self.push_edge(
                     owner,
                     prefix.to_vec(),
                     local.declaration.name.offset,
                     vec![],
-                ));
+                    is_agg,
+                );
             }
-            TermKind::Call { target, .. } => {
-                let callee_id = self.typed.functions[*target].contract.name.offset;
-                self.copy_edges
-                    .push((owner, prefix.to_vec(), callee_id, vec![]));
+            TermKind::Call {
+                target, arguments, ..
+            } => {
+                let callee = &self.typed.functions[*target];
+                let callee_id = callee.contract.name.offset;
+                for (arg, (param, _)) in arguments.iter().zip(&callee.contract.parameters) {
+                    self.collect_term_into(param.name.offset, &[], arg);
+                }
+                self.push_edge(owner, prefix.to_vec(), callee_id, vec![], is_agg);
             }
             TermKind::Select(sel) => {
                 let src_prefix = vec![0; sel.indices().count()];
-                self.copy_edges.push((
+                self.push_edge(
                     owner,
                     prefix.to_vec(),
                     sel.owner.declaration.name.offset,
                     src_prefix,
-                ));
+                    is_agg,
+                );
             }
             TermKind::Record(op) => match op.as_ref() {
                 Operation::Build { fields, .. } => {
@@ -758,12 +831,16 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                             Step::Length(_) => {}
                         }
                     }
-                    self.copy_edges.push((
+                    self.push_edge(
                         owner,
                         prefix.to_vec(),
                         src.declaration.name.offset,
                         src_prefix,
-                    ));
+                        is_agg,
+                    );
+                }
+                Operation::Test { input, .. } => {
+                    self.collect_term_into(input.site.offset, &[], input);
                 }
                 _ => {}
             },
@@ -777,6 +854,7 @@ impl<'a, 'r> Lowerer<'a, 'r> {
         owner: Option<usize>,
         prefix: &mut Vec<usize>,
         site: crate::lexer::Token<'a>,
+        physically_absent: bool,
     ) -> Result<NativeType, Diagnostic> {
         match ty {
             Type::Bool => Ok(NativeType::Bool),
@@ -809,10 +887,17 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                             "inferred bounds exceed supported 64-bit representation",
                         )
                     })?,
-                    None => match family {
+                    None if physically_absent => match family {
                         NumFamily::Natural => IntRep::U8,
                         NumFamily::Integer => IntRep::I8,
                     },
+                    None => {
+                        return Err(site.property(
+                            "F1105",
+                            "bounds",
+                            "missing verified numerical bounds for native representation",
+                        ));
+                    }
                 };
                 Ok(NativeType::Int {
                     family,
@@ -821,8 +906,9 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                 })
             }
             Type::Array(shape) => {
+                let absent = physically_absent || shape.count == 0;
                 prefix.push(0);
-                let element = self.resolve_type(shape.element.ty(), owner, prefix, site)?;
+                let element = self.resolve_type(shape.element.ty(), owner, prefix, site, absent)?;
                 prefix.pop();
                 Ok(NativeType::Array {
                     count: shape.count,
@@ -835,7 +921,8 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                     for &(f, _) in &d.fields {
                         let fty = self.typed.records.fields[&f.offset];
                         prefix.push(f.offset);
-                        let resolved = self.resolve_type(fty, owner, prefix, f)?;
+                        let resolved =
+                            self.resolve_type(fty, owner, prefix, f, physically_absent)?;
                         prefix.pop();
                         fields.push((f.offset, resolved));
                     }
@@ -850,7 +937,9 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                         for &(f, _) in vfields {
                             let fty = self.typed.records.fields[&f.offset];
                             prefix.push(f.offset);
-                            let resolved = self.resolve_type(fty, owner, prefix, f)?;
+                            // An Either alternative that is never constructed for this owner
+                            // has no observable payload; Council enforces active-variant gating.
+                            let resolved = self.resolve_type(fty, owner, prefix, f, true)?;
                             prefix.pop();
                             fields.push((f.offset, resolved));
                         }
@@ -873,7 +962,7 @@ impl<'a, 'r> Lowerer<'a, 'r> {
         site: crate::lexer::Token<'a>,
     ) -> Result<NativeType, Diagnostic> {
         let mut prefix = Vec::new();
-        let resolved = self.resolve_type(ty, Some(owner), &mut prefix, site)?;
+        let resolved = self.resolve_type(ty, Some(owner), &mut prefix, site, false)?;
         resolved
             .layout()
             .map_err(|msg| site.property("F1502", "resource-limit", msg))?;
@@ -1553,7 +1642,13 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                     Some(t @ NativeType::Array { .. }) => t.clone(),
                     _ => {
                         let mut prefix = Vec::new();
-                        let t = self.resolve_type(term.ty, None, &mut prefix, term.site)?;
+                        let t = self.resolve_type(
+                            term.ty,
+                            Some(term.site.offset),
+                            &mut prefix,
+                            term.site,
+                            false,
+                        )?;
                         t.layout()
                             .map_err(|m| term.site.property("F1502", "resource-limit", m))?;
                         t
@@ -1629,9 +1724,10 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                             let mut prefix = Vec::new();
                             let t = self.resolve_type(
                                 Type::Record(declaration),
-                                None,
+                                Some(term.site.offset),
                                 &mut prefix,
                                 term.site,
+                                false,
                             )?;
                             t.layout()
                                 .map_err(|m| term.site.property("F1502", "resource-limit", m))?;
@@ -1769,7 +1865,7 @@ pub(crate) fn lower(
         leaf_bounds: HashMap::new(),
         copy_edges: Vec::new(),
     };
-    lowerer.collect_all();
+    lowerer.collect_all()?;
 
     let mut fn_types = HashMap::new();
     for f in &typed.functions {

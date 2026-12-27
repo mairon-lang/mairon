@@ -23,7 +23,7 @@ use crate::{
     shaper::{FunctionLayout, MAX_CODE_SIZE},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const SEMANTIC_DIGEST_DOMAIN: &[u8] = b"mairon-semantic-program-v14";
 pub(crate) const CORRESPONDENCE_RULE: &str = "universal-symbolic-v12";
@@ -76,9 +76,9 @@ pub(crate) fn verify_subject(
     Ok(VerifiedArrayProgram { program, contract })
 }
 
-/// Independently re-parse, re-specialize, re-typecheck, and mathematically verify
-/// the embedded `ArrayProjectEvidence` without Z3, and assert exact correspondence
-/// with the embedded `ArrayNativeProgram`.
+/// Independently validate embedded project evidence, replay all source semantics
+/// without Z3, and independently check correspondence against the untrusted
+/// `ArrayNativeProgram` without calling Forge's lowering producer.
 fn replay_evidence(
     evidence: &ArrayProjectEvidence,
     claimed: &ArrayNativeProgram,
@@ -86,37 +86,37 @@ fn replay_evidence(
     if evidence.modules.is_empty() || evidence.modules.len() > crate::budget::MODULES {
         return Err("invalid array project module count".into());
     }
-    if evidence.modules[0].start != 0 {
-        return Err("entry array module must start at offset 0".into());
-    }
     let mut total_bytes = 0usize;
     let mut total_tokens = 0usize;
-    let mut prev_end = 0usize;
-    for (i, m) in evidence.modules.iter().enumerate() {
-        if i > 0 && m.start <= prev_end {
-            return Err("overlapping array module offsets".into());
+    let mut expected_start = 0usize;
+    let mut token_vecs: Vec<Vec<lexer::Token<'_>>> = Vec::with_capacity(evidence.modules.len());
+    let mut has_array_syntax = false;
+
+    for m in &evidence.modules {
+        if m.start != expected_start {
+            return Err("non-canonical array module source offset".into());
         }
         total_bytes = total_bytes
             .checked_add(m.source.len())
             .filter(|&b| b <= crate::budget::SOURCE_BYTES)
             .ok_or("array project evidence exceeds source byte budget")?;
-        for &target in m.imports.values() {
-            if target >= evidence.modules.len() {
-                return Err("array import target out of range".into());
-            }
+        let canonical = lexer::public_spelling(&m.source).map_err(|e| e.2.text)?;
+        if canonical != m.source {
+            return Err("embedded array module source is not canonical public spelling".into());
         }
-        prev_end = m.start + m.source.len();
-    }
+        let end = m
+            .start
+            .checked_add(m.source.len())
+            .ok_or("array module end offset overflow")?;
+        expected_start = end
+            .checked_add(1)
+            .filter(|&s| s <= crate::budget::SOURCE_BYTES + 1)
+            .ok_or("array project offset space exceeds source budget")?;
 
-    // Lex, parse, and expand generics (if any) for each module with exact offset relocation.
-    let mut expansions: Vec<Option<crate::council::generic::arrays::Expansion<'_>>> =
-        Vec::with_capacity(evidence.modules.len());
-    let mut raw_programs: Vec<Option<parser::Program<'_>>> =
-        Vec::with_capacity(evidence.modules.len());
-    let mut token_vecs: Vec<Vec<lexer::Token<'_>>> = Vec::with_capacity(evidence.modules.len());
-
-    for m in &evidence.modules {
         let mut tokens = lexer::lex(&m.source).map_err(|e| e.2.text)?;
+        if parser::arrays::detect(&tokens).is_some() {
+            has_array_syntax = true;
+        }
         total_tokens = total_tokens
             .checked_add(tokens.len())
             .filter(|&t| t <= crate::budget::TOKENS)
@@ -129,20 +129,98 @@ fn replay_evidence(
         }
         token_vecs.push(tokens);
     }
+    if !has_array_syntax {
+        return Err("array project evidence contains no array module syntax".into());
+    }
+
+    // Parse all modules and independently validate import declarations, aliases,
+    // BFS discovery order, reachability, and recorded module names.
+    let mut parsed_modules: Vec<(parser::Program<'_>, parser::Templates<'_>)> =
+        Vec::with_capacity(evidence.modules.len());
+    let mut expected_names = vec![std::collections::BTreeSet::new(); evidence.modules.len()];
+    let mut discovered_order = vec![false; evidence.modules.len()];
+    discovered_order[0] = true;
+    let mut next_new = 1usize;
 
     for (i, m) in evidence.modules.iter().enumerate() {
         let tokens = &token_vecs[i];
         let end = m.start + m.source.len();
         let (original, templates) =
             parser::arrays::parse_templates(tokens, end).map_err(|e| e.2.text)?;
+        let mut seen_aliases = HashSet::new();
+        if original.imports.len() != m.imports.len() {
+            return Err("embedded array import table disagrees with source imports".into());
+        }
+        for imp in &original.imports {
+            if !seen_aliases.insert(imp.text) {
+                return Err("duplicate import alias in array module".into());
+            }
+            let &target = m
+                .imports
+                .get(imp.text)
+                .ok_or("missing import edge in array project evidence")?;
+            if target >= evidence.modules.len() {
+                return Err("array import target out of range".into());
+            }
+            if !discovered_order[target] {
+                if target != next_new {
+                    return Err("array module evidence violates canonical discovery order".into());
+                }
+                discovered_order[target] = true;
+                next_new += 1;
+            }
+            expected_names[target].insert(imp.text.to_owned());
+        }
+        parsed_modules.push((original, templates));
+    }
+    if next_new != evidence.modules.len() {
+        return Err("unreachable module present in array project evidence".into());
+    }
+    for (m, expected) in evidence.modules.iter().zip(&expected_names) {
+        let expected_vec: Vec<String> = expected.iter().cloned().collect();
+        if m.names != expected_vec {
+            return Err("embedded array module names disagree with import aliases".into());
+        }
+    }
+
+    // Expand generics under shared project-wide specialization, work, token, and byte budgets.
+    let mut spec_budget = check::typed::generics::Specializations::default();
+    let mut remaining_tokens = crate::budget::TOKENS.saturating_sub(total_tokens);
+    let mut expand_slots = crate::instance::MAX_SPECIALIZATIONS;
+    let mut expand_fuel = crate::budget::GENERIC_WORK;
+    let mut expand_tokens = crate::budget::TOKENS;
+    let mut expand_bytes = crate::budget::SOURCE_BYTES;
+
+    let mut expansions: Vec<Option<crate::council::generic::arrays::Expansion<'_>>> =
+        Vec::with_capacity(evidence.modules.len());
+    let mut raw_programs: Vec<Option<parser::Program<'_>>> =
+        Vec::with_capacity(evidence.modules.len());
+
+    for (i, (original, templates)) in parsed_modules.into_iter().enumerate() {
+        let tokens = &token_vecs[i];
         if templates.parameters.is_empty() {
             expansions.push(None);
             raw_programs.push(Some(original));
         } else {
-            let rows = check::typed::generics::array_instances(&original, &templates, tokens.len())
-                .map_err(|e| e.2.text)?;
-            let exp = crate::council::generic::arrays::expand(tokens, &original, &templates, &rows)
-                .map_err(|e| e.2.text)?;
+            let rows = check::typed::generics::array_instances_in_project(
+                &original,
+                &templates,
+                tokens.len(),
+                &mut remaining_tokens,
+                &mut spec_budget,
+            )
+            .map_err(|e| e.2.text)?;
+            let exp = crate::council::generic::arrays::expand_in_project(
+                tokens,
+                &original,
+                &templates,
+                &rows,
+                &mut expand_slots,
+                &mut expand_fuel,
+                &mut expand_tokens,
+                &mut expand_bytes,
+            )
+            .map_err(|e| e.2.text)?;
             expansions.push(Some(exp));
             raw_programs.push(None);
         }
@@ -179,13 +257,7 @@ fn replay_evidence(
     let flows = check::flow::summaries(&typed);
     crate::council::semantic::verify_flows(&typed, &flows).map_err(|e| e.2.text)?;
 
-    let replayed = check::native::arrays::lower(&typed, &coverage).map_err(|e| e.2.text)?;
-    if replayed != *claimed {
-        return Err(
-            "embedded native array program disagrees with independently replayed semantics".into(),
-        );
-    }
-    Ok(())
+    super::array_correspondence::validate_program(&typed, &coverage, claimed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -614,8 +686,8 @@ struct FnVerifier<'a> {
     slots: HashMap<usize, VerifiedSlot>,
     /// All allocated non-overlapping binding regions in `[outgoing_area, frame_size)`.
     binding_ranges: Vec<(u32, u32, usize, bool)>,
-    /// Temporary scalar cells written in the current statement.
-    temp_cells: BTreeMap<u32, (u32, IntRep)>,
+    /// Simultaneously live temporary regions `[start, end)` in `[outgoing_area, frame_size)`.
+    live_temps: Vec<(u32, u32)>,
     epilogue_pos: Option<usize>,
     loop_stack: Vec<(usize, Option<usize>)>,
     callees: Vec<usize>,
@@ -702,7 +774,25 @@ impl<'a> FnVerifier<'a> {
                 return Err("temporary storage overlaps live binding or snapshot region".into());
             }
         }
+        for &(toff, tend) in &self.live_temps {
+            if off < tend && toff < end {
+                return Err("overlapping live temporary storage regions".into());
+            }
+        }
         Ok(())
+    }
+
+    fn reserve_temp(&mut self, off: u32, size: u32) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.check_temp_disjoint(off, size)?;
+        self.live_temps.push((off, off + size));
+        Ok(())
+    }
+
+    fn release_temps_to(&mut self, mark: usize) {
+        self.live_temps.truncate(mark);
     }
 
     fn is_writable(&self, binding: usize) -> bool {
@@ -795,7 +885,7 @@ impl<'a> FnVerifier<'a> {
 
     fn verify_block(&mut self, block: &ArrayBlock, fn_result: &NativeType) -> Result<(), String> {
         for stmt in &block.stmts {
-            self.temp_cells.clear();
+            self.live_temps.clear();
             match stmt {
                 ArrayStmt::Bind {
                     binding,
@@ -830,7 +920,7 @@ impl<'a> FnVerifier<'a> {
                                 .insert(*binding, VerifiedSlot::Scalar { offset: disp, rep });
                         }
                     } else {
-                        let dst_off = self.verify_aggregate_init(value, ty, None)?;
+                        let dst_off = self.verify_aggregate_init(value, ty, None, false)?;
                         if let Some(&prev) = self.slots.get(binding) {
                             match prev {
                                 VerifiedSlot::LocalRegion { offset, size }
@@ -874,15 +964,47 @@ impl<'a> FnVerifier<'a> {
                                 _ => return Err("mismatched scalar SetWhole store".into()),
                             }
                         }
-                        VerifiedSlot::LocalRegion { offset, .. } => {
+                        VerifiedSlot::LocalRegion { offset, size } => {
                             if let ArrayExpr::Local { binding: src_b, .. } = value {
                                 if src_b == binding {
                                     continue;
                                 }
-                            }
-                            let actual = self.verify_aggregate_init(value, ty, Some(offset))?;
-                            if actual != offset {
-                                return Err("SetWhole wrote to wrong physical region".into());
+                                let actual =
+                                    self.verify_aggregate_init(value, ty, Some(offset), false)?;
+                                if actual != offset {
+                                    return Err("SetWhole wrote to wrong physical region".into());
+                                }
+                            } else {
+                                // Non-trivial aggregate replacement must stage into a disjoint
+                                // temporary so the RHS observes the preceding state of `binding`.
+                                let mark = self.live_temps.len();
+                                let tmp_off = self.verify_aggregate_init(value, ty, None, true)?;
+                                match *self.step()? {
+                                    Inst::LeaRsp {
+                                        reg: Reg::R10,
+                                        disp,
+                                    } if disp == offset => {}
+                                    _ => {
+                                        return Err(
+                                            "expected LEA R10, [RSP + dst] for staged SetWhole"
+                                                .into(),
+                                        )
+                                    }
+                                }
+                                match *self.step()? {
+                                    Inst::LeaRsp {
+                                        reg: Reg::R11,
+                                        disp,
+                                    } if disp == tmp_off => {}
+                                    _ => {
+                                        return Err(
+                                            "expected LEA R11, [RSP + tmp] for staged SetWhole"
+                                                .into(),
+                                        )
+                                    }
+                                }
+                                self.verify_copy_loop(size)?;
+                                self.release_temps_to(mark);
                             }
                         }
                         VerifiedSlot::ParamPtr { .. } => {
@@ -912,6 +1034,7 @@ impl<'a> FnVerifier<'a> {
                     {
                         return Err("SetPath targets immutable binding or live snapshot".into());
                     }
+                    let mark = self.live_temps.len();
                     let mut idx_temps = Vec::new();
                     for step in steps {
                         if let ArrayPathStep::Index {
@@ -927,13 +1050,14 @@ impl<'a> FnVerifier<'a> {
                                 } if rep.bytes() == index_rep.bytes() => disp,
                                 _ => return Err("mismatched SetPath index temp store".into()),
                             };
-                            self.check_temp_disjoint(disp, index_rep.bytes())?;
+                            self.reserve_temp(disp, index_rep.bytes())?;
                             idx_temps.push((disp, *index_rep));
                         }
                     }
                     let vl = value_ty.layout()?;
                     if vl.size == 0 {
                         self.verify_zero_sized(value)?;
+                        self.release_temps_to(mark);
                         continue;
                     }
                     if let Some(vrep) = value_ty.scalar_rep() {
@@ -946,7 +1070,7 @@ impl<'a> FnVerifier<'a> {
                             } if rep.bytes() == vrep.bytes() => disp,
                             _ => return Err("mismatched SetPath value temp store".into()),
                         };
-                        self.check_temp_disjoint(vt, vrep.bytes())?;
+                        self.reserve_temp(vt, vrep.bytes())?;
                         self.verify_path_addr_r10(owner_loc, owner_ty, steps, &idx_temps)?;
                         match *self.step()? {
                             Inst::LoadRsp {
@@ -961,8 +1085,7 @@ impl<'a> FnVerifier<'a> {
                             _ => return Err("mismatched SetPath scalar store width".into()),
                         }
                     } else {
-                        let tmp_off = self.verify_aggregate_init(value, value_ty, None)?;
-                        self.check_temp_disjoint(tmp_off, vl.size)?;
+                        let tmp_off = self.verify_aggregate_init(value, value_ty, None, true)?;
                         self.verify_path_addr_r10(owner_loc, owner_ty, steps, &idx_temps)?;
                         match *self.step()? {
                             Inst::LeaRsp {
@@ -973,6 +1096,7 @@ impl<'a> FnVerifier<'a> {
                         }
                         self.verify_copy_loop(vl.size)?;
                     }
+                    self.release_temps_to(mark);
                 }
                 ArrayStmt::Branch {
                     condition, yes, no, ..
@@ -1030,7 +1154,7 @@ impl<'a> FnVerifier<'a> {
             }
         }
 
-        self.temp_cells.clear();
+        self.live_temps.clear();
         match &block.exit {
             ArrayExit::Return(expr) => {
                 let rlayout = fn_result.layout()?;
@@ -1040,8 +1164,8 @@ impl<'a> FnVerifier<'a> {
                     let sret_off = self
                         .sret_slot
                         .ok_or("missing sret slot on aggregate return")?;
-                    let tmp_off = self.verify_aggregate_init(expr, fn_result, None)?;
-                    self.check_temp_disjoint(tmp_off, rlayout.size)?;
+                    let mark = self.live_temps.len();
+                    let tmp_off = self.verify_aggregate_init(expr, fn_result, None, true)?;
                     match *self.step()? {
                         Inst::LoadRsp {
                             reg: Reg::R10,
@@ -1058,6 +1182,7 @@ impl<'a> FnVerifier<'a> {
                         _ => return Err("expected LEA of staged return value into R11".into()),
                     }
                     self.verify_copy_loop(rlayout.size)?;
+                    self.release_temps_to(mark);
                     self.sret_initialized = true;
                 } else {
                     self.verify_zero_sized(expr)?;
@@ -1133,6 +1258,7 @@ impl<'a> FnVerifier<'a> {
         expr: &ArrayExpr,
         ty: &NativeType,
         expected_dst: Option<u32>,
+        is_temp: bool,
     ) -> Result<u32, String> {
         let layout = ty.layout()?;
         match expr {
@@ -1167,6 +1293,8 @@ impl<'a> FnVerifier<'a> {
                             if dst_off != exp {
                                 return Err("aggregate copy destination offset mismatch".into());
                             }
+                        } else if is_temp {
+                            self.reserve_temp(dst_off, size)?;
                         }
                         if dst_off == src_off {
                             return Err("self-overlapping aggregate copy rejected".into());
@@ -1203,6 +1331,8 @@ impl<'a> FnVerifier<'a> {
                             if dst_off != exp {
                                 return Err("param aggregate copy destination mismatch".into());
                             }
+                        } else if is_temp {
+                            self.reserve_temp(dst_off, size)?;
                         }
                         match *self.step()? {
                             Inst::LoadRsp {
@@ -1255,11 +1385,20 @@ impl<'a> FnVerifier<'a> {
                                 );
                             }
                         } else {
+                            if is_temp {
+                                self.reserve_temp(base, layout.size)?;
+                            }
                             inferred_dst = Some(base);
                         }
                     } else {
+                        let child_mark = self.live_temps.len();
                         let exp = inferred_dst.map(|b| b + elem_rel);
-                        let actual = self.verify_aggregate_init(item, element, exp)?;
+                        let actual = self.verify_aggregate_init(
+                            item,
+                            element,
+                            exp,
+                            exp.is_none() && is_temp,
+                        )?;
                         let base = actual
                             .checked_sub(elem_rel)
                             .ok_or("invalid nested ArrayLit displacement")?;
@@ -1268,6 +1407,10 @@ impl<'a> FnVerifier<'a> {
                                 return Err("nested ArrayLit elements misaligned".into());
                             }
                         } else {
+                            if is_temp {
+                                self.release_temps_to(child_mark);
+                                self.reserve_temp(base, layout.size)?;
+                            }
                             inferred_dst = Some(base);
                         }
                     }
@@ -1294,6 +1437,9 @@ impl<'a> FnVerifier<'a> {
                             return Err("Either tag stored at wrong offset".into());
                         }
                     } else {
+                        if is_temp {
+                            self.reserve_temp(disp, layout.size)?;
+                        }
                         inferred_dst = Some(disp);
                     }
                 }
@@ -1334,11 +1480,16 @@ impl<'a> FnVerifier<'a> {
                                 return Err("Build field stored at wrong offset".into());
                             }
                         } else {
+                            if is_temp {
+                                self.reserve_temp(base, layout.size)?;
+                            }
                             inferred_dst = Some(base);
                         }
                     } else {
+                        let child_mark = self.live_temps.len();
                         let exp = inferred_dst.map(|b| b + foff);
-                        let actual = self.verify_aggregate_init(val, fty, exp)?;
+                        let actual =
+                            self.verify_aggregate_init(val, fty, exp, exp.is_none() && is_temp)?;
                         let base = actual
                             .checked_sub(foff)
                             .ok_or("invalid nested Build field displacement")?;
@@ -1347,6 +1498,10 @@ impl<'a> FnVerifier<'a> {
                                 return Err("nested Build field stored at wrong offset".into());
                             }
                         } else {
+                            if is_temp {
+                                self.release_temps_to(child_mark);
+                                self.reserve_temp(base, layout.size)?;
+                            }
                             inferred_dst = Some(base);
                         }
                     }
@@ -1360,6 +1515,7 @@ impl<'a> FnVerifier<'a> {
                 ..
             } => {
                 let owner_loc = *self.slots.get(binding).ok_or("unknown ReadPath owner")?;
+                let idx_mark = self.live_temps.len();
                 let mut idx_temps = Vec::new();
                 for step in steps {
                     if let ArrayPathStep::Index {
@@ -1375,7 +1531,7 @@ impl<'a> FnVerifier<'a> {
                             } if rep.bytes() == index_rep.bytes() => disp,
                             _ => return Err("mismatched ReadPath index temp store".into()),
                         };
-                        self.check_temp_disjoint(disp, index_rep.bytes())?;
+                        self.reserve_temp(disp, index_rep.bytes())?;
                         idx_temps.push((disp, *index_rep));
                     }
                 }
@@ -1397,10 +1553,14 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
                 self.verify_copy_loop(layout.size)?;
+                self.release_temps_to(idx_mark);
+                if expected_dst.is_none() && is_temp {
+                    self.reserve_temp(dst_off, layout.size)?;
+                }
                 Ok(dst_off)
             }
             ArrayExpr::Call { callee, args, .. } => self
-                .verify_call(*callee, args, Some(expected_dst))?
+                .verify_call(*callee, args, Some((expected_dst, is_temp)))?
                 .ok_or_else(|| "missing sret destination for aggregate call".into()),
             _ => Err("unexpected scalar expression in aggregate verification".into()),
         }
@@ -1435,6 +1595,7 @@ impl<'a> FnVerifier<'a> {
                 right,
                 ..
             } => {
+                let mark = self.live_temps.len();
                 self.verify_scalar(left)?;
                 let lt = match *self.step()? {
                     Inst::StoreRsp {
@@ -1444,7 +1605,7 @@ impl<'a> FnVerifier<'a> {
                     } => disp,
                     _ => return Err("expected 64-bit left operand temp store".into()),
                 };
-                self.check_temp_disjoint(lt, 8)?;
+                self.reserve_temp(lt, 8)?;
                 self.verify_scalar(right)?;
                 match *self.step()? {
                     Inst::MovRcxRax => {}
@@ -1458,6 +1619,7 @@ impl<'a> FnVerifier<'a> {
                     } if disp == lt => {}
                     _ => return Err("expected reload of left operand temp".into()),
                 }
+                self.release_temps_to(mark);
                 let ok = matches!(
                     (op, family, self.step()?),
                     (Arithmetic::Add, _, Inst::AddRaxRcx)
@@ -1479,6 +1641,7 @@ impl<'a> FnVerifier<'a> {
                 left,
                 right,
             } => {
+                let mark = self.live_temps.len();
                 self.verify_scalar(left)?;
                 let lt = match *self.step()? {
                     Inst::StoreRsp {
@@ -1488,7 +1651,7 @@ impl<'a> FnVerifier<'a> {
                     } => disp,
                     _ => return Err("expected comparison left temp store".into()),
                 };
-                self.check_temp_disjoint(lt, 8)?;
+                self.reserve_temp(lt, 8)?;
                 self.verify_scalar(right)?;
                 match *self.step()? {
                     Inst::MovRcxRax => {}
@@ -1502,6 +1665,7 @@ impl<'a> FnVerifier<'a> {
                     } if disp == lt => {}
                     _ => return Err("expected reload of comparison left temp".into()),
                 }
+                self.release_temps_to(mark);
                 let expected_signed = match op {
                     Comparison::Equal | Comparison::Unequal => false,
                     _ => *signed,
@@ -1529,6 +1693,7 @@ impl<'a> FnVerifier<'a> {
                     .scalar_rep()
                     .ok_or("expected scalar ReadPath result")?;
                 let owner_loc = *self.slots.get(binding).ok_or("unknown ReadPath owner")?;
+                let mark = self.live_temps.len();
                 let mut idx_temps = Vec::new();
                 for step in steps {
                     if let ArrayPathStep::Index {
@@ -1544,11 +1709,12 @@ impl<'a> FnVerifier<'a> {
                             } if rep.bytes() == index_rep.bytes() => disp,
                             _ => return Err("mismatched ReadPath index temp store".into()),
                         };
-                        self.check_temp_disjoint(disp, index_rep.bytes())?;
+                        self.reserve_temp(disp, index_rep.bytes())?;
                         idx_temps.push((disp, *index_rep));
                     }
                 }
                 self.verify_path_addr_r10(owner_loc, owner_ty, steps, &idx_temps)?;
+                self.release_temps_to(mark);
                 match *self.step()? {
                     Inst::LoadR10(lrep) if lrep == rep_load_norm(rep) => Ok(()),
                     _ => Err("mismatched ReadPath load width or signedness".into()),
@@ -1572,6 +1738,7 @@ impl<'a> FnVerifier<'a> {
             } => {
                 let layout = input_ty.layout()?;
                 let tag_rep = layout.tag_rep.ok_or("TestVariant requires Either")?;
+                let mark = self.live_temps.len();
                 match input.as_ref() {
                     ArrayExpr::Local { binding, .. } => {
                         let loc = *self
@@ -1602,15 +1769,14 @@ impl<'a> FnVerifier<'a> {
                                     } if rep.bytes() == index_rep.bytes() => disp,
                                     _ => return Err("mismatched TestVariant index store".into()),
                                 };
-                                self.check_temp_disjoint(disp, index_rep.bytes())?;
+                                self.reserve_temp(disp, index_rep.bytes())?;
                                 idx_temps.push((disp, *index_rep));
                             }
                         }
                         self.verify_path_addr_r10(loc, owner_ty, steps, &idx_temps)?;
                     }
                     other => {
-                        let tmp_off = self.verify_aggregate_init(other, input_ty, None)?;
-                        self.check_temp_disjoint(tmp_off, layout.size)?;
+                        let tmp_off = self.verify_aggregate_init(other, input_ty, None, true)?;
                         match *self.step()? {
                             Inst::LeaRsp {
                                 reg: Reg::R10,
@@ -1624,6 +1790,7 @@ impl<'a> FnVerifier<'a> {
                     Inst::LoadR10(lrep) if lrep == rep_load_norm(tag_rep) => {}
                     _ => return Err("mismatched Either tag load width".into()),
                 }
+                self.release_temps_to(mark);
                 match *self.step()? {
                     Inst::MovEcxImm32(v) if v == *variant as u32 => {}
                     _ => return Err("mismatched Either variant ordinal in TestVariant".into()),
@@ -1646,7 +1813,7 @@ impl<'a> FnVerifier<'a> {
         &mut self,
         callee_id: usize,
         args: &[ArrayExpr],
-        sret_expected: Option<Option<u32>>,
+        sret_expected: Option<(Option<u32>, bool)>,
     ) -> Result<Option<u32>, String> {
         let callee = *self.fn_sigs.get(&callee_id).ok_or("unknown call target")?;
         if args.len() != callee.parameters.len() {
@@ -1654,14 +1821,15 @@ impl<'a> FnVerifier<'a> {
         }
         self.callees.push(callee_id);
 
+        let arg_mark = self.live_temps.len();
         enum ExpectedArg {
-            Sret(Option<u32>),
+            Sret(Option<u32>, bool),
             Scalar { offset: u32, rep: IntRep },
             Aggregate { offset: u32, size: u32 },
         }
         let mut expected = Vec::new();
-        if let Some(exp_sret) = sret_expected {
-            expected.push(ExpectedArg::Sret(exp_sret));
+        if let Some((exp_sret, is_temp)) = sret_expected {
+            expected.push(ExpectedArg::Sret(exp_sret, is_temp));
         }
         for (arg, param) in args.iter().zip(&callee.parameters) {
             let l = param.ty.layout()?;
@@ -1677,11 +1845,10 @@ impl<'a> FnVerifier<'a> {
                     } if wrep.bytes() == rep.bytes() => disp,
                     _ => return Err("mismatched call scalar argument temp store".into()),
                 };
-                self.check_temp_disjoint(disp, rep.bytes())?;
+                self.reserve_temp(disp, rep.bytes())?;
                 expected.push(ExpectedArg::Scalar { offset: disp, rep });
             } else {
-                let tmp_off = self.verify_aggregate_init(arg, &param.ty, None)?;
-                self.check_temp_disjoint(tmp_off, l.size)?;
+                let tmp_off = self.verify_aggregate_init(arg, &param.ty, None, true)?;
                 expected.push(ExpectedArg::Aggregate {
                     offset: tmp_off,
                     size: l.size,
@@ -1690,7 +1857,7 @@ impl<'a> FnVerifier<'a> {
         }
 
         let regs = self.param_regs();
-        let mut actual_sret: Option<u32> = None;
+        let mut actual_sret: Option<(u32, bool)> = None;
         let mut arg_ranges: Vec<(u32, u32)> = Vec::new();
 
         for (i, item) in expected.iter().enumerate().skip(regs.len()) {
@@ -1735,26 +1902,30 @@ impl<'a> FnVerifier<'a> {
                     }
                     arg_ranges.push((offset, offset + size));
                 }
-                ExpectedArg::Sret(_) => return Err("sret must be ABI slot 0 (register)".into()),
+                ExpectedArg::Sret(..) => return Err("sret must be ABI slot 0 (register)".into()),
             }
         }
 
         for (i, item) in expected.iter().enumerate().take(regs.len()) {
             let target_reg = regs[i];
             match *item {
-                ExpectedArg::Sret(exp) => {
+                ExpectedArg::Sret(exp, is_temp) => {
                     let disp = match *self.step()? {
                         Inst::LeaRsp { reg, disp } if reg == target_reg => disp,
                         _ => return Err("mismatched sret register LEA".into()),
                     };
+                    let res_size = callee.result.layout()?.size;
                     if let Some(e) = exp {
                         if disp != e {
                             return Err("sret pointer disagrees with expected destination".into());
                         }
+                        self.check_frame_bounds(disp, res_size)?;
+                    } else if is_temp {
+                        self.check_temp_disjoint(disp, res_size)?;
+                    } else {
+                        self.check_frame_bounds(disp, res_size)?;
                     }
-                    let res_size = callee.result.layout()?.size;
-                    self.check_frame_bounds(disp, res_size)?;
-                    actual_sret = Some(disp);
+                    actual_sret = Some((disp, exp.is_none() && is_temp));
                 }
                 ExpectedArg::Scalar { offset, rep } => match *self.step()? {
                     Inst::LoadRsp {
@@ -1775,7 +1946,7 @@ impl<'a> FnVerifier<'a> {
         }
 
         // Ensure the sret destination is disjoint from every aggregate argument region.
-        if let Some(sret_off) = actual_sret {
+        if let Some((sret_off, _)) = actual_sret {
             let sret_end = sret_off + callee.result.layout()?.size;
             for &(a_start, a_end) in &arg_ranges {
                 if sret_off < a_end && a_start < sret_end {
@@ -1797,7 +1968,14 @@ impl<'a> FnVerifier<'a> {
             }
             _ => return Err("expected CALL instruction".into()),
         }
-        Ok(actual_sret)
+        self.release_temps_to(arg_mark);
+        if let Some((sret_off, reserve)) = actual_sret {
+            if reserve {
+                self.reserve_temp(sret_off, callee.result.layout()?.size)?;
+            }
+            return Ok(Some(sret_off));
+        }
+        Ok(None)
     }
 
     fn verify_base_addr_r10(&mut self, loc: VerifiedSlot) -> Result<(), String> {
@@ -1999,7 +2177,7 @@ fn required_outgoing_area(
     f: &ArrayFunction,
     windows: bool,
     fn_sigs: &HashMap<usize, &ArrayFunction>,
-) -> Result<u32, String> {
+) -> Result<(bool, u32), String> {
     let reg_count = if windows { 4 } else { 6 };
     let shadow: u32 = if windows { 32 } else { 0 };
     let mut has_call = false;
@@ -2108,11 +2286,12 @@ fn required_outgoing_area(
 
     visit_block(&f.body, reg_count, fn_sigs, &mut has_call, &mut max_stack)?;
     if has_call {
-        shadow
+        let area = shadow
             .checked_add(max_stack.checked_mul(8).ok_or("outgoing area overflow")?)
-            .ok_or_else(|| "outgoing area overflow".into())
+            .ok_or_else(|| "outgoing area overflow".to_owned())?;
+        Ok((true, area))
     } else {
-        Ok(0)
+        Ok((false, 0))
     }
 }
 
@@ -2177,7 +2356,15 @@ pub(crate) fn verify_module(
                 }
             }
         }
-        let outgoing_area = required_outgoing_area(func, windows, &fn_sigs)?;
+        let (has_call, outgoing_area) = required_outgoing_area(func, windows, &fn_sigs)?;
+        if outgoing_area > layout.frame_size {
+            return Err("required outgoing argument area exceeds verified stack frame".into());
+        }
+        if has_call && layout.frame_size == 0 {
+            return Err(
+                "calling function with zero frame violates 16-byte ABI stack alignment".into(),
+            );
+        }
         let mut verifier = FnVerifier {
             windows,
             fn_sigs: &fn_sigs,
@@ -2193,7 +2380,7 @@ pub(crate) fn verify_module(
             sret_initialized: false,
             slots: HashMap::new(),
             binding_ranges: Vec::new(),
-            temp_cells: BTreeMap::new(),
+            live_temps: Vec::new(),
             epilogue_pos: None,
             loop_stack: Vec::new(),
             callees: Vec::new(),
@@ -2204,57 +2391,78 @@ pub(crate) fn verify_module(
         call_edges.insert(func.id, verifier.callees);
     }
 
-    // Independently check acyclicity and cumulative call-chain stack consumption.
+    // Independently check acyclicity, max call depth (<= 64 frames, entry = frame 1),
+    // and cumulative call-chain stack consumption across all functions.
     let mut active = HashSet::new();
     let mut memo = HashMap::new();
     let entry_stub = if windows { 88 } else { 96 };
-    let total = check_stack(
+    let (entry_bytes, entry_frames) = check_stack(
         program.entry,
         &frame_sizes,
         &call_edges,
         &mut active,
         &mut memo,
-        0,
-    )?
-    .checked_add(entry_stub + 8)
-    .ok_or("cumulative stack calculation overflow")?;
+    )?;
+    if entry_frames > 64 {
+        return Err("decoded call chain exceeds 64-frame limit".into());
+    }
+    for func in &program.functions {
+        let (_, frames) = check_stack(func.id, &frame_sizes, &call_edges, &mut active, &mut memo)?;
+        if frames > 64 {
+            return Err("decoded call chain exceeds 64-frame limit".into());
+        }
+    }
+    let total = entry_bytes
+        .checked_add(entry_stub + 8)
+        .ok_or("cumulative stack calculation overflow")?;
     if total > MAX_CUMULATIVE_STACK {
         return Err("decoded call-chain stack exceeds 262232-byte budget".into());
     }
     Ok(())
 }
 
+/// Compute `(max_cumulative_stack_bytes, max_call_chain_frames)` for `id`,
+/// counting `id` itself as 1 frame. Memoizing both values ensures a shared callee
+/// reached via a shorter path cannot mask a deeper path exceeding 64 frames.
 fn check_stack(
     id: usize,
     frames: &HashMap<usize, u32>,
     edges: &HashMap<usize, Vec<usize>>,
     active: &mut HashSet<usize>,
-    memo: &mut HashMap<usize, u32>,
-    depth: usize,
-) -> Result<u32, String> {
-    if depth >= 64 || !active.insert(id) {
-        return Err("cyclic or excessively deep decoded call graph".into());
+    memo: &mut HashMap<usize, (u32, usize)>,
+) -> Result<(u32, usize), String> {
+    if !active.insert(id) {
+        return Err("cyclic decoded call graph".into());
     }
     if let Some(&v) = memo.get(&id) {
         active.remove(&id);
         return Ok(v);
     }
     let own = *frames.get(&id).ok_or("missing function frame")?;
-    let mut child_max = 0u32;
+    let mut child_max_bytes = 0u32;
+    let mut child_max_frames = 0usize;
     if let Some(callees) = edges.get(&id) {
         for &c in callees {
-            let sub = check_stack(c, frames, edges, active, memo, depth + 1)?
+            let (sub_bytes, sub_frames) = check_stack(c, frames, edges, active, memo)?;
+            let with_ret = sub_bytes
                 .checked_add(8)
                 .ok_or("cumulative stack overflow")?;
-            child_max = child_max.max(sub);
+            child_max_bytes = child_max_bytes.max(with_ret);
+            child_max_frames = child_max_frames.max(sub_frames);
         }
     }
     active.remove(&id);
-    let total = own
-        .checked_add(child_max)
+    let total_bytes = own
+        .checked_add(child_max_bytes)
         .ok_or("cumulative stack overflow")?;
-    memo.insert(id, total);
-    Ok(total)
+    let total_frames = child_max_frames
+        .checked_add(1)
+        .ok_or("call depth overflow")?;
+    if total_frames > 64 {
+        return Err("decoded call chain exceeds 64-frame limit".into());
+    }
+    memo.insert(id, (total_bytes, total_frames));
+    Ok((total_bytes, total_frames))
 }
 
 pub(crate) fn program_has_loops(program: &ArrayNativeProgram) -> bool {
@@ -2286,4 +2494,45 @@ pub(crate) fn replay_array_machine(
     )?;
     verify_module(code, &parsed.layouts, &verified, windows)?;
     Ok(verified)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_stack;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn shared_callee_memoization_preserves_longest_call_chain_depth() {
+        // Build a call graph where node 0 calls shared leaf `leaf` directly (depth 2)
+        // AND calls a long chain 0 -> 1 -> ... -> leaf.
+        let build = |chain_len: usize| {
+            let mut frames = HashMap::new();
+            let mut edges = HashMap::new();
+            let leaf = chain_len;
+            for i in 0..=leaf {
+                frames.insert(i, 24u32);
+            }
+            // Visit `leaf` FIRST on the short path from 0, then the long path 0 -> 1 -> ... -> leaf.
+            edges.insert(0, vec![leaf, 1]);
+            for i in 1..leaf {
+                edges.insert(i, vec![i + 1]);
+            }
+            edges.insert(leaf, vec![]);
+            (frames, edges)
+        };
+
+        // 64 total frames (0..=63): accepted.
+        let (frames_ok, edges_ok) = build(63);
+        let mut active = HashSet::new();
+        let mut memo = HashMap::new();
+        let (_, depth_ok) = check_stack(0, &frames_ok, &edges_ok, &mut active, &mut memo).unwrap();
+        assert_eq!(depth_ok, 64);
+
+        // 65 total frames (0..=64) reaching shared `leaf` previously memoized via short path: rejected!
+        let (frames_bad, edges_bad) = build(64);
+        let mut active = HashSet::new();
+        let mut memo = HashMap::new();
+        let err = check_stack(0, &frames_bad, &edges_bad, &mut active, &mut memo).unwrap_err();
+        assert!(err.contains("64-frame"));
+    }
 }
