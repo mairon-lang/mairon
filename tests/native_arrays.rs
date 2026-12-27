@@ -1577,26 +1577,52 @@ function main() -> natural {
 "#;
     fs::write(&mai, source).unwrap();
 
-    // Positive control: a genuinely solver-dependent `forge check` MUST fail under the
-    // exact same `MAIRON_Z3` environment used for standalone `forge verify`, proving that
-    // Z3 acquisition is truly blocked in child processes.
-    let blocked_check = Command::new(forge_bin())
-        .env("MAIRON_Z3", unavailable_z3_path())
-        .env_remove("FORGE_TRUSTED_Z3")
-        .env_remove("FORGE_TRUSTED_Z3_SHA256")
-        .args(["check"])
-        .arg(&mai)
-        .output()
-        .unwrap();
+    // Positive control: prove that solver acquisition is rejected specifically for
+    // runtime Z3 substitution under the exact same `MAIRON_Z3` environment used for
+    // standalone `forge verify`.
+    let apply_blocked_solver_env = |cmd: &mut Command| {
+        cmd.env("MAIRON_Z3", unavailable_z3_path())
+            .env_remove("FORGE_TRUSTED_Z3")
+            .env_remove("FORGE_TRUSTED_Z3_SHA256");
+    };
+
+    // On Windows, `forge check` delegates solver acquisition to `--internal-z3-worker`.
+    // Directly exercising the worker without an asynchronous stdin pipe deterministically
+    // establishes the exact substitution rejection before checking `forge check`.
+    #[cfg(windows)]
+    {
+        let mut worker_cmd = Command::new(forge_bin());
+        apply_blocked_solver_env(&mut worker_cmd);
+        let worker = worker_cmd.arg("--internal-z3-worker").output().unwrap();
+        assert!(
+            !worker.status.success(),
+            "positive control: internal solver worker must fail when MAIRON_Z3 blocks Z3"
+        );
+        let worker_stderr = String::from_utf8_lossy(&worker.stderr);
+        assert!(
+            worker_stderr.contains("untrusted runtime Z3 substitution"),
+            "expected untrusted runtime Z3 substitution from internal solver worker, got: {worker_stderr}"
+        );
+    }
+
+    let mut check_cmd = Command::new(forge_bin());
+    apply_blocked_solver_env(&mut check_cmd);
+    let blocked_check = check_cmd.args(["check"]).arg(&mai).output().unwrap();
     assert!(
         !blocked_check.status.success(),
         "positive control: solver-dependent `forge check` must fail when MAIRON_Z3 blocks Z3"
     );
     let check_stderr = String::from_utf8_lossy(&blocked_check.stderr);
+    #[cfg(windows)]
     assert!(
         check_stderr.contains("untrusted runtime Z3 substitution")
             || check_stderr.contains("solver input failed"),
-        "expected solver-blocking rejection in positive control, got: {check_stderr}"
+        "expected substitution rejection or early worker exit pipe failure from `forge check`, got: {check_stderr}"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        check_stderr.contains("untrusted runtime Z3 substitution"),
+        "expected untrusted runtime Z3 substitution from `forge check`, got: {check_stderr}"
     );
 
     // Build with the normal trusted toolchain, then delete the source file and verify
@@ -1617,10 +1643,9 @@ function main() -> natural {
     fs::remove_file(&mai).unwrap();
     assert!(!mai.exists());
 
-    let standalone = Command::new(forge_bin())
-        .env("MAIRON_Z3", unavailable_z3_path())
-        .env_remove("FORGE_TRUSTED_Z3")
-        .env_remove("FORGE_TRUSTED_Z3_SHA256")
+    let mut verify_cmd = Command::new(forge_bin());
+    apply_blocked_solver_env(&mut verify_cmd);
+    let standalone = verify_cmd
         .args(["--json", "verify"])
         .arg(&exe)
         .output()
