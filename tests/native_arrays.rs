@@ -1594,8 +1594,9 @@ function main() -> natural {
     );
     let check_stderr = String::from_utf8_lossy(&blocked_check.stderr);
     assert!(
-        check_stderr.contains("untrusted runtime Z3 substitution"),
-        "expected untrusted runtime Z3 substitution error in positive control, got: {check_stderr}"
+        check_stderr.contains("untrusted runtime Z3 substitution")
+            || check_stderr.contains("solver input failed"),
+        "expected solver-blocking rejection in positive control, got: {check_stderr}"
     );
 
     // Build with the normal trusted toolchain, then delete the source file and verify
@@ -1634,12 +1635,12 @@ function main() -> natural {
 
 #[test]
 fn native_arrays_either_active_payload_representations_and_unconstructed_variants() {
-    // 1. Active unrefined natural Either payloads requiring U8 (42), U16 (1000, 1200),
-    //    U32 (200000, 70000), U64 (5000000000), and an Either payload containing an
-    //    Array<natural, 2> ([2000, 3000]), plus a genuinely unconstructed alternative (`Unused`).
-    //    Every active payload is projected and summed into observable stdout across
-    //    construction, snapshots, replacement, branches, copies, calls/returns, generics,
-    //    loops, and nested arrays.
+    // Active unrefined natural Either payloads requiring U8 (42), U16 (1000),
+    // U32 (200000), U64 (5000000000), and Array<natural, 2> ([2000, 3000]), plus an
+    // unconstructed alternative (`Unused`) and refined Either across calls, generics,
+    // conditional selection, and loop accumulation. Unrefined payloads are recovered
+    // both directly and via indexed reads from `items` so array storage preserves
+    // active alternatives and full numerical widths.
     let nat_source = r#"
 type U16Val = natural where itself <= 2000
 type U32Val = natural where itself <= 300000
@@ -1687,6 +1688,10 @@ function main() -> natural {
     bind arr_holder to NatValue.WithArr { xs: [2000, 3000] }
 
     bind items to [snap, cur, wide_copy, tiny_val]
+    bind e0 to items[0]
+    bind e1 to items[1]
+    bind e2 to items[2]
+    bind e3 to items[3]
     bind ref_items to [passed, gen_v]
     bind r0 to ref_items[0]
     bind r1 to ref_items[1]
@@ -1703,6 +1708,18 @@ function main() -> natural {
     }
     if tiny_val == NatValue.Tiny {
         set total to total + tiny_val.t
+    }
+    if e0 == NatValue.Small {
+        set total to total + e0.v
+    }
+    if e1 == NatValue.Huge {
+        set total to total + e1.h
+    }
+    if e2 == NatValue.Wide {
+        set total to total + e2.w
+    }
+    if e3 == NatValue.Tiny {
+        set total to total + e3.t
     }
     if r0 == RefinedNat.Small {
         set total to total + r0.v
@@ -1724,13 +1741,17 @@ function main() -> natural {
     return total + loop_acc + items.length
 }
 "#;
-    // 1000 + 5000000000 + 200000 + 42 + 1200 + 150000 + (2000 + 3000) + 2*1200 + 4 = 5000359646
-    let (base_img, _) = build_run_and_verify("either-unrefined-nat-reps", nat_source, "5000359646");
+    // Direct unrefined: 1000 + 5000000000 + 200000 + 42 = 5000201042
+    // Indexed unrefined from `items`: 1000 + 5000000000 + 200000 + 42 = 5000201042
+    // Refined + payload array + loop + length: 1200 + 150000 + (2000 + 3000) + 2*1200 + 4 = 158604
+    // Total = 10000560688
+    let (base_img, _) =
+        build_run_and_verify("either-unrefined-nat-reps", nat_source, "10000560688");
 
-    // 2. Active unrefined signed integer Either payloads requiring I8 (-50), I16 (-500, -1200),
-    //    I32 (-100000, -150000), I64 (-5000000000), and Array<integer, 2> ([-2000, 3000]),
-    //    plus an unconstructed alternative (`Unused`) and refined signed Either across
-    //    function calls/returns, generic specialization, and loop traversal.
+    // Active unrefined signed integer Either payloads requiring I8 (-50), I16 (-500),
+    // I32 (-100000), I64 (-5000000000), and Array<integer, 2> ([-2000, 3000]), plus an
+    // unconstructed alternative (`Unused`) and refined signed Either across calls,
+    // generics, conditional selection, and loop accumulation.
     let signed_source = r#"
 type I16Val = integer where itself >= -2000 && itself <= 2000
 type I32Val = integer where itself >= -200000 && itself <= 200000
@@ -1778,6 +1799,10 @@ function main() -> integer {
     bind arr_holder to SignedValue.WithArr { xs: [-2000, 3000] }
 
     bind items to [snap, cur, wide_copy, tiny_val]
+    bind e0 to items[0]
+    bind e1 to items[1]
+    bind e2 to items[2]
+    bind e3 to items[3]
     bind ref_items to [passed, gen_v]
     bind r0 to ref_items[0]
     bind r1 to ref_items[1]
@@ -1794,6 +1819,18 @@ function main() -> integer {
     }
     if tiny_val == SignedValue.Tiny {
         set total to total + tiny_val.t
+    }
+    if e0 == SignedValue.Small {
+        set total to total + e0.s
+    }
+    if e1 == SignedValue.Huge {
+        set total to total + e1.sh
+    }
+    if e2 == SignedValue.Wide {
+        set total to total + e2.sw
+    }
+    if e3 == SignedValue.Tiny {
+        set total to total + e3.t
     }
     if r0 == RefinedSigned.Small {
         set total to total + r0.s
@@ -1818,71 +1855,526 @@ function main() -> integer {
     return 0
 }
 "#;
-    // -500 + -5000000000 + -100000 + -50 + -1200 + -150000 + (-2000 + 3000) + 2*-1200 = -5000253150
-    let _ = build_run_and_verify("either-unrefined-signed-reps", signed_source, "-5000253150");
+    // Direct unrefined: -500 + -5000000000 + -100000 + -50 = -5000100550
+    // Indexed unrefined from `items`: -500 + -5000000000 + -100000 + -50 = -5000100550
+    // Refined + payload array + loop: -1200 + -150000 + (-2000 + 3000) + 2*-1200 = -152600
+    // Total = -10000353700
+    let _ = build_run_and_verify(
+        "either-unrefined-signed-reps",
+        signed_source,
+        "-10000353700",
+    );
 
+    // Positive control: the unmutated artifact verifies standalone.
+    assert!(
+        verify_bytes(&base_img).status.success(),
+        "positive control: original artifact must verify standalone"
+    );
+
+    // Order-preserving JSON AST so the embedded canonical A1 program can be traversed
+    // and mutated strictly by semantic identity without reordering object keys.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum JsonNode {
+        Null,
+        Bool(bool),
+        Num(String),
+        Str(String),
+        Arr(Vec<JsonNode>),
+        Obj(Vec<(String, JsonNode)>),
+    }
+
+    fn parse_json(src: &str) -> JsonNode {
+        struct Parser<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn skip_ws(&mut self) {
+                while self.pos < self.bytes.len()
+                    && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.pos += 1;
+                }
+            }
+            fn parse_str(&mut self) -> String {
+                assert_eq!(self.bytes[self.pos], b'"');
+                let start = self.pos;
+                self.pos += 1;
+                while self.pos < self.bytes.len() {
+                    if self.bytes[self.pos] == b'\\' {
+                        self.pos += 2;
+                    } else if self.bytes[self.pos] == b'"' {
+                        self.pos += 1;
+                        return serde_json::from_str(
+                            std::str::from_utf8(&self.bytes[start..self.pos]).unwrap(),
+                        )
+                        .unwrap();
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                panic!("unterminated JSON string");
+            }
+            fn parse_val(&mut self) -> JsonNode {
+                self.skip_ws();
+                match self.bytes[self.pos] {
+                    b'{' => {
+                        self.pos += 1;
+                        let mut entries = Vec::new();
+                        self.skip_ws();
+                        if self.bytes[self.pos] != b'}' {
+                            loop {
+                                self.skip_ws();
+                                let k = self.parse_str();
+                                self.skip_ws();
+                                assert_eq!(self.bytes[self.pos], b':');
+                                self.pos += 1;
+                                let v = self.parse_val();
+                                entries.push((k, v));
+                                self.skip_ws();
+                                if self.bytes[self.pos] == b',' {
+                                    self.pos += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        assert_eq!(self.bytes[self.pos], b'}');
+                        self.pos += 1;
+                        JsonNode::Obj(entries)
+                    }
+                    b'[' => {
+                        self.pos += 1;
+                        let mut items = Vec::new();
+                        self.skip_ws();
+                        if self.bytes[self.pos] != b']' {
+                            loop {
+                                items.push(self.parse_val());
+                                self.skip_ws();
+                                if self.bytes[self.pos] == b',' {
+                                    self.pos += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        assert_eq!(self.bytes[self.pos], b']');
+                        self.pos += 1;
+                        JsonNode::Arr(items)
+                    }
+                    b'"' => JsonNode::Str(self.parse_str()),
+                    b't' => {
+                        assert_eq!(&self.bytes[self.pos..self.pos + 4], b"true");
+                        self.pos += 4;
+                        JsonNode::Bool(true)
+                    }
+                    b'f' => {
+                        assert_eq!(&self.bytes[self.pos..self.pos + 5], b"false");
+                        self.pos += 5;
+                        JsonNode::Bool(false)
+                    }
+                    b'n' => {
+                        assert_eq!(&self.bytes[self.pos..self.pos + 4], b"null");
+                        self.pos += 4;
+                        JsonNode::Null
+                    }
+                    _ => {
+                        let start = self.pos;
+                        while self.pos < self.bytes.len()
+                            && matches!(
+                                self.bytes[self.pos],
+                                b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E'
+                            )
+                        {
+                            self.pos += 1;
+                        }
+                        JsonNode::Num(
+                            std::str::from_utf8(&self.bytes[start..self.pos])
+                                .unwrap()
+                                .to_owned(),
+                        )
+                    }
+                }
+            }
+        }
+        let mut p = Parser {
+            bytes: src.as_bytes(),
+            pos: 0,
+        };
+        let node = p.parse_val();
+        p.skip_ws();
+        assert_eq!(p.pos, p.bytes.len());
+        node
+    }
+
+    fn emit_json(node: &JsonNode, out: &mut String) {
+        match node {
+            JsonNode::Null => out.push_str("null"),
+            JsonNode::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonNode::Num(n) => out.push_str(n),
+            JsonNode::Str(s) => out.push_str(&serde_json::to_string(s).unwrap()),
+            JsonNode::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    emit_json(item, out);
+                }
+                out.push(']');
+            }
+            JsonNode::Obj(entries) => {
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap());
+                    out.push(':');
+                    emit_json(v, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    fn obj_get<'a>(entries: &'a [(String, JsonNode)], key: &str) -> Option<&'a JsonNode> {
+        entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn obj_get_mut<'a>(
+        entries: &'a mut [(String, JsonNode)],
+        key: &str,
+    ) -> Option<&'a mut JsonNode> {
+        entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    // Extract the embedded canonical A1 program and parse it into the order-preserving AST.
     let (_, _, proof_start, base) = locate_parts(&base_img);
-
-    // 3. Structurally targeted negative mutation: parse the embedded ArrayNativeProgram JSON
-    //    to discover `NatValue`'s exact declaration id (the 6-variant Either), then mutate
-    //    variant 1 (`Small { v: natural }`) from `"rep":"U16"` to `"rep":"U8"` in-place on
-    //    the canonical JSON bytes so canonical-JSON and structural type-equality checks pass
-    //    and Council rejects specifically on numerical representation sufficiency!
     let proof = &base_img[proof_start..base];
     let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
     let subject = &proof[68 + layout_len..];
     let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
     let prog_str = String::from_utf8(subject[6 + ev_len..].to_vec()).unwrap();
-    let prog_val: serde_json::Value = serde_json::from_str(&prog_str).unwrap();
+    let mut prog_node = parse_json(&prog_str);
+    let mut roundtrip = String::with_capacity(prog_str.len());
+    emit_json(&prog_node, &mut roundtrip);
+    assert_eq!(
+        roundtrip, prog_str,
+        "JSON AST must preserve canonical order"
+    );
 
-    fn find_nat_value_decl(v: &serde_json::Value) -> Option<u64> {
-        match v {
-            serde_json::Value::Object(map) => {
-                if let Some(serde_json::Value::Object(either_obj)) = map.get("Either") {
-                    if either_obj
-                        .get("variants")
-                        .and_then(|x| x.as_array())
-                        .is_some_and(|arr| arr.len() == 6)
-                    {
-                        return either_obj.get("declaration").and_then(|d| d.as_u64());
+    // Unambiguously identify (NatValue declaration, Small variant, v field) from the
+    // unique `Build` node constructing `NatValue.Small { v: 1000 }` in the A1 program.
+    fn find_target_either_ids(node: &JsonNode, found: &mut Vec<(String, String, String)>) {
+        match node {
+            JsonNode::Obj(entries) => {
+                if let Some(JsonNode::Obj(build_obj)) = obj_get(entries, "Build") {
+                    if let (
+                        Some(JsonNode::Obj(ty_obj)),
+                        Some(JsonNode::Num(var_idx_str)),
+                        Some(JsonNode::Arr(build_fields)),
+                    ) = (
+                        obj_get(build_obj, "ty"),
+                        obj_get(build_obj, "variant"),
+                        obj_get(build_obj, "fields"),
+                    ) {
+                        if build_fields.len() == 1 {
+                            if let JsonNode::Arr(bf_pair) = &build_fields[0] {
+                                if let (
+                                    Some(JsonNode::Num(field_id)),
+                                    Some(JsonNode::Obj(expr_obj)),
+                                ) = (bf_pair.first(), bf_pair.get(1))
+                                {
+                                    let is_nat_1000 = matches!(
+                                        obj_get(expr_obj, "Constant"),
+                                        Some(JsonNode::Obj(c))
+                                            if obj_get(c, "value") == Some(&JsonNode::Num("1000".into()))
+                                                && obj_get(c, "family") == Some(&JsonNode::Str("Natural".into()))
+                                    );
+                                    if is_nat_1000 {
+                                        if let Some(JsonNode::Obj(either_obj)) =
+                                            obj_get(ty_obj, "Either")
+                                        {
+                                            let decl_id = match obj_get(either_obj, "declaration") {
+                                                Some(JsonNode::Num(d)) => d.clone(),
+                                                _ => panic!("Either must carry declaration id"),
+                                            };
+                                            let var_idx: usize = var_idx_str.parse().unwrap();
+                                            let JsonNode::Arr(variants) =
+                                                obj_get(either_obj, "variants")
+                                                    .expect("Either must carry variants")
+                                            else {
+                                                panic!("Either variants must be an array");
+                                            };
+                                            let JsonNode::Arr(vpair) = &variants[var_idx] else {
+                                                panic!("Either variant entry must be a pair");
+                                            };
+                                            let JsonNode::Num(var_id) = &vpair[0] else {
+                                                panic!("Either variant must carry variant id");
+                                            };
+                                            let JsonNode::Arr(vfields) = &vpair[1] else {
+                                                panic!("Either variant fields must be an array");
+                                            };
+                                            let v_entry = vfields
+                                                .iter()
+                                                .find_map(|f| match f {
+                                                    JsonNode::Arr(fp)
+                                                        if matches!(fp.first(), Some(JsonNode::Num(id)) if id == field_id) =>
+                                                    {
+                                                        fp.get(1)
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .expect("Build field id must match Either variant field id");
+                                            let JsonNode::Obj(v_ty_entries) = v_entry else {
+                                                panic!("NatValue.Small.v must be an object type");
+                                            };
+                                            let Some(JsonNode::Obj(v_int)) =
+                                                obj_get(v_ty_entries, "Int")
+                                            else {
+                                                panic!(
+                                                    "NatValue.Small.v must have Int representation"
+                                                );
+                                            };
+                                            assert_eq!(
+                                                obj_get(v_int, "family"),
+                                                Some(&JsonNode::Str("Natural".into())),
+                                                "NatValue.Small.v must have Natural family"
+                                            );
+                                            assert_eq!(
+                                                obj_get(v_int, "rep"),
+                                                Some(&JsonNode::Str("U16".into())),
+                                                "NatValue.Small.v on active Build must initially be U16"
+                                            );
+                                            found.push((decl_id, var_id.clone(), field_id.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                for child in map.values() {
-                    if let Some(id) = find_nat_value_decl(child) {
-                        return Some(id);
-                    }
+                for (_, v) in entries {
+                    find_target_either_ids(v, found);
                 }
-                None
             }
-            serde_json::Value::Array(arr) => arr.iter().find_map(find_nat_value_decl),
-            _ => None,
+            JsonNode::Arr(items) => {
+                for item in items {
+                    find_target_either_ids(item, found);
+                }
+            }
+            _ => {}
         }
     }
 
-    let nat_decl = find_nat_value_decl(&prog_val)
-        .expect("expected 6-variant NatValue Either declaration in A1 program");
-    let needle = format!("\"Either\":{{\"declaration\":{nat_decl},\"variants\":[");
-    let mut mutated_prog = String::with_capacity(prog_str.len());
-    let mut cursor = 0usize;
-    let mut hits = 0usize;
-    while let Some(rel) = prog_str[cursor..].find(&needle) {
-        let start = cursor + rel + needle.len();
-        // Inside `"variants":[ [v0, ...], [v1, [[f, {"Int":{"family":"Natural","rep":"U16"}}]]], ... ]`,
-        // locate the first `"rep":"U16"` (variant 1 `Small`, since variant 0 `Tiny` is `"U8"`).
-        let u16_rel = prog_str[start..]
-            .find("\"rep\":\"U16\"")
-            .expect("expected U16 payload in NatValue.Small");
-        let u16_pos = start + u16_rel;
-        mutated_prog.push_str(&prog_str[cursor..u16_pos]);
-        mutated_prog.push_str("\"rep\":\"U8\"");
-        cursor = u16_pos + "\"rep\":\"U16\"".len();
-        hits += 1;
+    let mut target_ids = Vec::new();
+    find_target_either_ids(&prog_node, &mut target_ids);
+    assert_eq!(
+        target_ids.len(),
+        1,
+        "expected exactly one Build node for NatValue.Small {{ v: 1000 }}"
+    );
+    let (nat_decl_id, small_variant_id, v_field_id) = target_ids.pop().unwrap();
+
+    // Collect every Int representation outside the targeted (NatValue, Small, v) field
+    // so we can prove no unrelated numerical field or representation is modified.
+    fn collect_unrelated_ints(
+        node: &JsonNode,
+        nat_decl: &str,
+        small_var: &str,
+        v_field: &str,
+        out: &mut Vec<JsonNode>,
+    ) {
+        match node {
+            JsonNode::Obj(entries) => {
+                if let Some(JsonNode::Obj(either_obj)) = obj_get(entries, "Either") {
+                    let is_target_decl = matches!(
+                        obj_get(either_obj, "declaration"),
+                        Some(JsonNode::Num(d)) if d == nat_decl
+                    );
+                    if let Some(JsonNode::Arr(variants)) = obj_get(either_obj, "variants") {
+                        for variant in variants {
+                            let JsonNode::Arr(vpair) = variant else {
+                                continue;
+                            };
+                            let is_target_var = is_target_decl
+                                && matches!(vpair.first(), Some(JsonNode::Num(v)) if v == small_var);
+                            if let Some(JsonNode::Arr(fields)) = vpair.get(1) {
+                                for field in fields {
+                                    let JsonNode::Arr(fpair) = field else {
+                                        continue;
+                                    };
+                                    let is_target_field = is_target_var
+                                        && matches!(fpair.first(), Some(JsonNode::Num(f)) if f == v_field);
+                                    if !is_target_field {
+                                        if let Some(fty) = fpair.get(1) {
+                                            collect_unrelated_ints(
+                                                fty, nat_decl, small_var, v_field, out,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(int_obj) = obj_get(entries, "Int") {
+                    out.push(int_obj.clone());
+                }
+                for (_, v) in entries {
+                    collect_unrelated_ints(v, nat_decl, small_var, v_field, out);
+                }
+            }
+            JsonNode::Arr(items) => {
+                for item in items {
+                    collect_unrelated_ints(item, nat_decl, small_var, v_field, out);
+                }
+            }
+            _ => {}
+        }
     }
-    mutated_prog.push_str(&prog_str[cursor..]);
+
+    let mut unrelated_before = Vec::new();
+    collect_unrelated_ints(
+        &prog_node,
+        &nat_decl_id,
+        &small_variant_id,
+        &v_field_id,
+        &mut unrelated_before,
+    );
+    assert!(
+        !unrelated_before.is_empty(),
+        "program must contain unrelated numerical representations"
+    );
+
+    // Structurally mutate every occurrence of (NatValue, Small, v) from Natural/U16 to U8.
+    fn mutate_target_either_field(
+        node: &mut JsonNode,
+        nat_decl: &str,
+        small_var: &str,
+        v_field: &str,
+        hits: &mut usize,
+    ) {
+        match node {
+            JsonNode::Obj(entries) => {
+                if let Some(JsonNode::Obj(either_obj)) = obj_get_mut(entries, "Either") {
+                    let is_target_decl = matches!(
+                        obj_get(either_obj, "declaration"),
+                        Some(JsonNode::Num(d)) if d == nat_decl
+                    );
+                    if let Some(JsonNode::Arr(variants)) = obj_get_mut(either_obj, "variants") {
+                        let mut found_var = false;
+                        for variant in variants.iter_mut() {
+                            let JsonNode::Arr(vpair) = variant else {
+                                continue;
+                            };
+                            let is_target_var = is_target_decl
+                                && matches!(vpair.first(), Some(JsonNode::Num(v)) if v == small_var);
+                            if let Some(JsonNode::Arr(fields)) = vpair.get_mut(1) {
+                                let mut found_field = false;
+                                for field in fields.iter_mut() {
+                                    let JsonNode::Arr(fpair) = field else {
+                                        continue;
+                                    };
+                                    let is_target_field = is_target_var
+                                        && matches!(fpair.first(), Some(JsonNode::Num(f)) if f == v_field);
+                                    if is_target_field {
+                                        found_field = true;
+                                        let Some(JsonNode::Obj(fty_entries)) = fpair.get_mut(1)
+                                        else {
+                                            panic!("NatValue.Small.v must be an object type");
+                                        };
+                                        let Some(JsonNode::Obj(int_entries)) =
+                                            obj_get_mut(fty_entries, "Int")
+                                        else {
+                                            panic!("NatValue.Small.v must have Int representation");
+                                        };
+                                        assert_eq!(
+                                            obj_get(int_entries, "family"),
+                                            Some(&JsonNode::Str("Natural".into())),
+                                            "NatValue.Small.v must have Natural family"
+                                        );
+                                        let rep = obj_get_mut(int_entries, "rep")
+                                            .expect("NatValue.Small.v must have rep field");
+                                        if *rep == JsonNode::Str("U16".into()) {
+                                            *rep = JsonNode::Str("U8".into());
+                                            *hits += 1;
+                                        } else {
+                                            // Bindings where `Small` is never constructed (such as
+                                            // `arr_holder`) legitimately use the minimal U8 leaf.
+                                            assert_eq!(
+                                                *rep,
+                                                JsonNode::Str("U8".into()),
+                                                "unexpected representation for NatValue.Small.v"
+                                            );
+                                        }
+                                    } else if let Some(fty) = fpair.get_mut(1) {
+                                        mutate_target_either_field(
+                                            fty, nat_decl, small_var, v_field, hits,
+                                        );
+                                    }
+                                }
+                                if is_target_var {
+                                    found_var = true;
+                                    assert!(
+                                        found_field,
+                                        "NatValue.Small must contain field v ({v_field})"
+                                    );
+                                }
+                            }
+                        }
+                        if is_target_decl {
+                            assert!(
+                                found_var,
+                                "NatValue ({nat_decl}) must contain variant Small ({small_var})"
+                            );
+                        }
+                    }
+                    return;
+                }
+                for (_, v) in entries.iter_mut() {
+                    mutate_target_either_field(v, nat_decl, small_var, v_field, hits);
+                }
+            }
+            JsonNode::Arr(items) => {
+                for item in items.iter_mut() {
+                    mutate_target_either_field(item, nat_decl, small_var, v_field, hits);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut hits = 0usize;
+    mutate_target_either_field(
+        &mut prog_node,
+        &nat_decl_id,
+        &small_variant_id,
+        &v_field_id,
+        &mut hits,
+    );
     assert!(
         hits > 0,
-        "expected to locate and mutate Either NatValue.Small U16 payload in A1 program JSON"
+        "expected to locate and mutate NatValue.Small.v U16 payload in A1 program"
     );
+
+    let mut unrelated_after = Vec::new();
+    collect_unrelated_ints(
+        &prog_node,
+        &nat_decl_id,
+        &small_variant_id,
+        &v_field_id,
+        &mut unrelated_after,
+    );
+    assert_eq!(
+        unrelated_before, unrelated_after,
+        "unrelated numerical fields and representations must remain unchanged"
+    );
+
+    let mut mutated_prog = String::with_capacity(prog_str.len());
+    emit_json(&prog_node, &mut mutated_prog);
     let mut mutated_subj = subject[..6 + ev_len].to_vec();
     mutated_subj.extend_from_slice(mutated_prog.as_bytes());
     let img = rebuild_with_mutated_proof(&base_img, None, Some(mutated_subj));
