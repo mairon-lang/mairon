@@ -408,3 +408,24 @@ Proof.
     + inversion Heq; subst. split; [apply Z.le_max_l | apply Nat.le_max_l].
     + destruct (IH b d Hin) as [Hb Hd]. split; lia.
 Qed.
+
+(* Compact aligned final extent: `align_up end align` is the unique minimal
+   multiple of `align` that is at least `end`, leaving strictly less than
+   `align` bytes of trailing padding. *)
+Lemma align_up_minimal : forall off align s,
+  0 <= off -> 0 < align ->
+  off <= s -> s mod align = 0 ->
+  align_up off align <= s /\ align_up off align < off + align.
+Proof.
+  intros off align s Hoff Halign Hos Hsmod.
+  unfold align_up.
+  destruct (align <=? 0) eqn:E; [apply Z.leb_le in E; lia|].
+  assert (Hmod : 0 <= off mod align < align) by (apply Z.mod_pos_bound; lia).
+  pose proof (Z.div_mod off align ltac:(lia)) as Hdm_off.
+  pose proof (Z.div_mod s align ltac:(lia)) as Hdm_s.
+  destruct (off mod align =? 0) eqn:R.
+  - apply Z.eqb_eq in R. lia.
+  - apply Z.eqb_neq in R. split; [|lia].
+    assert (Hlt : off / align < s / align) by nia.
+    nia.
+Qed.

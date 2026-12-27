@@ -362,4 +362,80 @@ fn project_wide_array_specialization_boundary_and_deduplication() {
         "expected specialization limit diagnostic, got: {}",
         err.2.text
     );
+
+    // Independently exercise Council's own specialization slot enforcement by giving each
+    // module's producer pass its own fresh budget so both producer calls succeed, then
+    // sharing one project-wide `slots` counter across Council's `expand_in_project`.
+    let run_council_only =
+        |c1: usize, c2: usize, dup: bool| -> std::result::Result<usize, crate::Diagnostic> {
+            let s1 = make_mod("A", c1, dup);
+            let s2 = make_mod("B", c2, dup);
+            let t1 = lexer::lex(&s1).unwrap();
+            let mut t2 = lexer::lex(&s2).unwrap();
+            let start2 = s1.len() + 1;
+            for tok in &mut t2 {
+                tok.offset += start2;
+            }
+            let (p1, tpl1) = parser::arrays::parse_templates(&t1, s1.len()).unwrap();
+            let (p2, tpl2) = parser::arrays::parse_templates(&t2, start2 + s2.len()).unwrap();
+            // Both producer passes succeed independently (each module has <= 513 specializations).
+            let mut rem1 = crate::budget::TOKENS - t1.len();
+            let r1 = array_instances_in_project(
+                &p1,
+                &tpl1,
+                t1.len(),
+                &mut rem1,
+                &mut Specializations::default(),
+            )
+            .expect("producer must accept 512-specialization module");
+            let mut rem2 = crate::budget::TOKENS - t2.len();
+            let r2 = array_instances_in_project(
+                &p2,
+                &tpl2,
+                t2.len(),
+                &mut rem2,
+                &mut Specializations::default(),
+            )
+            .expect("producer must accept <=513-specialization module");
+
+            let mut slots = crate::instance::MAX_SPECIALIZATIONS;
+            let mut fuel = crate::budget::GENERIC_WORK;
+            let mut exp_tokens = crate::budget::TOKENS;
+            let mut exp_bytes = crate::budget::SOURCE_BYTES;
+            let _ = crate::council::generic::arrays::expand_in_project(
+                &t1,
+                &p1,
+                &tpl1,
+                &r1,
+                &mut slots,
+                &mut fuel,
+                &mut exp_tokens,
+                &mut exp_bytes,
+            )?;
+            let _ = crate::council::generic::arrays::expand_in_project(
+                &t2,
+                &p2,
+                &tpl2,
+                &r2,
+                &mut slots,
+                &mut fuel,
+                &mut exp_tokens,
+                &mut exp_bytes,
+            )?;
+            Ok(slots)
+        };
+
+    // Below limit (1,023 = 511 + 512) leaves 1 slot remaining.
+    assert_eq!(run_council_only(511, 512, false).unwrap(), 1);
+    // Exact limit (1,024 = 512 + 512 with duplicate calls) succeeds with 0 slots remaining.
+    assert_eq!(run_council_only(512, 512, true).unwrap(), 0);
+    // Over limit (1,025 = 512 + 513) reaches Council and fails specifically on Council's
+    // project-wide specialization slot counter.
+    let council_err = run_council_only(512, 513, false).unwrap_err();
+    assert_eq!(council_err.2.code, "F1502");
+    assert!(
+        council_err.2.text.contains("specialization"),
+        "expected Council specialization limit diagnostic, got: {}",
+        council_err.2.text
+    );
 }

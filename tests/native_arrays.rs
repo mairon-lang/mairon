@@ -23,6 +23,13 @@ fn forge_bin() -> &'static str {
     env!("CARGO_BIN_EXE_forge")
 }
 
+/// Nonexistent path passed via `MAIRON_Z3` to prove standalone verification never
+/// invokes Z3 (`src/solver.rs` rejects any runtime `MAIRON_Z3` override before
+/// touching the compiled-in trusted Z3 binary).
+fn unavailable_z3_path() -> PathBuf {
+    std::env::temp_dir().join("mairon-unavailable-z3-for-standalone-verify")
+}
+
 /// Build a single-module Mairon array program, execute the native binary,
 /// assert its stdout equals `expected`, verify standalone `forge verify` (with
 /// NO source file and NO Z3), and verify `forge verify --source`.
@@ -90,6 +97,7 @@ fn build_run_and_verify(label: &str, source: &str, expected: &str) -> (Vec<u8>, 
     fs::remove_file(&mai).unwrap();
     assert!(!mai.exists());
     let verify_standalone = Command::new(forge_bin())
+        .env("MAIRON_Z3", unavailable_z3_path())
         .env_remove("FORGE_TRUSTED_Z3")
         .env_remove("FORGE_TRUSTED_Z3_SHA256")
         .args(["--json", "verify"])
@@ -118,6 +126,7 @@ fn verify_bytes(bytes: &[u8]) -> std::process::Output {
     let exe = dir.join(format!("mutated{}", std::env::consts::EXE_SUFFIX));
     fs::write(&exe, bytes).unwrap();
     let out = Command::new(forge_bin())
+        .env("MAIRON_Z3", unavailable_z3_path())
         .env_remove("FORGE_TRUSTED_Z3")
         .env_remove("FORGE_TRUSTED_Z3_SHA256")
         .args(["--json", "verify"])
@@ -220,11 +229,21 @@ fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected
         String::from_utf8_lossy(&v_src.stderr)
     );
 
-    // Standalone verification without source or Z3
+    // Standalone verification without source or Z3.
     for (name, _) in files {
-        let _ = fs::remove_file(dir.join(name));
+        let p = dir.join(name);
+        assert!(
+            p.exists(),
+            "{label}: source file {name} missing before removal"
+        );
+        fs::remove_file(&p).unwrap();
+        assert!(
+            !p.exists(),
+            "{label}: source file {name} still exists after removal"
+        );
     }
     let v_std = Command::new(forge_bin())
+        .env("MAIRON_Z3", unavailable_z3_path())
         .env_remove("FORGE_TRUSTED_Z3")
         .env_remove("FORGE_TRUSTED_Z3_SHA256")
         .args(["--json", "verify"])
@@ -1544,61 +1563,334 @@ fn native_arrays_entry_rooted_reachability_and_multi_level_imports() {
 }
 
 #[test]
-fn native_arrays_either_active_payload_representations_and_unconstructed_variants() {
-    // Active unrefined payloads requiring U16, U32, U64, and signed I16,
-    // variant replacement after init, branch-dependent variants, snapshots,
-    // and a genuinely unconstructed alternative (`Unused`).
+fn native_arrays_standalone_verify_proven_solver_free_with_positive_control() {
+    let dir = temp_dir("z3-positive-control");
+    let mai = dir.join("main.mai");
+    let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let source = r#"
-either Value {
+type Byte = natural where itself <= 255
+
+function main() -> natural {
+    bind a: Array<Byte, 2> to [10, 20]
+    return a[0] + a[1]
+}
+"#;
+    fs::write(&mai, source).unwrap();
+
+    // Positive control: a genuinely solver-dependent `forge check` MUST fail under the
+    // exact same `MAIRON_Z3` environment used for standalone `forge verify`, proving that
+    // Z3 acquisition is truly blocked in child processes.
+    let blocked_check = Command::new(forge_bin())
+        .env("MAIRON_Z3", unavailable_z3_path())
+        .env_remove("FORGE_TRUSTED_Z3")
+        .env_remove("FORGE_TRUSTED_Z3_SHA256")
+        .args(["check"])
+        .arg(&mai)
+        .output()
+        .unwrap();
+    assert!(
+        !blocked_check.status.success(),
+        "positive control: solver-dependent `forge check` must fail when MAIRON_Z3 blocks Z3"
+    );
+    let check_stderr = String::from_utf8_lossy(&blocked_check.stderr);
+    assert!(
+        check_stderr.contains("untrusted runtime Z3 substitution"),
+        "expected untrusted runtime Z3 substitution error in positive control, got: {check_stderr}"
+    );
+
+    // Build with the normal trusted toolchain, then delete the source file and verify
+    // standalone under the exact same solver-blocking environment.
+    let build = Command::new(forge_bin())
+        .args(["--json", "build"])
+        .arg(&mai)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(mai.exists());
+    fs::remove_file(&mai).unwrap();
+    assert!(!mai.exists());
+
+    let standalone = Command::new(forge_bin())
+        .env("MAIRON_Z3", unavailable_z3_path())
+        .env_remove("FORGE_TRUSTED_Z3")
+        .env_remove("FORGE_TRUSTED_Z3_SHA256")
+        .args(["--json", "verify"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        standalone.status.success(),
+        "standalone verify must succeed under solver-blocking MAIRON_Z3 env:\n{}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_arrays_either_active_payload_representations_and_unconstructed_variants() {
+    // 1. Active unrefined natural Either payloads requiring U8 (42), U16 (1000, 1200),
+    //    U32 (200000, 70000), U64 (5000000000), and an Either payload containing an
+    //    Array<natural, 2> ([2000, 3000]), plus a genuinely unconstructed alternative (`Unused`).
+    //    Every active payload is projected and summed into observable stdout across
+    //    construction, snapshots, replacement, branches, copies, calls/returns, generics,
+    //    loops, and nested arrays.
+    let nat_source = r#"
+type U16Val = natural where itself <= 2000
+type U32Val = natural where itself <= 300000
+
+either NatValue {
+    Tiny { t: natural }
     Small { v: natural }
     Wide { w: natural }
-    Signed { s: integer }
+    Huge { h: natural }
+    WithArr { xs: Array<natural, 2> }
     Unused { z: natural }
 }
 
-function main() -> integer {
-    start cur at Value.Small { v: 1000 }
+either RefinedNat {
+    Small { v: U16Val }
+    Wide { w: U32Val }
+}
+
+function relay(x: RefinedNat) -> RefinedNat {
+    return x
+}
+
+function id_val<T>(x: T) -> T {
+    return x
+}
+
+function main() -> natural {
+    start cur at NatValue.Small { v: 1000 }
     bind snap to cur
-    set cur to Value.Wide { w: 5000000000 }
-    start branch_val at Value.Wide { w: 100000 }
+    set cur to NatValue.Huge { h: 5000000000 }
+
+    bind wide_val to NatValue.Wide { w: 200000 }
+    bind wide_copy to wide_val
+    bind tiny_val to NatValue.Tiny { t: 42 }
+
+    start ref_branch at RefinedNat.Small { v: 1200 }
     if 1 > 2 {
-        set branch_val to Value.Wide { w: 200000 }
+        set ref_branch to RefinedNat.Small { v: 1300 }
     } else {
-        set branch_val to Value.Signed { s: -500 }
+        set ref_branch to RefinedNat.Wide { w: 150000 }
     }
-    bind neg to Value.Signed { s: -500 }
-    bind items to [snap, cur, branch_val, neg]
-    if snap == Value.Small {
-        if cur == Value.Wide {
-            if neg == Value.Signed {
-                if items.length == 4 {
-                    return neg.s + 1000
-                }
-            }
+
+    bind passed to relay(RefinedNat.Small { v: 1200 })
+    bind gen_v to id_val(ref_branch)
+    bind arr_holder to NatValue.WithArr { xs: [2000, 3000] }
+
+    bind items to [snap, cur, wide_copy, tiny_val]
+    bind ref_items to [passed, gen_v]
+    bind r0 to ref_items[0]
+    bind r1 to ref_items[1]
+
+    start total at 0
+    if snap == NatValue.Small {
+        set total to total + snap.v
+    }
+    if cur == NatValue.Huge {
+        set total to total + cur.h
+    }
+    if wide_copy == NatValue.Wide {
+        set total to total + wide_copy.w
+    }
+    if tiny_val == NatValue.Tiny {
+        set total to total + tiny_val.t
+    }
+    if r0 == RefinedNat.Small {
+        set total to total + r0.v
+    }
+    if r1 == RefinedNat.Wide {
+        set total to total + r1.w
+    }
+    if arr_holder == NatValue.WithArr {
+        set total to total + arr_holder.xs[0] + arr_holder.xs[1]
+    }
+    start loop_acc at 0
+    start i at 0
+    while i < 2 {
+        if r0 == RefinedNat.Small {
+            set loop_acc to loop_acc + r0.v
         }
+        set i to i + 1
+    }
+    return total + loop_acc + items.length
+}
+"#;
+    // 1000 + 5000000000 + 200000 + 42 + 1200 + 150000 + (2000 + 3000) + 2*1200 + 4 = 5000359646
+    let (base_img, _) = build_run_and_verify("either-unrefined-nat-reps", nat_source, "5000359646");
+
+    // 2. Active unrefined signed integer Either payloads requiring I8 (-50), I16 (-500, -1200),
+    //    I32 (-100000, -150000), I64 (-5000000000), and Array<integer, 2> ([-2000, 3000]),
+    //    plus an unconstructed alternative (`Unused`) and refined signed Either across
+    //    function calls/returns, generic specialization, and loop traversal.
+    let signed_source = r#"
+type I16Val = integer where itself >= -2000 && itself <= 2000
+type I32Val = integer where itself >= -200000 && itself <= 200000
+
+either SignedValue {
+    Tiny { t: integer }
+    Small { s: integer }
+    Wide { sw: integer }
+    Huge { sh: integer }
+    WithArr { xs: Array<integer, 2> }
+    Unused { z: integer }
+}
+
+either RefinedSigned {
+    Small { s: I16Val }
+    Wide { sw: I32Val }
+}
+
+function relay(x: RefinedSigned) -> RefinedSigned {
+    return x
+}
+
+function id_val<T>(x: T) -> T {
+    return x
+}
+
+function main() -> integer {
+    start cur at SignedValue.Small { s: -500 }
+    bind snap to cur
+    set cur to SignedValue.Huge { sh: -5000000000 }
+
+    bind wide_val to SignedValue.Wide { sw: -100000 }
+    bind wide_copy to wide_val
+    bind tiny_val to SignedValue.Tiny { t: -50 }
+
+    start ref_branch at RefinedSigned.Small { s: -1200 }
+    if 1 > 2 {
+        set ref_branch to RefinedSigned.Small { s: -1300 }
+    } else {
+        set ref_branch to RefinedSigned.Wide { sw: -150000 }
+    }
+
+    bind passed to relay(RefinedSigned.Small { s: -1200 })
+    bind gen_v to id_val(ref_branch)
+    bind arr_holder to SignedValue.WithArr { xs: [-2000, 3000] }
+
+    bind items to [snap, cur, wide_copy, tiny_val]
+    bind ref_items to [passed, gen_v]
+    bind r0 to ref_items[0]
+    bind r1 to ref_items[1]
+
+    start total: integer at 0
+    if snap == SignedValue.Small {
+        set total to total + snap.s
+    }
+    if cur == SignedValue.Huge {
+        set total to total + cur.sh
+    }
+    if wide_copy == SignedValue.Wide {
+        set total to total + wide_copy.sw
+    }
+    if tiny_val == SignedValue.Tiny {
+        set total to total + tiny_val.t
+    }
+    if r0 == RefinedSigned.Small {
+        set total to total + r0.s
+    }
+    if r1 == RefinedSigned.Wide {
+        set total to total + r1.sw
+    }
+    if arr_holder == SignedValue.WithArr {
+        set total to total + arr_holder.xs[0] + arr_holder.xs[1]
+    }
+    start loop_acc: integer at 0
+    start i at 0
+    while i < 2 {
+        if r0 == RefinedSigned.Small {
+            set loop_acc to loop_acc + r0.s
+        }
+        set i to i + 1
+    }
+    if items.length == 4 {
+        return total + loop_acc
     }
     return 0
 }
 "#;
-    let (base_img, _) = build_run_and_verify("either-unrefined-reps", source, "500");
+    // -500 + -5000000000 + -100000 + -50 + -1200 + -150000 + (-2000 + 3000) + 2*-1200 = -5000253150
+    let _ = build_run_and_verify("either-unrefined-signed-reps", signed_source, "-5000253150");
+
     let (_, _, proof_start, base) = locate_parts(&base_img);
 
-    // Negative: weaken claimed IntRep of active unrefined Either payload (`"U16"` -> `"U8"`)
-    // in the A1 program with recomputed digests; Council must independently reject!
+    // 3. Structurally targeted negative mutation: parse the embedded ArrayNativeProgram JSON
+    //    to discover `NatValue`'s exact declaration id (the 6-variant Either), then mutate
+    //    variant 1 (`Small { v: natural }`) from `"rep":"U16"` to `"rep":"U8"` in-place on
+    //    the canonical JSON bytes so canonical-JSON and structural type-equality checks pass
+    //    and Council rejects specifically on numerical representation sufficiency!
     let proof = &base_img[proof_start..base];
     let layout_len = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
     let subject = &proof[68 + layout_len..];
     let ev_len = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
     let prog_str = String::from_utf8(subject[6 + ev_len..].to_vec()).unwrap();
-    assert!(prog_str.contains("\"U16\""));
+    let prog_val: serde_json::Value = serde_json::from_str(&prog_str).unwrap();
+
+    fn find_nat_value_decl(v: &serde_json::Value) -> Option<u64> {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(either_obj)) = map.get("Either") {
+                    if either_obj
+                        .get("variants")
+                        .and_then(|x| x.as_array())
+                        .is_some_and(|arr| arr.len() == 6)
+                    {
+                        return either_obj.get("declaration").and_then(|d| d.as_u64());
+                    }
+                }
+                for child in map.values() {
+                    if let Some(id) = find_nat_value_decl(child) {
+                        return Some(id);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(arr) => arr.iter().find_map(find_nat_value_decl),
+            _ => None,
+        }
+    }
+
+    let nat_decl = find_nat_value_decl(&prog_val)
+        .expect("expected 6-variant NatValue Either declaration in A1 program");
+    let needle = format!("\"Either\":{{\"declaration\":{nat_decl},\"variants\":[");
+    let mut mutated_prog = String::with_capacity(prog_str.len());
+    let mut cursor = 0usize;
+    let mut hits = 0usize;
+    while let Some(rel) = prog_str[cursor..].find(&needle) {
+        let start = cursor + rel + needle.len();
+        // Inside `"variants":[ [v0, ...], [v1, [[f, {"Int":{"family":"Natural","rep":"U16"}}]]], ... ]`,
+        // locate the first `"rep":"U16"` (variant 1 `Small`, since variant 0 `Tiny` is `"U8"`).
+        let u16_rel = prog_str[start..]
+            .find("\"rep\":\"U16\"")
+            .expect("expected U16 payload in NatValue.Small");
+        let u16_pos = start + u16_rel;
+        mutated_prog.push_str(&prog_str[cursor..u16_pos]);
+        mutated_prog.push_str("\"rep\":\"U8\"");
+        cursor = u16_pos + "\"rep\":\"U16\"".len();
+        hits += 1;
+    }
+    mutated_prog.push_str(&prog_str[cursor..]);
+    assert!(
+        hits > 0,
+        "expected to locate and mutate Either NatValue.Small U16 payload in A1 program JSON"
+    );
     let mut mutated_subj = subject[..6 + ev_len].to_vec();
-    mutated_subj.extend_from_slice(prog_str.replacen("\"U16\"", "\"U8\"", 1).as_bytes());
+    mutated_subj.extend_from_slice(mutated_prog.as_bytes());
     let img = rebuild_with_mutated_proof(&base_img, None, Some(mutated_subj));
     let out = verify_bytes(&img);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("representation") || stderr.contains("disagrees"),
-        "expected independent Either payload representation rejection, got: {stderr}"
+        stderr.contains("destination representation cannot hold verified expression bounds"),
+        "expected independent Either payload numerical sufficiency rejection, got: {stderr}"
     );
 }

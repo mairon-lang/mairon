@@ -621,109 +621,13 @@ impl<'a, 'r> Lowerer<'a, 'r> {
             self.collect_body(&f.body, fn_id);
         }
 
-        // Index copy edges by source owner in deterministic order and run a budgeted
-        // worklist fixed point for both numerical bounds and constructed Either variants.
-        // Termination with an empty queue proves convergence; budget exhaustion fails closed.
-        type CopyTarget = (usize, Vec<usize>, Vec<usize>);
-        let mut by_src: BTreeMap<usize, Vec<CopyTarget>> = BTreeMap::new();
-        for (dst_owner, dst_prefix, src_owner, src_prefix) in &self.copy_edges {
-            by_src.entry(*src_owner).or_default().push((
-                *dst_owner,
-                dst_prefix.clone(),
-                src_prefix.clone(),
-            ));
-        }
-        let mut queue: VecDeque<LeafKey> = VecDeque::new();
-        let mut in_queue: BTreeSet<LeafKey> = BTreeSet::new();
-        for key in self.leaf_bounds.keys() {
-            if in_queue.insert(key.clone()) {
-                queue.push_back(key.clone());
-            }
-        }
-        let mut work = crate::budget::GENERIC_WORK;
-        let charge = |work: &mut usize| -> Result<(), Diagnostic> {
-            *work = work.checked_sub(1).ok_or_else(|| {
-                Diagnostic(
-                    0,
-                    1,
-                    crate::Message {
-                        code: "F1502",
-                        category: "resource-limit",
-                        details: None,
-                        text: "native representation bound propagation budget exhausted".into(),
-                    },
-                )
-            })?;
-            Ok(())
-        };
-        while let Some(key) = queue.pop_front() {
-            in_queue.remove(&key);
-            let b = self.leaf_bounds[&key];
-            let (src_owner, ref src_path) = key;
-            let Some(edges) = by_src.get(&src_owner) else {
-                continue;
-            };
-            for (dst_owner, dst_prefix, src_prefix) in edges {
-                charge(&mut work)?;
-                if src_path.starts_with(src_prefix) {
-                    let mut new_path = dst_prefix.clone();
-                    new_path.extend_from_slice(&src_path[src_prefix.len()..]);
-                    if new_path.len() > MAX_LAYOUT_DEPTH {
-                        return Err(Diagnostic(
-                            0,
-                            1,
-                            crate::Message {
-                                code: "F1502",
-                                category: "resource-limit",
-                                details: None,
-                                text: "native representation path depth exceeds limit".into(),
-                            },
-                        ));
-                    }
-                    let dst_key = (*dst_owner, new_path);
-                    let prev = self.leaf_bounds.get(&dst_key).copied();
-                    join_opt_bounds(&mut self.leaf_bounds, dst_key.clone(), b);
-                    if self.leaf_bounds.get(&dst_key).copied() != prev
-                        && in_queue.insert(dst_key.clone())
-                    {
-                        queue.push_back(dst_key);
-                    }
-                }
-            }
-        }
-
-        // Propagate constructed Either alternatives through the same copy graph.
-        let mut vqueue: VecDeque<VariantKey> = self.constructed_variants.iter().cloned().collect();
-        while let Some(vkey) = vqueue.pop_front() {
-            let (src_owner, ref src_path, variant_idx) = vkey;
-            let Some(edges) = by_src.get(&src_owner) else {
-                continue;
-            };
-            for (dst_owner, dst_prefix, src_prefix) in edges {
-                charge(&mut work)?;
-                if src_path.starts_with(src_prefix) {
-                    let mut new_path = dst_prefix.clone();
-                    new_path.extend_from_slice(&src_path[src_prefix.len()..]);
-                    if new_path.len() > MAX_LAYOUT_DEPTH {
-                        return Err(Diagnostic(
-                            0,
-                            1,
-                            crate::Message {
-                                code: "F1502",
-                                category: "resource-limit",
-                                details: None,
-                                text: "native representation path depth exceeds limit".into(),
-                            },
-                        ));
-                    }
-                    let dst_vkey = (*dst_owner, new_path, variant_idx);
-                    if self.constructed_variants.insert(dst_vkey.clone()) {
-                        vqueue.push_back(dst_vkey);
-                    }
-                }
-            }
-        }
-        Ok(())
+        propagate_fixed_point(
+            &mut self.leaf_bounds,
+            &mut self.constructed_variants,
+            &self.copy_edges,
+            crate::budget::GENERIC_WORK,
+        )
+        .map(|_| ())
     }
 
     fn collect_body(&mut self, body: &Body<'a>, fn_id: usize) {
@@ -1969,4 +1873,162 @@ pub(crate) fn lower(
         entry_return_bounds,
         functions,
     })
+}
+
+/// Run the deterministic budgeted worklist fixed point for numerical leaf bounds
+/// and constructed Either variants across copy edges, returning remaining work.
+fn propagate_fixed_point(
+    leaf_bounds: &mut BTreeMap<LeafKey, Bounds>,
+    constructed_variants: &mut BTreeSet<VariantKey>,
+    copy_edges: &[(usize, Vec<usize>, usize, Vec<usize>)],
+    mut work: usize,
+) -> Result<usize, Diagnostic> {
+    type CopyTarget = (usize, Vec<usize>, Vec<usize>);
+    let mut by_src: BTreeMap<usize, Vec<CopyTarget>> = BTreeMap::new();
+    for (dst_owner, dst_prefix, src_owner, src_prefix) in copy_edges {
+        by_src.entry(*src_owner).or_default().push((
+            *dst_owner,
+            dst_prefix.clone(),
+            src_prefix.clone(),
+        ));
+    }
+    let mut queue: VecDeque<LeafKey> = VecDeque::new();
+    let mut in_queue: BTreeSet<LeafKey> = BTreeSet::new();
+    for key in leaf_bounds.keys() {
+        if in_queue.insert(key.clone()) {
+            queue.push_back(key.clone());
+        }
+    }
+    let charge = |work: &mut usize| -> Result<(), Diagnostic> {
+        *work = work.checked_sub(1).ok_or_else(|| {
+            Diagnostic(
+                0,
+                1,
+                crate::Message {
+                    code: "F1502",
+                    category: "resource-limit",
+                    details: None,
+                    text: "native representation bound propagation budget exhausted".into(),
+                },
+            )
+        })?;
+        Ok(())
+    };
+    while let Some(key) = queue.pop_front() {
+        in_queue.remove(&key);
+        let b = leaf_bounds[&key];
+        let (src_owner, ref src_path) = key;
+        let Some(edges) = by_src.get(&src_owner) else {
+            continue;
+        };
+        for (dst_owner, dst_prefix, src_prefix) in edges {
+            charge(&mut work)?;
+            if src_path.starts_with(src_prefix) {
+                let mut new_path = dst_prefix.clone();
+                new_path.extend_from_slice(&src_path[src_prefix.len()..]);
+                if new_path.len() > MAX_LAYOUT_DEPTH {
+                    return Err(Diagnostic(
+                        0,
+                        1,
+                        crate::Message {
+                            code: "F1502",
+                            category: "resource-limit",
+                            details: None,
+                            text: "native representation path depth exceeds limit".into(),
+                        },
+                    ));
+                }
+                let dst_key = (*dst_owner, new_path);
+                let prev = leaf_bounds.get(&dst_key).copied();
+                join_opt_bounds(leaf_bounds, dst_key.clone(), b);
+                if leaf_bounds.get(&dst_key).copied() != prev && in_queue.insert(dst_key.clone()) {
+                    queue.push_back(dst_key);
+                }
+            }
+        }
+    }
+
+    let mut vqueue: VecDeque<VariantKey> = constructed_variants.iter().cloned().collect();
+    while let Some(vkey) = vqueue.pop_front() {
+        let (src_owner, ref src_path, variant_idx) = vkey;
+        let Some(edges) = by_src.get(&src_owner) else {
+            continue;
+        };
+        for (dst_owner, dst_prefix, src_prefix) in edges {
+            charge(&mut work)?;
+            if src_path.starts_with(src_prefix) {
+                let mut new_path = dst_prefix.clone();
+                new_path.extend_from_slice(&src_path[src_prefix.len()..]);
+                if new_path.len() > MAX_LAYOUT_DEPTH {
+                    return Err(Diagnostic(
+                        0,
+                        1,
+                        crate::Message {
+                            code: "F1502",
+                            category: "resource-limit",
+                            details: None,
+                            text: "native representation path depth exceeds limit".into(),
+                        },
+                    ));
+                }
+                let dst_vkey = (*dst_owner, new_path, variant_idx);
+                if constructed_variants.insert(dst_vkey.clone()) {
+                    vqueue.push_back(dst_vkey);
+                }
+            }
+        }
+    }
+    Ok(work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn representation_propagation_exact_budget_exhaustion_and_shared_variant_accounting() {
+        // 5-node chain 0 -> 1 -> 2 -> 3 -> 4 with widening at node 2 and a constructed
+        // variant at node 0: 4 bound edges + 4 variant edges + 2 widening edges = exact work.
+        let edges: Vec<(usize, Vec<usize>, usize, Vec<usize>)> = vec![
+            (1, vec![], 0, vec![]),
+            (2, vec![], 1, vec![]),
+            (3, vec![], 2, vec![]),
+            (4, vec![], 3, vec![]),
+        ];
+        let run = |budget: usize| {
+            let mut bounds = BTreeMap::new();
+            bounds.insert((0, vec![0]), Bounds::new(0, 10).unwrap());
+            bounds.insert((2, vec![0]), Bounds::new(0, 500).unwrap());
+            let mut variants = BTreeSet::new();
+            variants.insert((0, vec![], 1));
+            let res = propagate_fixed_point(&mut bounds, &mut variants, &edges, budget);
+            (res, bounds, variants)
+        };
+
+        // Determine exact work required with ample budget.
+        let (ok, bounds, variants) = run(100);
+        let remaining = ok.unwrap();
+        let exact_work = 100 - remaining;
+        assert!(exact_work >= 8);
+        assert_eq!(bounds[&(4, vec![0])], Bounds::new(0, 500).unwrap());
+        assert!(variants.contains(&(4, vec![], 1)));
+
+        // Exact work boundary succeeds with 0 remaining work and deterministic output.
+        let (ok_exact, bounds_exact, variants_exact) = run(exact_work);
+        assert_eq!(ok_exact.unwrap(), 0);
+        assert_eq!(bounds_exact, bounds);
+        assert_eq!(variants_exact, variants);
+
+        // One unit below exact work fails closed with F1502 propagation exhaustion.
+        let (err, _, _) = run(exact_work - 1);
+        let diag = err.unwrap_err();
+        assert_eq!(diag.2.code, "F1502");
+        assert!(
+            diag.2
+                .text
+                .contains("native representation bound propagation budget exhausted"),
+            "unexpected diagnostic: {}",
+            diag.2.text
+        );
+    }
 }

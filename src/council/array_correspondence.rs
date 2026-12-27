@@ -142,7 +142,7 @@ fn validate_type(
     source: Type<'_>,
     required_bounds: Option<Bounds>,
 ) -> Result<(), String> {
-    validate_type_inner(typed, claimed, source, required_bounds, false)?;
+    validate_type_inner(typed, claimed, source, required_bounds)?;
     let layout = claimed.layout()?;
     verify_layout(claimed, &layout)?;
     Ok(())
@@ -236,6 +236,7 @@ fn verify_layout_depth(
                 return Err("bundle layout metadata disagrees with declaration".into());
             }
             let mut max_align = 1u32;
+            let mut max_end = 0u32;
             let mut placed: Vec<(u32, u32)> = Vec::new();
             for ((fid, fty), fl) in fields.iter().zip(&layout.fields) {
                 if fl.id != *fid {
@@ -264,10 +265,20 @@ fn verify_layout_depth(
                         }
                     }
                     placed.push((fl.offset, end));
+                    max_end = max_end.max(end);
                 }
             }
             if layout.align != max_align {
                 return Err("bundle alignment disagrees with maximum field alignment".into());
+            }
+            let expected_size = max_end
+                .checked_next_multiple_of(max_align)
+                .filter(|&s| s <= MAX_FRAME_BYTES)
+                .ok_or("bundle final extent overflow or exceeds frame capacity")?;
+            if layout.size != expected_size {
+                return Err(
+                    "bundle physical extent disagrees with compact aligned field extent".into(),
+                );
             }
             Ok(())
         }
@@ -290,6 +301,7 @@ fn verify_layout_depth(
                 return Err("Either layout size smaller than tag storage".into());
             }
             let mut max_align = tag_bytes;
+            let mut max_end = tag_bytes;
             for ((v_idx, vfields), vl) in variants.iter().zip(&layout.variants) {
                 if vl.index != *v_idx || vl.fields.len() != vfields.len() {
                     return Err("Either variant layout disagrees with declaration".into());
@@ -327,23 +339,37 @@ fn verify_layout_depth(
                             }
                         }
                         placed.push((fl.offset, end));
+                        max_end = max_end.max(end);
                     }
                 }
             }
             if layout.align != max_align {
                 return Err("Either alignment disagrees with tag and payload alignments".into());
             }
+            let expected_size = max_end
+                .checked_next_multiple_of(max_align)
+                .filter(|&s| s <= MAX_FRAME_BYTES)
+                .ok_or("Either final extent overflow or exceeds frame capacity")?;
+            if layout.size != expected_size {
+                return Err(
+                    "Either physical extent disagrees with compact aligned variant extent".into(),
+                );
+            }
             Ok(())
         }
     }
 }
 
+/// Validate structural and nominal correspondence between a claimed `NativeType`
+/// and its verified source `Type`. Refined leaves are checked against their
+/// declared domains here; unrefined numerical leaves inside aggregates have their
+/// representation sufficiency established at every construction, assignment, call,
+/// return, and expression site in `Validator`.
 fn validate_type_inner(
     typed: &TypedProject<'_>,
     claimed: &NativeType,
     source: Type<'_>,
     required_bounds: Option<Bounds>,
-    physically_absent: bool,
 ) -> Result<(), String> {
     match (claimed, source) {
         (NativeType::Bool, Type::Bool) => Ok(()),
@@ -371,9 +397,6 @@ fn validate_type_inner(
                 if !rep.contains(b) {
                     return Err("claimed representation cannot hold verified numeric bounds".into());
                 }
-            } else if sr.is_none() && !physically_absent {
-                // Unrefined numeric leaf inside an inhabited aggregate: bounds are checked
-                // at every initialization, write, and read site below.
             }
             Ok(())
         }
@@ -387,8 +410,7 @@ fn validate_type_inner(
             if *cc != shape.count {
                 return Err("claimed array dimension disagrees with source".into());
             }
-            let absent = physically_absent || *cc == 0;
-            validate_type_inner(typed, ce, shape.element.ty(), None, absent)
+            validate_type_inner(typed, ce, shape.element.ty(), None)
         }
         (
             NativeType::Bundle {
@@ -411,7 +433,7 @@ fn validate_type_inner(
                     .fields
                     .get(&sf.offset)
                     .ok_or("missing source bundle field type")?;
-                validate_type_inner(typed, cfty, sfty, None, physically_absent)?;
+                validate_type_inner(typed, cfty, sfty, None)?;
             }
             Ok(())
         }
@@ -444,7 +466,7 @@ fn validate_type_inner(
                         .fields
                         .get(&sf.offset)
                         .ok_or("missing source Either field type")?;
-                    validate_type_inner(typed, cfty, sfty, None, true)?;
+                    validate_type_inner(typed, cfty, sfty, None)?;
                 }
             }
             Ok(())
@@ -1578,5 +1600,99 @@ mod tests {
         assert!(verify_layout(&bundle, &huge_layout)
             .unwrap_err()
             .contains("4088-byte"));
+    }
+
+    #[test]
+    fn independent_layout_validator_enforces_exact_final_aggregate_extents() {
+        // Compact bundle { U8@0, U32@4 } has required extent 8; size 12 has
+        // unnecessary trailing storage and must be rejected.
+        let b1 = NativeType::Bundle {
+            declaration: 100,
+            fields: vec![(101, int_ty(IntRep::U8)), (102, int_ty(IntRep::U32))],
+        };
+        let b1_layout = b1.layout().unwrap();
+        assert_eq!(b1_layout.size, 8);
+        verify_layout(&b1, &b1_layout).unwrap();
+        let mut bloated_bundle = b1_layout.clone();
+        bloated_bundle.size = 12;
+        assert!(verify_layout(&b1, &bloated_bundle)
+            .unwrap_err()
+            .contains("compact aligned field extent"));
+        let mut short_bundle = b1_layout.clone();
+        short_bundle.size = 4;
+        assert!(verify_layout(&b1, &short_bundle)
+            .unwrap_err()
+            .contains("escapes enclosing"));
+
+        // Legitimate trailing alignment padding: { U32@0, U8@4 } -> extent 8.
+        let b_pad = NativeType::Bundle {
+            declaration: 110,
+            fields: vec![(111, int_ty(IntRep::U32)), (112, int_ty(IntRep::U8))],
+        };
+        let b_pad_layout = b_pad.layout().unwrap();
+        assert_eq!(b_pad_layout.size, 8);
+        verify_layout(&b_pad, &b_pad_layout).unwrap();
+        let mut over_pad = b_pad_layout.clone();
+        over_pad.size = 12;
+        assert!(verify_layout(&b_pad, &over_pad)
+            .unwrap_err()
+            .contains("compact aligned field extent"));
+
+        // Trailing zero-sized field with alignment requirement: { U8@0, Array<U32, 0>@4 }.
+        let b_zst = NativeType::Bundle {
+            declaration: 120,
+            fields: vec![
+                (121, int_ty(IntRep::U8)),
+                (
+                    122,
+                    NativeType::Array {
+                        count: 0,
+                        element: Box::new(int_ty(IntRep::U32)),
+                    },
+                ),
+            ],
+        };
+        let b_zst_layout = b_zst.layout().unwrap();
+        assert_eq!(b_zst_layout.size, 4);
+        assert_eq!(b_zst_layout.align, 4);
+        verify_layout(&b_zst, &b_zst_layout).unwrap();
+
+        // Empty bundle has size 0, align 1; size 1 is rejected.
+        let b_empty = NativeType::Bundle {
+            declaration: 130,
+            fields: vec![],
+        };
+        let b_empty_layout = b_empty.layout().unwrap();
+        assert_eq!(b_empty_layout.size, 0);
+        verify_layout(&b_empty, &b_empty_layout).unwrap();
+        let mut bad_empty_bundle = b_empty_layout;
+        bad_empty_bundle.size = 1;
+        assert!(verify_layout(&b_empty, &bad_empty_bundle)
+            .unwrap_err()
+            .contains("compact aligned field extent"));
+
+        // Either with variants of different payload extents + nested bundle.
+        let e_multi = NativeType::Either {
+            declaration: 140,
+            variants: vec![
+                (0, vec![]),
+                (1, vec![(141, int_ty(IntRep::U8))]),
+                (2, vec![(142, b1.clone())]),
+            ],
+        };
+        let e_layout = e_multi.layout().unwrap();
+        // tag U8@0, payload_base=4, b1 size=8 -> end=12, align=4 -> size=12.
+        assert_eq!(e_layout.size, 12);
+        verify_layout(&e_multi, &e_layout).unwrap();
+        let mut bloated_either = e_layout.clone();
+        bloated_either.size = 16;
+        assert!(verify_layout(&e_multi, &bloated_either)
+            .unwrap_err()
+            .contains("compact aligned variant extent"));
+        let mut short_either = e_layout;
+        short_either.size = 8;
+        assert!(verify_layout(&e_multi, &short_either)
+            .unwrap_err()
+            .contains("escapes enclosing"));
     }
 }
