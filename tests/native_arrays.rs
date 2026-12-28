@@ -406,6 +406,265 @@ fn returned_program(label: &str, source: &str, expected: &str) -> serde_json::Va
     serde_json::from_str(array_subject(&image).1).unwrap()
 }
 
+const ALLOCATION: &str = "bundle Allocation {
+    available:natural
+    allocated:natural
+} where itself.available + itself.allocated == 100
+
+function make()->Allocation {
+    return Allocation {
+        available:70
+        allocated:30
+    }
+}
+
+function main()->natural {
+    bind values to [1]
+    bind allocation to make()
+
+    return allocation.available + allocation.allocated
+}";
+
+const ALLOCATIONS: &str = "type Total=natural where itself==100
+    bundle P{x:natural y:natural} where itself.x+itself.y==100
+    function make(flag:bool)->P {
+        if flag{return P{x:70 y:30}}
+        return P{x:20 y:80}
+    }";
+
+#[test]
+fn predicate_fields_use_the_returned_layout() {
+    let local = ALLOCATION.replace("to make()", "to Allocation{available:70 allocated:30}");
+    returned_program("local-allocation", &local, "100");
+    let native = returned_program("returned-allocation", ALLOCATION, "100");
+    let main = &native["functions"][0]["body"];
+    let make = &native["functions"][1];
+    let ty = &make["result"];
+    assert_eq!(
+        ty["Bundle"]["declaration"],
+        ALLOCATION.find("Allocation").unwrap()
+    );
+    assert_eq!(make["body"]["exit"]["Return"]["Build"]["ty"], *ty);
+    let bind = &main["stmts"][1]["Bind"];
+    let call = &bind["value"]["Call"];
+    assert_eq!(bind["ty"], *ty);
+    assert_eq!(call["callee"], make["id"]);
+    assert_eq!(call["result_ty"], *ty);
+    let sum = &main["exit"]["Return"]["Binary"];
+    for (i, (side, name)) in [("left", "available:"), ("right", "allocated:")]
+        .into_iter()
+        .enumerate()
+    {
+        let field = &ty["Bundle"]["fields"][i];
+        let path = &sum[side]["ReadPath"];
+        assert_eq!(field[0], ALLOCATION.find(name).unwrap());
+        assert_eq!(field[1]["Int"]["rep"], "U8");
+        assert_eq!(path["binding"], bind["binding"]);
+        assert_eq!(path["steps"][0]["Field"]["field"], field[0]);
+        assert_eq!(path["result_ty"], field[1]);
+    }
+    assert_eq!(
+        native["entry_return_bounds"],
+        serde_json::json!({"lo":100,"hi":100})
+    );
+}
+
+#[test]
+fn predicate_identity_is_bound_to_each_call() {
+    let source = format!(
+        "{ALLOCATIONS}
+        function main()->natural{{
+            bind a to [1]
+            bind first to make(true)
+            bind second to make(false)
+            bind t:Total to first.x+first.y
+            bind u:Total to second.x+second.y
+            return t+u+first.x+second.y
+        }}"
+    );
+    let image = build_multi_module(
+        "predicate-calls",
+        &[("main.mai", &source)],
+        "main.mai",
+        "350",
+    );
+    let (prefix, program) = array_subject(&image);
+    let mut wanted: serde_json::Value = serde_json::from_str(program).unwrap();
+    let stmts = &mut wanted["functions"][0]["body"]["stmts"];
+    let first = stmts[1]["Bind"]["binding"].as_u64().unwrap();
+    let second = stmts[2]["Bind"]["binding"].as_u64().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(stmts[1]["Bind"]["ty"], stmts[2]["Bind"]["ty"]);
+    // Redirect just the right operand of the first Total to the second
+    // result. Both layouts agree, but this would compute 70 + 80.
+    let read = &mut stmts[3]["Bind"]["value"]["Binary"]["right"]["ReadPath"];
+    assert_eq!(
+        read["steps"][0]["Field"]["field"],
+        source.find("y:natural").unwrap()
+    );
+    for key in ["binding", "version"] {
+        assert_eq!(read[key], first);
+        read[key] = second.into();
+    }
+    let owner = |id| format!(r#""binding":{id},"version":{id}"#);
+    let edited = program
+        .match_indices(&owner(first))
+        .find_map(|(i, token)| {
+            let mut candidate = program.to_owned();
+            candidate.replace_range(i..i + token.len(), &owner(second));
+            (serde_json::from_str::<serde_json::Value>(&candidate).unwrap() == wanted)
+                .then_some(candidate)
+        })
+        .unwrap();
+    let subject = [prefix, edited.as_bytes()].concat();
+    let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
+    assert_eq!(rejected.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        message.contains("claimed record ReadPath owner or version disagrees"),
+        "{message}"
+    );
+}
+
+#[test]
+fn predicate_ordering_and_mixed_domains() {
+    let source = "bundle Bounds{lower:natural upper:natural}
+        where itself.lower<=itself.upper && itself.upper<=1000
+        function bounds(f:bool)->Bounds{
+            if f{return Bounds{lower:300 upper:301}}
+            return Bounds{lower:10 upper:20}
+        }
+        function main()->natural{
+            bind a to [1]
+            start b at bounds(true)
+            bind old to b
+            set b.upper to 700
+            return (old.upper-old.lower)+(b.upper-b.lower)
+        }";
+    let native = returned_program("ordered", source, "401");
+    for field in native["functions"][1]["result"]["Bundle"]["fields"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(field[1]["Int"]["rep"], "U16");
+    }
+    let mixed = "type N=natural where itself<=1000 && itself!=5
+        type Total=natural where itself==100
+        bundle P{x:N y:natural}where itself.x+itself.y==100
+        function make(f:bool)->P{if f{return P{x:70 y:30}}return P{x:20 y:80}}
+        function main()->natural{
+            bind a to [1] bind p to make(true)
+            bind t:Total to p.x+p.y bind n:N to p.x return t+n
+        }";
+    let native = returned_program("mixed-contract", mixed, "170");
+    let fields = &native["functions"][1]["result"]["Bundle"]["fields"];
+    assert_eq!(fields[0][1]["Int"]["rep"], "U16");
+    assert_eq!(fields[0][1]["Int"]["refinement"], mixed.find("N=").unwrap());
+    assert_eq!(fields[1][1]["Int"]["rep"], "U8");
+}
+
+#[test]
+fn predicate_snapshots_joins_and_nested_returns() {
+    for (label, body, expected) in [
+        (
+            "snapshot",
+            "function main()->natural{
+            bind a to [1] start p at make(true) bind old to p set p to make(false)
+            bind t:Total to old.x+old.y bind u:Total to p.x+p.y
+            return t+u+old.x+p.y
+        }",
+            "350",
+        ),
+        (
+            "joined",
+            "function pick(f:bool)->P{
+            start p at make(true) if f{set p to make(false)} return p
+        }
+        function main()->natural{
+            bind a to [1] bind p to pick(true) bind t:Total to p.x+p.y return t+p.x
+        }",
+            "120",
+        ),
+        (
+            "nested",
+            "bundle Outer{p:P}
+        function box()->Outer{return Outer{p:make(false)}}
+        function main()->natural{
+            bind a to [1] start o at box() bind old to o set o.p to make(true)
+            bind t:Total to old.p.x+old.p.y bind u:Total to o.p.x+o.p.y
+            return t+u+old.p.x+o.p.y
+        }",
+            "250",
+        ),
+        (
+            "guarded",
+            "either E{A{p:P} Empty}
+        function box()->E{return E.A{p:make(false)}}
+        function main()->natural{
+            bind a to [1] bind e to box()
+            if e==E.A{bind t:Total to e.p.x+e.p.y return t+e.p.y} return 0
+        }",
+            "180",
+        ),
+        (
+            "absent-payload",
+            "either E{A{p:P} Empty}
+        function box()->E{return E.Empty}
+        function main()->natural{
+            bind a to [1] bind e to box()
+            if e==E.A{return e.p.x} return 0
+        }",
+            "0",
+        ),
+        (
+            "indices",
+            "function pair()->Array<P,2>{return [make(true),make(false)]}
+        function main()->natural{
+            bind xs to pair()
+            bind t:Total to xs[0].x+xs[0].y bind u:Total to xs[1].x+xs[1].y
+            return t+u+xs[0].x+xs[1].y
+        }",
+            "350",
+        ),
+        (
+            "iteration",
+            "function pair()->Array<P,2>{return [make(true),make(false)]}
+        function main()->natural{
+            bind xs to pair() start i at 0 start total at 0
+            while i<xs.length{set total to total+(xs[i].x+xs[i].y) set i to i+1}
+            return total
+        }",
+            "200",
+        ),
+    ] {
+        returned_program(label, &format!("{ALLOCATIONS} {body}"), expected);
+    }
+}
+
+#[test]
+fn predicate_generic_and_transitive_results() {
+    let concrete = "type Total=natural where itself==100
+        function choose<T>(n:T,f:bool)->P{
+            if f{return P{length:70 y:30}} return P{length:20 y:80}
+        }
+        bundle P{length:natural y:natural}where itself.length+itself.y==100
+        function relay()->P{return choose(7,true)}
+        function main()->natural{
+            bind a to [1] bind p to relay() bind q to choose(7,false)
+            bind t:Total to p.length+p.y bind u:Total to q.length+q.y
+            return t+u+p.length+q.y+a.length
+        }";
+    returned_program("generic-predicate", concrete, "351");
+    let generic = "type Total=natural where itself==100
+        bundle P<T>{x:T y:T}where itself.x+itself.y==100
+        function make(f:bool)->P<natural>{
+            if f{return P<natural>{x:70 y:30}}
+            return P<natural>{x:20 y:80}
+        }
+        function main()->Total{bind a to [1] bind p to make(false) return p.x+p.y}";
+    returned_program("specialized-predicate", generic, "100");
+}
+
 const RETURNED: &str = "either Result { Empty Full { value:natural } }
 function make()->Result { return Result.Full { value:1000 } }
 function main()->natural {

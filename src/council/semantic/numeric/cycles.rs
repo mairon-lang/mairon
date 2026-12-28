@@ -46,6 +46,7 @@ enum Coordinate {
 fn image(
     e: &Term<'_>,
     replay: &mut Replay<'_, '_>,
+    changing: &HashSet<usize>,
     roots: &mut HashMap<(usize, Vec<Coordinate>), usize>,
 ) -> Option<Word> {
     use crate::check::typed::records::{Operation, Step};
@@ -56,8 +57,8 @@ fn image(
             Some(Word::literal(f, *n))
         }
         TermKind::Arithmetic(op, l, r) => {
-            let x = image(l, replay, roots)?;
-            let y = image(r, replay, roots)?;
+            let x = image(l, replay, changing, roots)?;
+            let y = image(r, replay, changing, roots)?;
             replay.arithmetic(*op, x, y)
         }
         TermKind::Record(op) => {
@@ -97,7 +98,27 @@ fn image(
             let root = match roots.entry((owner.version, path)) {
                 std::collections::hash_map::Entry::Occupied(x) => *x.get(),
                 std::collections::hash_map::Entry::Vacant(x) => {
-                    *x.insert(replay.collections.fresh_root()?)
+                    // Only stable owners retain their entry bounds across iterations.
+                    // Project the element hull, keeping each coordinate's identity.
+                    let mut root = replay
+                        .collections
+                        .roots
+                        .get(&owner.version)
+                        .copied()
+                        .filter(|_| !changing.contains(&owner.version));
+                    for coordinate in &x.key().1 {
+                        if let Some(parent) = root {
+                            let key = match coordinate {
+                                Coordinate::Field(k) => *k,
+                                _ => 0,
+                            };
+                            root = Some(replay.collections.project(parent, key, false)?);
+                        }
+                    }
+                    *x.insert(match root {
+                        Some(id) => id,
+                        None => replay.collections.fresh_root()?,
+                    })
                 }
             };
             replay.abstract_field(root, d, key.offset)
@@ -158,7 +179,7 @@ impl Transition {
             TermKind::Arithmetic(op, a, b) => {
                 if replay.ir.array_source {
                     let mut roots = HashMap::new();
-                    if let Some(word) = image(e, replay, &mut roots) {
+                    if let Some(word) = image(e, replay, &self.changing, &mut roots) {
                         if !roots.is_empty() {
                             return Some(Shift(None, word.range));
                         }

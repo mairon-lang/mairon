@@ -37,6 +37,9 @@ enum Node {
 #[derive(Default)]
 pub(super) struct Leaves {
     unknown: bool,
+    // Set only beneath a checked alternative with no paths in a complete
+    // summary. An inhabited unrefined descendant would contribute a path.
+    vacant_payload: bool,
     ranges: std::collections::BTreeMap<Vec<usize>, Range>,
 }
 
@@ -66,19 +69,14 @@ impl Leaves {
         }
     }
 
-    fn range(&self, key: usize) -> Option<Range> {
+    fn range(&self, key: usize, payload: bool) -> Option<Range> {
         if self.unknown {
             return None;
         }
-        // Only queried for unrefined leaves after the path checks. A guarded
-        // read of a never-built alternative has an empty value set. Zero is
-        // a vacuous bound representable by either family's smallest slot.
-        Some(
-            self.ranges
-                .get([key].as_slice())
-                .copied()
-                .unwrap_or(Range::literal(0)),
-        )
+        self.ranges.get([key].as_slice()).copied().or_else(|| {
+            // Zero represents the empty set only after an alternative check.
+            (payload || self.vacant_payload).then_some(Range::literal(0))
+        })
     }
 }
 
@@ -91,11 +89,25 @@ fn incomplete_return_does_not_prove_a_leaf_bound() {
     let mut result = Leaves::default();
     let mut fuel = 10;
     result.extend(Some(&arm), None, &mut fuel);
-    assert_eq!(result.range(17), Some(Range::literal(42)));
+    assert_eq!(result.range(17, false), Some(Range::literal(42)));
+    assert_eq!(result.range(23, false), None);
+    assert_eq!(result.range(23, true), Some(Range::literal(0)));
     result.extend(None, None, &mut fuel);
     result.extend(Some(&arm), None, &mut fuel);
-    assert_eq!(result.range(17), None);
-    assert_eq!(result.range(23), None);
+    assert_eq!(result.range(17, false), None);
+    assert_eq!(result.range(23, true), None);
+    assert_eq!(result.range(23, false), None);
+
+    let mut facts = Collections {
+        remaining: 100,
+        ..Default::default()
+    };
+    facts.receive(1, Some(&std::rc::Rc::new(arm)));
+    let required = facts.project(1, 23, false).unwrap();
+    assert_eq!(facts.leaves[&required].range(17, false), None);
+    facts.receive(2, Some(&std::rc::Rc::new(result)));
+    let unresolved = facts.project(2, 23, true).unwrap();
+    assert!(!facts.leaves.contains_key(&unresolved));
 }
 
 #[derive(Default)]
@@ -157,7 +169,7 @@ impl Collections {
         }
     }
 
-    fn project(&mut self, root: usize, key: usize) -> Option<usize> {
+    pub(super) fn project(&mut self, root: usize, key: usize, payload: bool) -> Option<usize> {
         let child = self.fresh_root()?;
         if let Some(source) = self.leaves.get(&root).filter(|s| !s.unknown) {
             let mut leaves = Leaves::default();
@@ -170,6 +182,7 @@ impl Collections {
                     leaves.add(path[1..].to_vec(), range);
                 }
             }
+            leaves.vacant_payload = source.vacant_payload || (payload && leaves.ranges.is_empty());
             self.leaves.insert(child, leaves.into());
         }
         Some(child)
@@ -415,6 +428,32 @@ fn equal(a: Word, b: Word, locals: &Locals, edge: Option<(Guard, usize)>) -> Opt
 }
 
 impl Replay<'_, '_> {
+    // Only opaque fields acquire a new identity. A copied or replaced field
+    // keeps the word (including any refinement and origin) already proved for it.
+    fn numerical_field(&mut self, root: usize, key: usize, payload: bool) -> Option<Word> {
+        self.spend(1)?;
+        if let Some(&field) = self.collections.fields.get(&(root, key)) {
+            let Component::Scalar(Some(word)) = field else {
+                return None;
+            };
+            return self.collections.restrict(word);
+        }
+        let Type::Num(family, domain) = self.ir.records.fields[&key] else {
+            return None;
+        };
+        let word = if let Some(r) = domain {
+            self.refined_word(family, r.name.offset)?
+        } else {
+            let summary = self.collections.leaves.get(&root)?;
+            Word::ranged(family, summary.range(key, payload)?)
+        }
+        .with_origin(Origin::Field(root, key));
+        self.collections
+            .fields
+            .insert((root, key), Component::Scalar(Some(word)));
+        self.collections.restrict(word)
+    }
+
     pub(super) fn abstract_field(
         &mut self,
         root: usize,
@@ -425,10 +464,7 @@ impl Replay<'_, '_> {
             self.predicate(d, root, true)?;
             self.collections.checked.insert(root);
         }
-        let Component::Scalar(Some(w)) = *self.collections.fields.get(&(root, key))? else {
-            return None;
-        };
-        self.collections.restrict(w)
+        self.numerical_field(root, key, false)
     }
     fn predicate(
         &mut self,
@@ -452,26 +488,11 @@ impl Replay<'_, '_> {
                 E::Field(base, k) if matches!(**base,E::Atom(t) if t.text=="itself") => {
                     replay.spend(d.fields.len())?;
                     let (f, _) = d.fields.iter().find(|(f, _)| f.text == k.text)?;
-                    let Type::Num(NumFamily::Natural, domain) = replay.ir.records.fields[&f.offset]
-                    else {
+                    let word = replay.numerical_field(root, f.offset, false)?;
+                    if word.family != NumFamily::Natural {
                         return None;
-                    };
-                    match replay.collections.fields.get(&(root, f.offset)) {
-                        Some(Component::Scalar(Some(word))) => {
-                            replay.collections.restrict(*word)?
-                        }
-                        None => {
-                            let word = replay
-                                .refined_word(NumFamily::Natural, domain?.name.offset)?
-                                .with_origin(Origin::Field(root, f.offset));
-                            replay
-                                .collections
-                                .fields
-                                .insert((root, f.offset), Component::Scalar(Some(word)));
-                            word
-                        }
-                        _ => return None,
                     }
+                    word
                 }
                 E::Binary(op, l, r) => {
                     let arithmetic = match op.text {
@@ -666,34 +687,24 @@ impl Replay<'_, '_> {
                             }
                             parents.push((root, Some((d, k.offset)), None));
                             ty = self.ir.records.fields[&k.offset];
-                            current = if let Some(&child) =
+                            current = if matches!(ty, Type::Num(..)) {
+                                Component::Scalar(Some(self.numerical_field(
+                                    root,
+                                    k.offset,
+                                    variant.is_some(),
+                                )?))
+                            } else if let Some(&child) =
                                 self.collections.fields.get(&(root, k.offset))
                             {
-                                match child {
-                                    Component::Scalar(Some(w)) => {
-                                        Component::Scalar(Some(self.collections.restrict(w)?))
-                                    }
-                                    _ => child,
-                                }
+                                child
                             } else {
                                 let child = match ty {
                                     Type::Array(_) | Type::Record(_) => {
-                                        Component::Root(self.collections.project(root, k.offset)?)
-                                    }
-                                    Type::Num(f, Some(r)) => Component::Scalar(Some(
-                                        self.refined_word(f, r.name.offset)?,
-                                    )),
-                                    Type::Num(f, None) => {
-                                        let range = self
-                                            .collections
-                                            .leaves
-                                            .get(&root)
-                                            .and_then(|s| s.range(k.offset))
-                                            .or_else(|| {
-                                                (f == NumFamily::Natural)
-                                                    .then_some(Range(0, i128::from(u64::MAX)))
-                                            })?;
-                                        Component::Scalar(Some(Word::ranged(f, range)))
+                                        Component::Root(self.collections.project(
+                                            root,
+                                            k.offset,
+                                            variant.is_some(),
+                                        )?)
                                     }
                                     Type::Bool => Component::Scalar(None),
                                     _ => return None,
@@ -736,10 +747,33 @@ impl Replay<'_, '_> {
                             }
                             for (_, other, _) in members(d) {
                                 self.spend(1)?;
-                                if let Some(&old) =
-                                    self.collections.fields.get(&(parent, other.offset))
-                                {
+                                let old = self
+                                    .collections
+                                    .fields
+                                    .get(&(parent, other.offset))
+                                    .copied();
+                                if let Some(old) = old {
                                     self.collections.fields.insert((next, other.offset), old);
+                                }
+                                if d.contract.is_some()
+                                    && other.offset != key
+                                    && matches!(
+                                        self.ir.records.fields[&other.offset],
+                                        Type::Num(..)
+                                    )
+                                {
+                                    self.spend(1)?;
+                                    let range = match old {
+                                        Some(Component::Scalar(Some(w))) => {
+                                            self.collections.restrict(w).map(|w| w.range)
+                                        }
+                                        _ => None,
+                                    };
+                                    self.coverage
+                                        .preserved_fields
+                                        .entry((id, key, other.offset))
+                                        .and_modify(|r| *r = r.zip(range).map(|(a, b)| a.join(b)))
+                                        .or_insert(range);
                                 }
                             }
                             self.collections.replace(next, parent, key, current);
@@ -798,12 +832,12 @@ impl Replay<'_, '_> {
             break;
         }
         let Some(k) = position(index) else {
-            return self.collections.project(owner, 0);
+            return self.collections.project(owner, 0, false);
         };
         if let Some(&id) = self.collections.indexed.get(&(owner, k)) {
             return Some(id);
         }
-        let id = self.collections.project(owner, 0)?;
+        let id = self.collections.project(owner, 0, false)?;
         self.collections.indexed.insert((owner, k), id);
         Some(id)
     }
@@ -1161,8 +1195,11 @@ impl Replay<'_, '_> {
                             self.refined_word(f, contract.name.offset)?
                         } else if let Some((_, Some(hull))) = literal {
                             Word::ranged(f, *hull)
-                        } else if let Some(range) =
-                            self.collections.leaves.get(&id).and_then(|s| s.range(0))
+                        } else if let Some(range) = self
+                            .collections
+                            .leaves
+                            .get(&id)
+                            .and_then(|s| s.range(0, false))
                         {
                             Word::ranged(f, range)
                         } else if f == NumFamily::Natural {

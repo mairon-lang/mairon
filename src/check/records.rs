@@ -244,7 +244,19 @@ impl<'a> Checker<'a, '_> {
                                 let value = if other == k {
                                     next.clone()
                                 } else {
-                                    format!("(select field{name} {parent})")
+                                    let prior = format!("(select field{name} {parent})");
+                                    // Constrain the preceding value only. The new record
+                                    // must still prove its predicate after the update.
+                                    if let Some(Some(range)) = self.projections.and_then(|m| {
+                                        m.preserved_fields.get(&(site.offset, k.offset, name))
+                                    }) {
+                                        state.facts.assume(format!(
+                                            "(and (<= {} {prior}) (<= {prior} {}))",
+                                            solver::smt_int(range.0),
+                                            solver::smt_int(range.1)
+                                        ));
+                                    }
+                                    prior
                                 };
                                 state
                                     .facts

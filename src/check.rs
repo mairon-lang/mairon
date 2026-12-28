@@ -260,8 +260,7 @@ fn verify<'a>(
         summaries: &numeric.summaries,
         typed: &typed,
         inferred_returns: numeric.inferred_returns(),
-        projections: (typed.array_source && numeric.require_complete().is_ok())
-            .then_some(&numeric.expr_bounds),
+        projections: (typed.array_source && numeric.require_complete().is_ok()).then_some(&numeric),
         loops: &numeric.loops,
         cycles: &numeric.cycles,
     };
@@ -1393,7 +1392,7 @@ struct Checker<'a, 'r> {
     inputs: &'r crate::council::semantic::numeric::Inputs,
     typed: &'r typed::TypedProject<'a>,
     inferred_returns: &'r HashMap<usize, native::Bounds>,
-    projections: Option<&'r HashMap<usize, native::Bounds>>,
+    projections: Option<&'r crate::council::semantic::numeric::Coverage>,
     loops: &'r HashMap<(usize, usize), crate::council::interval::LoopDomain>,
 }
 impl<'a> Checker<'a, '_> {
@@ -1402,7 +1401,10 @@ impl<'a> Checker<'a, '_> {
     // downstream call arguments without assuming a tag or an index is valid.
     fn constrain_projection(&self, state: &mut State<'_>, expr: &Term<'_>, symbol: &str) {
         if let Type::Num(_, None) = expr.ty {
-            if let Some(b) = self.projections.and_then(|m| m.get(&expr.site.offset)) {
+            if let Some(b) = self
+                .projections
+                .and_then(|m| m.expr_bounds.get(&expr.site.offset))
+            {
                 state.facts.assume(format!(
                     "(and (<= {} {symbol}) (<= {symbol} {}))",
                     solver::smt_int(b.lo),

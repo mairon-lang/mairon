@@ -6575,6 +6575,90 @@ fn arrays_reject_invalid_or_unproved_sources() {
 }
 
 #[test]
+fn returned_bundle_predicates_reject_mixed_roots_and_invalid_changes() {
+    let same_row = "type Total=natural where itself==100
+        bundle P{x:natural y:natural}where itself.x+itself.y==100
+        function make<T>(unused:T,flag:bool)->P{
+            if flag{return P{x:70 y:30}}return P{x:20 y:80}
+        }
+        function main()->Total{
+            bind a to [1] bind p to make(7,true) bind q to make(7,false)
+            if p.x<=100{if q.y<=100{return p.x+q.y}}return 100
+        }";
+    let error = rejected_array_json("check", same_row);
+    assert_eq!(error["code"], "F1105");
+    assert_eq!(error["details"]["obligation"], "refinement");
+    let excluded = "type N=natural where itself<=1000 && itself!=5
+        bundle P{x:N y:natural}where itself.x+itself.y==100
+        function make()->P{return P{x:5 y:95}}
+        function main()->natural{bind a to [1] bind p to make() return p.x+p.y}";
+    let error = rejected_array_json("check", excluded);
+    assert_eq!(error["code"], "F1104");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("violates itself != 5"));
+    let prefix = "type Total=natural where itself==100
+        bundle P{x:natural y:natural}where itself.x+itself.y==100
+        function make(flag:bool)->P{if flag{return P{x:70 y:30}}return P{x:20 y:80}}
+        function pair()->Array<P,2>{return [make(true),make(false)]}";
+    let output = std::env::temp_dir().join(format!("invalid-predicate-{}", std::process::id()));
+    fs::create_dir(&output).unwrap();
+    let input = output.join("main.mai");
+    let exe = output.join(format!("rejected{}", std::env::consts::EXE_SUFFIX));
+    for (body, reason) in [
+        (
+            "bind p to make(true) bind q to make(false) return p.x+q.y",
+            "cannot establish arithmetic safety from call contracts",
+        ),
+        // Bound each operand explicitly to isolate the return refinement
+        // from the separate source-level arithmetic safety obligation.
+        (
+            "bind p to make(true) bind q to make(false)
+          if p.x<=100{if q.y<=100{return p.x+q.y}} return 100",
+            "cannot establish refinement 'Total' from call contracts",
+        ),
+        (
+            "bind xs to pair() if xs[0].x<=100{if xs[1].y<=100{return xs[0].x+xs[1].y}} return 100",
+            "cannot establish refinement 'Total' from call contracts",
+        ),
+        (
+            "bind p to P{x:70 y:31} return 100",
+            "cannot establish aggregate bundle predicate",
+        ),
+        (
+            "start p at make(true) set p.x to 99 return 100",
+            "cannot assign to 'p' because cannot establish aggregate bundle predicate",
+        ),
+        (
+            "start p at make(true) set p to P{x:70 y:31} return 100",
+            "cannot assign to 'p' because cannot establish aggregate bundle predicate",
+        ),
+    ] {
+        let source = format!("{prefix} function main()->Total{{bind a to [1] {body}}}");
+        let check = rejected_array_json("check", &source);
+        fs::write(&input, &source).unwrap();
+        let build = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "build"])
+            .arg(&input)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert_eq!(build.status.code(), Some(1));
+        assert!(!exe.exists());
+        for diagnostic in [check, serde_json::from_slice(&build.stderr).unwrap()] {
+            assert_eq!(diagnostic["code"], "F1105", "{body} {diagnostic}");
+            assert!(
+                diagnostic["message"].as_str().unwrap().contains(reason),
+                "{body} {diagnostic}"
+            );
+        }
+    }
+    fs::remove_dir_all(output).unwrap();
+}
+
+#[test]
 fn aggregate_contract_transport() {
     let prefix="type S=natural where itself<=100 type Total=natural where itself==100 bundle P{x:S y:S}where itself.x+itself.y==100";
     for body in [

@@ -48,6 +48,10 @@ pub(crate) struct Coverage {
     inferred_returns: HashMap<usize, crate::check::native::Bounds>,
     #[serde(skip)]
     pub(crate) expr_bounds: HashMap<usize, crate::check::native::Bounds>,
+    // Update site, changed field, preserved sibling. A missing observation on
+    // any input row prevents exporting a partial hull to the source checker.
+    #[serde(skip)]
+    pub(crate) preserved_fields: HashMap<(usize, usize, usize), Option<Range>>,
     #[serde(skip)]
     pub(crate) version_bounds: HashMap<usize, crate::check::native::Bounds>,
     #[serde(skip)]
@@ -1234,6 +1238,55 @@ impl Replay<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_relations_are_local_to_validated_values() {
+        let declarations = "type Total=natural where itself==100
+            bundle P{x:natural y:natural}where itself.x+itself.y==100
+            function make(flag:bool)->P{if flag{return P{x:70 y:30}}return P{x:20 y:80}}
+            function pair()->Array<P,2>{return [make(true),make(false)]}";
+        for (body, failure) in [
+            ("bind p to make(true) return p.x+p.y", None),
+            ("bind xs to pair() return xs[0].x+xs[0].y", None),
+            (
+                "bind p to make(true) bind q to make(false) return p.x+q.y",
+                Some("return"),
+            ),
+            ("bind xs to pair() return xs[0].x+xs[1].y", Some("return")),
+            (
+                "bind p to P{x:70 y:31} return 100",
+                Some("aggregate projection and active alternative"),
+            ),
+            (
+                "start p at make(true) set p.x to 99 return 100",
+                Some("aggregate projection and active alternative"),
+            ),
+        ] {
+            let text = format!("{declarations} function main()->Total{{{body}}}");
+            let tokens = crate::lexer::lex(&text).unwrap();
+            let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+            let imports = [HashMap::new()];
+            let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+            let coverage = check(&ir).unwrap();
+            assert_eq!(
+                coverage.forge_checked.first().map(|o| o.kind),
+                failure,
+                "{body}"
+            );
+            if body.contains('+') {
+                let expected = if failure.is_some() {
+                    Range(50, 150)
+                } else {
+                    Range::literal(100)
+                };
+                assert_eq!(
+                    coverage.expr_bounds[&text.rfind('+').unwrap()],
+                    expected.bounds(),
+                    "{body}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn aggregate_returns_use_exact_requests_and_shared_discovery_fuel() {
