@@ -279,6 +279,12 @@ Coding agents are subject to the same security rules as human authors. Their abi
 
 Keep the authoring skill and examples aligned with actual compiler behavior. Never teach a planned feature as available or suggest a verification bypass as a routine repair.
 
+### 11.1 Compiler responsiveness and incremental verification
+
+Mairon should support fast, deterministic development workflows for humans and autonomous coding agents. Forge should avoid repeating unaffected analysis, proof discovery and compilation work across program changes. Compilation performance and time to actionable diagnostics are first-class engineering objectives alongside the performance of generated programs.
+
+Incremental computation, reusable verification evidence, parallel analysis and persistent compiler infrastructure must preserve the same applicable guarantees as complete compilation. Cached results must never independently confer verification or security authority.
+
 ## 12. Native performance and practical expressiveness
 
 Mairon aims to produce efficient native software on mainstream hardware without requiring security to be traded away for performance. Prove and erase redundant checks where their removal is justified; retain necessary runtime enforcement and defensive checks where assurance is incomplete.
