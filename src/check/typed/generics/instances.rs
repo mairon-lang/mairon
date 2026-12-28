@@ -345,7 +345,8 @@ impl<'a> Planner<'a, '_> {
         let (base, tag) = match e {
             E::Field(base, tag) => (base.as_ref(), tag),
             E::Atom(n) => {
-                let Some(parser::arrays::Access::Field(tag)) = self
+                use parser::arrays::Access;
+                let Some(Access::Field(tag) | Access::Length(tag)) = self
                     .p
                     .arrays
                     .as_ref()
@@ -611,28 +612,31 @@ impl<'a> Planner<'a, '_> {
                 .into_iter()
                 .chain(s.suffixes.get(&t.offset).into_iter().flatten())
             {
-                if let Access::Field(k) = part {
-                    let d = self.declaration(id, *k)?;
-                    let (_, _, field) = crate::check::typed::records::members(d)
-                        .find(|(_, f, _)| f.text == k.text)
-                        .ok_or_else(|| k.error("unknown field"))?;
-                    let Type::Named(owner, args) = self.table.nodes[id.0].clone() else {
-                        return Err(k.error("not a composite"));
-                    };
-                    id = self
-                        .table
-                        .apply(*k, self.table.uses[&field.offset], owner, &args, 0)?;
-                    continue;
-                }
-                let Type::Array(inner, _) = self.table.nodes[id.0] else {
-                    return Err(t.error("expected array during specialization"));
-                };
-                id = match part {
-                    Access::Field(k) => return Err(k.error("unknown array field")),
-                    Access::Length(_) => self.table.intern(Type::Builtin("natural", None)),
-                    Access::Index(_, e) => {
+                id = match (part, &self.table.nodes[id.0]) {
+                    (Access::Length(_), Type::Array(..)) => {
+                        self.table.intern(Type::Builtin("natural", None))
+                    }
+                    (Access::Field(k), Type::Array(..)) => {
+                        return Err(k.error("unknown array field"))
+                    }
+                    (Access::Index(_, e), Type::Array(inner, _)) => {
+                        let inner = *inner;
                         self.expr(e, env, None)?;
                         inner
+                    }
+                    (Access::Index(..), _) => {
+                        return Err(t.error("expected array during specialization"))
+                    }
+                    (Access::Field(k) | Access::Length(k), _) => {
+                        let d = self.declaration(id, *k)?;
+                        let (_, _, field) = crate::check::typed::records::members(d)
+                            .find(|(_, f, _)| f.text == k.text)
+                            .ok_or_else(|| k.error("unknown field"))?;
+                        let Type::Named(owner, args) = self.table.nodes[id.0].clone() else {
+                            return Err(k.error("not a composite"));
+                        };
+                        self.table
+                            .apply(*k, self.table.uses[&field.offset], owner, &args, 0)?
                     }
                 };
             }

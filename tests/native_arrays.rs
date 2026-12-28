@@ -191,7 +191,7 @@ fn rebuild_with_mutated_proof(
     out
 }
 
-fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected: &str) {
+fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected: &str) -> Vec<u8> {
     let dir = temp_dir(label);
     for (name, content) in files {
         fs::write(dir.join(name), content).unwrap();
@@ -277,7 +277,162 @@ fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected
         "{label}: multi-module standalone verify failed:\n{}",
         String::from_utf8_lossy(&v_std.stderr)
     );
+    let bytes = fs::read(&exe).unwrap();
     let _ = fs::remove_dir_all(&dir);
+    bytes
+}
+
+#[test]
+fn length_selections_preserve_receiver_types_and_versions() {
+    let identity = "function identity<T>(value:T)->T{return value}";
+    for (label, body, expected) in [
+        ("receiver-substitution", "type N=natural where itself<=99
+            bundle R{length:N}
+            function get<T>(x:T)->natural{return x.length}
+            function main()->natural{
+                bind a to [true,false] bind r to R{length:7}
+                return get(r)*10+get(a)
+            }", "72"),
+        ("signed-flag", "bundle Box<T>{length:T}
+            function main()->integer{
+                bind s to Box<integer>{length:-35}
+                bind flags to [Box<bool>{length:true}]
+                if identity(flags[0].length){return identity(identity(s.length))}
+                return 4
+            }", "-35"),
+        ("array-field", "bundle Row{length:Array<natural,2> values:Array<bool,3>}
+            function main()->natural{
+                start r at Row{length:[7,4] values:[true,false,true]}
+                bind records to [r]
+                set r.length[0] to identity(9)
+                return identity(r.length[0])+10*r.length.length+100*records[0].length.length+1000*r.values.length
+            }", "3229"),
+        ("array-substitution", "type N=natural where itself<=99
+            bundle Box<T>{length:T}
+            function get<T>(b:Box<T>)->T{return b.length}
+            function main()->natural{
+                bind r to Box<Array<N,2>>{length:[8,5]}
+                bind values:Array<N,2> to get(r)
+                return identity(values[1])+identity(r.length.length)
+            }", "7"),
+        ("nominal-field", "type Score=natural where itself<=99
+            bundle Item{value:Score} bundle Box<T>{length:T}
+            function same<T>(a:T,b:T)->T{return a}
+            function main()->natural{
+                bind r to Box<Item>{length:Item{value:13}}
+                bind v:Item to same(r.length,Item{value:4})
+                bind a to [v.value]
+                return a[0]
+            }", "13"),
+        ("refined-field", "type Score=natural where itself<=99
+            bundle Record{length:Score}
+            function same<T>(a:T,b:T)->T{return a}
+            function main()->natural{
+                bind r to Record{length:13}
+                bind n:Score to 4
+                bind a to [r.length,n]
+                return same(identity(r.length),n)+a[1]
+            }", "17"),
+        ("indexed-replacement", "bundle R{length:integer}
+            function main()->integer{
+                start a at [R{length:-9}]
+                bind s to a
+                set a[0].length to identity(-11)
+                return identity(a[0].length)+s[0].length
+            }", "-20"),
+        ("guarded-payload", "type N=natural where itself<=99
+            either E{length{length:Array<N,2>} Empty}
+            function take<T>(n:T,e:E)->natural{
+                if e==E.length{return e.length[1]+e.length.length}
+                return 0
+            }
+            function main()->natural{return take(true,E.length{length:[6,31]})}", "33"),
+        ("empty-alternative", "either E{length Empty}
+            function make<T>(n:T)->E{return E.length}
+            function main()->natural{
+                bind a to [18] bind e to make(true)
+                if e==E.length{return identity(a[0])}
+                return 0
+            }", "18"),
+        ("generic-alternative", "type N=natural where itself<=99
+            either E<T>{length{length:T} Empty}
+            function main()->natural{
+                bind a to [3] bind e to E<N>.length{length:13}
+                if e==E<N>.length{return identity(e.length)}
+                return 0
+            }", "13"),
+    ] {
+        let source = format!("{identity}\n{body}");
+        build_multi_module(label, &[("main.mai", &source)], "main.mai", expected);
+    }
+    let indexed = "bundle R{length:natural}
+        function main()->natural{bind a to [R{length:7}] return a[0].length}";
+    build_multi_module("indexed-field", &[("main.mai", indexed)], "main.mai", "7");
+}
+
+#[test]
+fn imported_arrays_preserve_local_generic_field_selection() {
+    let local = "bundle R{length:natural} function id<T>(v:T)->T{return v}
+        export function read()->natural{bind r to R{length:7} return id(r.length)}";
+    let table = "export function count()->natural{bind a to [8,4,9] return a.length}";
+    for imports in ["import local import table", "import table import local"] {
+        let main =
+            format!("{imports} function main()->natural{{return local.read()+table.count()}}");
+        build_multi_module(
+            "imported-length-field",
+            &[
+                ("main.mai", &main),
+                ("local.mai", local),
+                ("table.mai", table),
+            ],
+            "main.mai",
+            "10",
+        );
+    }
+}
+
+#[test]
+fn field_read_cannot_be_replaced_by_array_length_evidence() {
+    let source = "bundle Record{length:natural}
+        function identity<T>(value:T)->T{return value}
+        function main()->natural{
+            bind record to Record{length:7}
+            bind values to [1,2,3]
+            return identity(record.length)+identity(values.length)
+        }";
+    let image = build_multi_module("length-evidence", &[("main.mai", source)], "main.mai", "10");
+    let (_, _, start, end) = locate_parts(&image);
+    let proof = &image[start..end];
+    let layout = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let subject = &proof[68 + layout..];
+    let evidence = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+    let program = std::str::from_utf8(&subject[6 + evidence..]).unwrap();
+    let native: serde_json::Value = serde_json::from_str(program).unwrap();
+    let functions = native["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 2);
+    let sum = &functions[0]["body"]["exit"]["Return"]["Binary"];
+    assert_eq!(sum["left"]["Call"]["callee"], functions[1]["id"]);
+    assert_eq!(sum["right"]["Call"]["callee"], functions[1]["id"]);
+    assert_eq!(sum["right"]["Call"]["args"][0]["Constant"]["value"], 3);
+
+    // Keep the original program's canonical member ordering and both call targets.
+    let at = program.find(r#"{"ReadPath":"#).unwrap();
+    let mut read =
+        serde_json::Deserializer::from_str(&program[at..]).into_iter::<serde_json::Value>();
+    assert_eq!(
+        read.next().unwrap().unwrap(),
+        sum["left"]["Call"]["args"][0]
+    );
+    let mut changed = subject[..6 + evidence + at].to_vec();
+    changed.extend_from_slice(br#"{"Constant":{"value":3,"family":"Natural","rep":"U8"}}"#);
+    changed.extend_from_slice(&program.as_bytes()[at + read.byte_offset()..]);
+    let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(changed)));
+    assert_eq!(rejected.status.code(), Some(1));
+    let reason = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        reason.contains("claimed record expression disagrees with source"),
+        "{reason}"
+    );
 }
 
 #[test]

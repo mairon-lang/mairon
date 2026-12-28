@@ -224,12 +224,20 @@ impl<'a> Resolver<'a, '_> {
         let Some(s) = self.modules[module].arrays else {
             return false;
         };
-        matches!(ty, Type::Record(_))
-            || s.accesses
-                .get(&t.offset)
-                .into_iter()
-                .chain(s.suffixes.get(&t.offset).into_iter().flatten())
-                .any(|x| matches!(x, Access::Field(_)))
+        let mut receiver = ty;
+        for step in s
+            .accesses
+            .get(&t.offset)
+            .into_iter()
+            .chain(s.suffixes.get(&t.offset).into_iter().flatten())
+        {
+            match (receiver, step) {
+                (Type::Record(_), _) | (_, Access::Field(_)) => return true,
+                (Type::Array(a), Access::Index(..)) => receiver = a.element.ty(),
+                _ => return false,
+            }
+        }
+        false
     }
     pub(super) fn record_path(
         &self,

@@ -7136,6 +7136,98 @@ fn rejected_array_json(command: &str, source: &str) -> serde_json::Value {
 }
 
 #[test]
+fn generic_length_selections_require_the_declared_type_bounds_and_active_tag() {
+    let declarations = "
+        type Score=natural where itself<=99
+        type Other=natural where itself<=99
+        type Tiny=natural where itself<=3
+        bundle N{length:Score}
+        bundle B{length:bool}
+        bundle R{value:natural}
+        bundle Row{length:Array<Score,2>}
+        either E{Full{length:Score} Empty}
+        function choose(b:bool)->E{if b{return E.Full{length:8}} return E.Empty}
+        function identity<T>(v:T)->T{return v}
+        function same<T>(x:T,y:T)->T{return x}
+        function main()->natural{bind a to [1,2]";
+    let valid = format!(
+        "{declarations} bind r to N{{length:3}} bind small:Tiny to r.length return small}}"
+    );
+    forge("check", &valid, None);
+    for (body, code, reason) in [
+        (
+            "bind r to 7 return identity(r.length)",
+            "F0002",
+            "expected a composite",
+        ),
+        (
+            "bind r to R{value:3} return identity(r.length)",
+            "F0002",
+            "unknown field",
+        ),
+        ("return identity(a.foo)", "F0002", "unknown array field"),
+        (
+            "bind r to N{length:4} return identity(r.length[0])",
+            "F0002",
+            "expected array during specialization",
+        ),
+        (
+            "bind r to B{length:true} bind n:natural to r.length return n",
+            "F1104",
+            "implicit scalar conversions are unsupported",
+        ),
+        (
+            "bind r to N{length:9} bind small:Tiny to r.length return small",
+            "F1104",
+            "9 violates itself <= 3",
+        ),
+        (
+            "bind r to N{length:9} bind n:Other to 4 return same(r.length,n)",
+            "F0002",
+            "conflicting types for 'T' in 'same': Score and Other",
+        ),
+        (
+            "bind r to Row{length:[3,4]} return identity(r.length[2])",
+            "F1102",
+            "array index 2 outside length 2",
+        ),
+        (
+            "bind e to E.Empty return identity(e.length)",
+            "F1105",
+            "cannot establish aggregate active alternative",
+        ),
+        (
+            "bind e to choose(true) return identity(e.length)",
+            "F1105",
+            "cannot establish aggregate active alternative",
+        ),
+    ] {
+        let d = rejected_array_json("check", &format!("{declarations} {body}}}"));
+        assert_eq!(d["code"], code, "{body}: {d}");
+        assert!(
+            d["message"].as_str().unwrap().contains(reason),
+            "{body}: {d}"
+        );
+    }
+
+    let base = "type N=natural where itself<=99 either E{length{length:Array<N,2>} Empty}";
+    for (body, reason) in [
+        (
+            "function take<T>(n:T,e:E)->natural{return e.length[1]}",
+            "payload access requires an established alternative",
+        ),
+        (
+            "function make<T>(n:T)->E{return E.length}",
+            "missing alternative payload",
+        ),
+    ] {
+        let d = rejected_array_json("check", &format!("{base} {body}"));
+        assert_eq!(d["code"], "F0002", "{d}");
+        assert!(d["message"].as_str().unwrap().contains(reason), "{d}");
+    }
+}
+
+#[test]
 fn arithmetic_and_refinement_models_distinguish_call_dependencies() {
     let prefix = format!(
         "{ARRAY_TYPES}

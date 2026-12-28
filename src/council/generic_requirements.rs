@@ -749,6 +749,16 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
         }
         Ok(ty)
     }
+    fn array_qualifier_tag(&self, site: Site) -> Option<Token<'a>> {
+        use crate::parser::arrays::Access;
+        let syntax = self.db.arrays?;
+        match syntax.accesses.get(&site)? {
+            Access::Field(k) | Access::Length(k) if !syntax.suffixes.contains_key(&site) => {
+                Some(*k)
+            }
+            _ => None,
+        }
+    }
     fn constructor(&mut self, base: &E<'a>) -> Result<(Ty, Option<Site>, usize)> {
         let (root, tag) = if let E::Field(x, k) = base {
             self.eat(*k, R::Select(x.site().offset))?;
@@ -760,11 +770,9 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             return Err(base.site().error("invalid constructor"));
         };
         let ty = self.qualifier(*n)?;
-        let tag = if let Some(crate::parser::arrays::Access::Field(k)) =
-            self.db.arrays.and_then(|s| s.accesses.get(&n.offset))
-        {
-            self.eat(*k, R::Select(n.offset))?;
-            Some(*k)
+        let tag = if let Some(k) = self.array_qualifier_tag(n.offset) {
+            self.eat(k, R::Select(n.offset))?;
+            Some(k)
         } else {
             tag
         };
@@ -1295,7 +1303,12 @@ impl<'a, 'p> Proof<'a, 'p, '_> {
             E::Binary(op, x, y) => {
                 let (l, r) = (x.site().offset, y.site().offset);
                 let equality = matches!(op.text, "==" | "!=");
-                if equality && matches!(&**y, E::Field(..)) {
+                // Array syntax stores the qualified alternative on the atom.
+                if equality
+                    && (matches!(&**y, E::Field(..))
+                        || matches!(&**y, E::Atom(n) if !env.contains_key(n.text)
+                            && self.array_qualifier_tag(r).is_some()))
+                {
                     self.tests.insert(r);
                 }
                 let rule = if equality {
