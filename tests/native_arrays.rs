@@ -195,8 +195,30 @@ fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected
     let dir = temp_dir(label);
     for (name, content) in files {
         fs::write(dir.join(name), content).unwrap();
+        let parsed = Command::new(forge_bin())
+            .arg("parse")
+            .arg(dir.join(name))
+            .output()
+            .unwrap();
+        assert!(
+            parsed.status.success(),
+            "{label} {name}: {}",
+            String::from_utf8_lossy(&parsed.stderr)
+        );
     }
     let mai = dir.join(entry);
+    let check = Command::new(forge_bin())
+        .args(["--json", "check"])
+        .arg(&mai)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{label}: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(receipt["modules"].as_array().unwrap().len(), files.len());
     let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
 
     let build = Command::new(forge_bin())
@@ -214,7 +236,7 @@ fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected
 
     let run = Command::new(&exe).output().unwrap();
     assert!(run.status.success());
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    assert_eq!(run.stdout, format!("{expected}\n").as_bytes());
 
     let v_src = Command::new(forge_bin())
         .args(["--json", "verify"])
@@ -256,6 +278,67 @@ fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected
         String::from_utf8_lossy(&v_std.stderr)
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_order_preserves_local_specializations_and_shared_dependencies() {
+    build_multi_module(
+        "imported-length",
+        &[
+            (
+                "main.mai",
+                "import lib function main()->natural{bind a to lib.get() return a.length}",
+            ),
+            (
+                "lib.mai",
+                "export function get()->Array<bool,2>{return [false,true]}",
+            ),
+        ],
+        "main.mai",
+        "2",
+    );
+    let wrapper = "function id<T>(v:T)->T{return v}
+        export function run()->natural{return id(3)+id(4)}";
+    let table = "import base bundle Row{cells:Array<natural,2>}
+        export function read()->natural{bind r to Row{cells:[base.get(),2]} return r.cells[0]}";
+    let base = "export function get()->natural{return 5}";
+    for imports in ["import local import table", "import table import local"] {
+        let main = format!("{imports} import extra import second function main()->natural{{return local.run()+table.read()+extra.read()+second.run()}}");
+        build_multi_module("shared-scalar", &[
+            ("main.mai",&main), ("local.mai",wrapper), ("base.mai",base), ("table.mai",table),
+            ("extra.mai","import base export function read()->natural{bind a to [base.get()] return a[0]}"),
+            ("second.mai",&wrapper.replace("id(4)", "id(9)")),
+        ], "main.mai","29");
+    }
+    let middle = "import table export function read()->natural{return table.read()}";
+    build_multi_module("transitive-table", &[
+        ("main.mai","import left import right function main()->natural{return left.read()+right.read()}"),
+        ("left.mai",middle), ("right.mai",middle), ("table.mai",table), ("base.mai",base),
+    ], "main.mai","10");
+}
+
+#[test]
+fn scalar_control_flow_agrees_across_collection_contexts() {
+    let body = "start total:integer at -5 start i at 0
+        while i < 3 {set i to i+1 if i == 2 {continue} set total to total+4}
+        if total > 0 {bind saved to total set total to -1 return saved} return total";
+    for setup in ["", "bind a to [1]", "bind a to [[1],[2]]"] {
+        let main = format!(
+            "import flag function main()->integer{{{setup} if flag.stop(){{return -9}} {body}}}"
+        );
+        build_multi_module(
+            "scalar-control",
+            &[
+                ("main.mai", &main),
+                (
+                    "flag.mai",
+                    "// Array<bool,1> [true]\nexport function stop()->bool{return false}",
+                ),
+            ],
+            "main.mai",
+            "3",
+        );
+    }
 }
 
 #[test]

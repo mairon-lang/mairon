@@ -7229,6 +7229,83 @@ fn arithmetic_and_refinement_models_distinguish_call_dependencies() {
 }
 
 #[test]
+fn array_project_admission_and_imported_diagnostics() {
+    let dir = std::env::temp_dir().join(format!("forge-array-imports-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let main = dir.join("main.mai");
+    let lib = dir.join("lib.mai");
+    let run = |cmd: &str, success: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
+        command.args(["--json", cmd]).arg(&main);
+        let exe = dir.join("invalid.exe");
+        if cmd == "build" {
+            command.arg("-o").arg(&exe);
+        }
+        let out = command.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{out:?}"
+        );
+        assert!(!exe.exists());
+        serde_json::from_slice::<serde_json::Value>(if success { &out.stdout } else { &out.stderr })
+            .unwrap()
+    };
+    fs::write(&main, "// [Array<bool,3>]\nfunction both(a:bool,b:bool)->bool{if a{return b} return false}
+        function main()->natural{bind Array to 1 bind x to 2 if both(Array < x, 3 > x){return 9} return 0}").unwrap();
+    assert_eq!(run("check", true)["schema"], "forge.check.v1");
+    let entry = "import lib function main()->natural{return 0}";
+    fs::write(&main, entry).unwrap();
+    let source = "// λ\nfunction id<T>(x:T)->T{return x}\nfunction run()->natural{bind a to [id(1)] return a[1]}";
+    fs::write(&lib, source.replace("a[1]", "a[0]")).unwrap();
+    assert_eq!(run("check", true)["schema"], "forge.array-check.v1");
+    fs::write(&lib, source).unwrap();
+    for cmd in ["check", "build"] {
+        let d = run(cmd, false);
+        assert_eq!(d["code"], "F1102", "{d}");
+        assert!(d["path"].as_str().unwrap().ends_with("lib.mai"));
+        assert_eq!(d["line"], 3);
+        assert_eq!(d["byte_offset"], source.rfind('1').unwrap());
+        assert_eq!(d["byte_width"], 1);
+        assert_eq!(d["details"]["length"], "1");
+        assert_eq!(
+            d["details"]["access"],
+            entry.len() + 1 + source.rfind("a[").unwrap()
+        );
+        assert_eq!(
+            d["details"]["owner"],
+            entry.len() + 1 + source.find("a to").unwrap()
+        );
+    }
+
+    fs::write(
+        &main,
+        "import lib function main()->natural{bind a to [1] return a[0]}",
+    )
+    .unwrap();
+    for (body, reason) in [
+        ("bundle Box{a:Array<Array<FileHandle,0>,1>}","public scalar"),
+        ("function f()->natural{bind a to [Unseen(1)] return 0}","public scalar"),
+        ("function id<T>(v:T)->T{return v} function f()->natural{bind a:Array<FileHandle,0> to [] bind b to id(a) return 0}","unsupported concrete array argument"),
+        ("linear resource R function pass(r:R)->R{return r}","public copyable"),
+        ("function f(x:lend FileHandle)->natural{return 0}","public copyable"),
+        ("function f()->natural{shadow {return 1}}","public copyable"),
+        ("export function f()->natural ! {Disk}{return 1}","no effects"),
+        ("bundle Box{x:natural} export function get()->Array<Box,1>{return [Box{x:1}]}","module-local nominal"),
+        ("export function id<T>(x:T)->T{return x}","generic functions cannot be exported"),
+    ] {
+        fs::write(&lib,body).unwrap();
+        for cmd in ["check","build"] {
+            let d = run(cmd,false);
+            assert_eq!(d["code"],"F0002","{d}");
+            assert!(d["path"].as_str().unwrap().ends_with("lib.mai"));
+            assert!(d["message"].as_str().unwrap().contains(reason),"{d}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn arrays_branch_work_is_shared_by_all_conditional_forms() {
     fn function(name: &str, scope: usize, steps: usize, extra: &str, tail: &str) -> String {
         let args = (0..scope - 1)
@@ -7285,6 +7362,36 @@ fn arrays_branch_work_is_shared_by_all_conditional_forms() {
     let both = format!("{first} {second}");
     forge("parse", &both, None);
     reject(&both.replace("bind k to true", "bind k to [true]"));
+    let dir = std::env::temp_dir().join(format!("forge-array-forks-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let main = dir.join("main.mai");
+    let over = second.replace("bind k to true", "bind k to [true]");
+    // At the exact fork limit, even one field map in a functionless
+    // dependency adds work to each of the caller's function states.
+    for (caller, library) in [
+        (&first, over.clone()),
+        (&first, over.replace("second(", "second<T>(")),
+        (&both, "bundle Flag{value:bool}".to_owned()),
+    ] {
+        forge("parse", &library, None);
+        fs::write(&main, format!("import lib {caller}")).unwrap();
+        fs::write(dir.join("lib.mai"), &library).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "check"])
+            .arg(&main)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "F1502", "{d}");
+        assert_eq!(d["category"], "resource-limit");
+        assert!(d["path"].as_str().unwrap().ends_with("lib.mai"));
+        assert!(d["message"]
+            .as_str()
+            .unwrap()
+            .contains("array proof expansion"));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

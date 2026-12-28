@@ -10,7 +10,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 mod inference;
 
-pub(crate) struct Expansion<'a>(Vec<(Token<'a>, String)>, BTreeSet<usize>);
+pub(crate) struct Expansion<'a>(Vec<(Token<'a>, String)>, BTreeSet<usize>, usize);
 
 struct Inventory<'a> {
     templates: &'a Templates<'a>,
@@ -125,15 +125,28 @@ impl Inventory<'_> {
 }
 
 impl Expansion<'_> {
+    // Synthetic token sites must be disjoint from raw byte offsets and
+    // other modules' expansions, including their end-of-input sites.
+    pub fn in_module(mut self, index: usize, count: usize) -> Self {
+        if count > 1 {
+            self.2 = crate::budget::SOURCE_BYTES + 1 + index * (crate::budget::TOKENS + 1);
+        }
+        self
+    }
+
+    pub fn contains(&self, site: usize) -> bool {
+        (self.2..=self.2 + self.0.len()).contains(&site)
+    }
+
     pub fn parse(&self) -> Result<Program<'_>, Diagnostic> {
-        let mut program = crate::parser::arrays::parse(&self.tokens(), self.0.len())?;
+        let mut program = crate::parser::arrays::parse(&self.tokens(), self.2 + self.0.len())?;
         let syntax = program
             .arrays
             .as_mut()
             .ok_or_else(|| self.0[0].0.error("missing array syntax"))?;
         for f in &program.functions {
             for (name, _) in &f.parameters {
-                if self.1.contains(&self.0[name.offset].0.offset) {
+                if self.1.contains(&self.0[name.offset - self.2].0.offset) {
                     syntax.substituted_parameters.insert(name.offset);
                 }
             }
@@ -144,7 +157,11 @@ impl Expansion<'_> {
         self.0
             .iter()
             .enumerate()
-            .map(|(offset, (t, text))| Token { offset, text, ..*t })
+            .map(|(offset, (t, text))| Token {
+                offset: self.2 + offset,
+                text,
+                ..*t
+            })
             .collect()
     }
     pub fn original(&self, mut e: Diagnostic) -> Diagnostic {
@@ -154,6 +171,7 @@ impl Expansion<'_> {
                     if let Some((t, _)) = value
                         .as_u64()
                         .and_then(|n| usize::try_from(n).ok())
+                        .and_then(|i| i.checked_sub(self.2))
                         .and_then(|i| self.0.get(i))
                     {
                         *value = serde_json::json!(t.offset);
@@ -161,7 +179,7 @@ impl Expansion<'_> {
                 }
             }
         }
-        if let Some((t, _)) = self.0.get(e.0) {
+        if let Some((t, _)) = self.0.get(e.0 - self.2) {
             e.0 = t.offset;
             e.1 = t.width
         } else if let Some((t, _)) = self.0.last() {
@@ -442,5 +460,5 @@ pub(crate) fn expand_in_project<'a>(
     *fuel = inventory.fuel;
     *remaining_tokens = tok_budget;
     *remaining_bytes = bytes;
-    Ok(Expansion(out, substituted))
+    Ok(Expansion(out, substituted, 0))
 }

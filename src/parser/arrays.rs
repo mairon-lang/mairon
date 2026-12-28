@@ -34,18 +34,26 @@ impl<'a> Syntax<'a> {
 }
 
 pub(crate) fn detect<'a>(tokens: &[Token<'a>]) -> Option<Token<'a>> {
-    tokens.iter().find(|t| t.text == "[").copied().or_else(|| {
-        if !tokens
-            .windows(3)
-            .any(|w| w[0].text == "," && w[1].kind == "number" && w[2].text == ">")
-        {
-            return None;
-        }
-        tokens
-            .windows(3)
-            .find(|w| w[0].text == "Array" && w[1].text == "<" && w[2].kind == "identifier")
-            .map(|w| w[0])
-    })
+    if let Some(open) = tokens.iter().find(|t| t.text == "[") {
+        return Some(*open);
+    }
+    let annotation = tokens
+        .windows(3)
+        .any(|w| w[0].text == "," && w[1].kind == "number" && w[2].text == ">");
+    let candidate = tokens.windows(3).find(|w| {
+        (annotation && w[0].text == "Array" && w[1].text == "<" && w[2].kind == "identifier")
+            || (w[0].kind == "identifier" && w[1].text == "." && w[2].text == "length")
+    })?;
+    // A caller can see only the length of an imported result. Prefer a
+    // valid scalar reading for fields, qualified calls and comparisons
+    // such as `Array < limit, 3 > x`.
+    if tokens.len() > crate::budget::TOKENS {
+        return Some(candidate[0]);
+    }
+    let end = tokens.last()?.offset + tokens.last()?.width;
+    super::parse_module(tokens.to_vec(), end, has_templates(tokens))
+        .is_err()
+        .then_some(candidate[0])
 }
 
 impl<'a> Parser<'a, '_> {
@@ -253,20 +261,38 @@ pub(crate) fn parse_templates<'a>(
             .collect();
     }
     program.arrays = p.accesses;
-    capacity(&program)?;
+    capacity(std::iter::once(&program))?;
     Ok((program, p.templates.unwrap_or_default()))
 }
 
 // Bound source work across all functions before resolving or forking scopes.
 // Lengths are never expansion factors. Predicates are charged for each
 // explicit initializer that will have to establish an annotated contract.
-fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
-    let Some(s) = &program.arrays else {
-        return Ok(());
-    };
-    let mut budget = crate::budget::TOKENS;
-    let mut relations = crate::budget::GENERIC_WORK;
-    let mut bytes = crate::budget::SOURCE_BYTES;
+pub(crate) fn capacity<'a, 's: 'a>(
+    programs: impl Iterator<Item = &'a Program<'s>> + Clone,
+) -> Result<(), Diagnostic> {
+    // Every function's SMT state declares the entire project's field and tag maps.
+    let functions = programs.clone().map(|p| p.functions.len()).sum::<usize>();
+    let mut remaining = (
+        crate::budget::TOKENS,
+        crate::budget::GENERIC_WORK,
+        crate::budget::SOURCE_BYTES,
+    );
+    for program in programs {
+        if let Some(s) = &program.arrays {
+            charge_module(program, s, functions, &mut remaining)?;
+        }
+    }
+    Ok(())
+}
+
+fn charge_module(
+    program: &Program<'_>,
+    s: &Syntax<'_>,
+    functions: usize,
+    remaining: &mut (usize, usize, usize),
+) -> Result<(), Diagnostic> {
+    let (mut budget, mut relations, mut bytes) = *remaining;
     let costs: BTreeMap<_, _> = program
         .types
         .iter()
@@ -297,7 +323,7 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
             crate::check::typed::records::members(d).count() + usize::from(!d.variants.is_empty());
         relations = relations
             .checked_sub(
-                maps.checked_mul(program.functions.len())
+                maps.checked_mul(functions)
                     .ok_or_else(|| exhausted(d.name))?,
             )
             .ok_or_else(|| exhausted(d.name))?;
@@ -393,5 +419,6 @@ fn capacity(program: &Program<'_>) -> Result<(), Diagnostic> {
             blocks.extend(arms.map(|b| (b, scope)))
         }
     }
+    *remaining = (budget, relations, bytes);
     Ok(())
 }

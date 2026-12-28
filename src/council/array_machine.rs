@@ -186,6 +186,10 @@ fn replay_evidence(
         }
     }
 
+    if parsed_modules.len() > 1 {
+        parser::arrays::capacity(parsed_modules.iter().map(|(p, _)| p)).map_err(|e| e.2.text)?;
+    }
+
     // Expand generics under shared project-wide specialization, work, token, and byte budgets.
     let mut spec_budget = check::typed::generics::Specializations::default();
     let mut remaining_tokens = crate::budget::TOKENS.saturating_sub(total_tokens);
@@ -224,7 +228,7 @@ fn replay_evidence(
                 &mut expand_bytes,
             )
             .map_err(|e| e.2.text)?;
-            expansions.push(Some(exp));
+            expansions.push(Some(exp.in_module(i, evidence.modules.len())));
             raw_programs.push(None);
         }
     }
@@ -243,6 +247,9 @@ fn replay_evidence(
         }
     }
 
+    if programs.len() > 1 && expansions.iter().any(Option::is_some) {
+        parser::arrays::capacity(programs.iter()).map_err(|e| e.2.text)?;
+    }
     let imports: Vec<HashMap<String, usize>> = evidence
         .modules
         .iter()
