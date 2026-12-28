@@ -260,6 +260,8 @@ fn verify<'a>(
         summaries: &numeric.summaries,
         typed: &typed,
         inferred_returns: numeric.inferred_returns(),
+        projections: (typed.array_source && numeric.require_complete().is_ok())
+            .then_some(&numeric.expr_bounds),
         loops: &numeric.loops,
         cycles: &numeric.cycles,
     };
@@ -1391,9 +1393,25 @@ struct Checker<'a, 'r> {
     inputs: &'r crate::council::semantic::numeric::Inputs,
     typed: &'r typed::TypedProject<'a>,
     inferred_returns: &'r HashMap<usize, native::Bounds>,
+    projections: Option<&'r HashMap<usize, native::Bounds>>,
     loops: &'r HashMap<(usize, usize), crate::council::interval::LoopDomain>,
 }
 impl<'a> Checker<'a, '_> {
+    // Use the independently replayed hull across all input rows only after
+    // checking the path. This supplies the same bounds used to discover
+    // downstream call arguments without assuming a tag or an index is valid.
+    fn constrain_projection(&self, state: &mut State<'_>, expr: &Term<'_>, symbol: &str) {
+        if let Type::Num(_, None) = expr.ty {
+            if let Some(b) = self.projections.and_then(|m| m.get(&expr.site.offset)) {
+                state.facts.assume(format!(
+                    "(and (<= {} {symbol}) (<= {symbol} {}))",
+                    solver::smt_int(b.lo),
+                    solver::smt_int(b.hi)
+                ));
+            }
+        }
+    }
+
     fn establish_cycle(
         state: &State<'_>,
         site: Token<'_>,
@@ -2241,6 +2259,7 @@ help: return a value satisfying the declared result type '{result}'"
                     return Err(site.error("invalid element"));
                 };
                 if dependent {
+                    self.constrain_projection(state, expr, v);
                     if cyclic {
                         state.facts.calls.loop_terms.insert(v.clone());
                     }

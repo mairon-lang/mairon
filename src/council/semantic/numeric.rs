@@ -380,6 +380,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
         }
     }
     let mut replay = Replay {
+        aggregates: HashMap::new(),
         collections: arrays::Collections::default(),
         exhausted: false,
         budget: InputBudget::default(),
@@ -422,6 +423,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
         let trusted_before = replay.coverage.trusted_returns.len();
         let mut ret_range: Option<Range> = None;
         let mut summaries = Returns::new();
+        let mut aggregates = arrays::AggregateReturns::new();
         for row in rows {
             let mut values = row.iter();
             let mut locals = Locals::default();
@@ -434,7 +436,7 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
             for (p, _) in &c.parameters {
                 let id = p.name.offset;
                 if matches!(p.ty, Type::Array(_) | Type::Record(_)) {
-                    replay.collections.roots.insert(id, id);
+                    replay.collections.parameter(id);
                 }
                 if let Type::Num(family, None) = p.ty {
                     let r = *values
@@ -456,6 +458,12 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
             }
             let mut result = None;
             replay.block(&f.body, c, &mut locals, &mut result);
+            if matches!(c.result, Type::Array(_) | Type::Record(_)) {
+                aggregates.insert(
+                    row.clone(),
+                    std::mem::take(&mut replay.collections.returned).into(),
+                );
+            }
             if let Some(r) = result {
                 ret_range = Some(ret_range.map_or(r, |prior| prior.join(r)));
                 if inferred {
@@ -496,6 +504,9 @@ fn pass(ir: &TypedProject<'_>, inputs: &Inputs, fuel: &mut usize) -> Result<Cove
             replay.established_returns.insert(c.name.offset);
             // Publish only after every row has passed, including every return
             // path. A partial relation must never rule out a caller's inputs.
+            if aggregates.len() == rows.len() {
+                replay.aggregates.insert(c.name.offset, aggregates);
+            }
             if inferred && summaries.len() == rows.len() {
                 replay.coverage.summaries.insert(c.name.offset, summaries);
             }
@@ -537,6 +548,7 @@ struct Replay<'a, 'r> {
     inferred_returns: HashMap<usize, Range>,
     relations: Relations,
     arithmetic_origins: ArithmeticOrigins,
+    aggregates: HashMap<usize, arrays::AggregateReturns>,
     collections: arrays::Collections,
     coverage: Coverage,
 }
@@ -732,6 +744,13 @@ impl Replay<'_, '_> {
                 // During discovery a changed request may have no summary
                 // yet. Never reuse a result proved for a different input.
                 let id = callee.name.offset;
+                if covered && complete && matches!(callee.result, Type::Array(_) | Type::Record(_))
+                {
+                    self.collections.receive(
+                        term.site.offset,
+                        self.aggregates.get(&id).and_then(|rows| rows.get(&row)),
+                    );
+                }
                 let contextual = complete && !row.is_empty();
                 let returned = if contextual {
                     let r = self
@@ -1046,7 +1065,12 @@ impl Replay<'_, '_> {
                             .or_insert(r);
                     }
                 }
-                let word = self.term(value, c, locals);
+                let word = if matches!(c.result, Type::Array(_) | Type::Record(_)) {
+                    self.return_collection(value, c, locals);
+                    None
+                } else {
+                    self.term(value, c, locals)
+                };
                 if let Some(w) = word {
                     *ret_range = Some(ret_range.map_or(w.range, |r| r.join(w.range)));
                 }
@@ -1210,6 +1234,34 @@ impl Replay<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_returns_use_exact_requests_and_shared_discovery_fuel() {
+        let text = "function make(x:natural)->Array<natural,1>{return [x]}
+                    function main()->natural{bind a to make(42) bind b to make(5000000000) return a[0]+b[0]}";
+        let tokens = crate::lexer::lex(text).unwrap();
+        let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+        let coverage = check(&ir).unwrap();
+        coverage.require_complete().unwrap();
+        for (site, value) in [("a[0]", 42), ("b[0]", 5000000000)] {
+            let offset = text.find(site).unwrap();
+            assert_eq!(
+                coverage.expr_bounds[&offset],
+                Range::literal(value).bounds()
+            );
+        }
+        let mut fuel = 1_000_000;
+        let stable = pass(&ir, &coverage.inputs, &mut fuel).unwrap();
+        assert_eq!(stable.inputs, coverage.inputs);
+        let mut exact = 1_000_000 - fuel;
+        let mut short = exact - 1;
+        pass(&ir, &coverage.inputs, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+        let error = pass(&ir, &coverage.inputs, &mut short).err().unwrap();
+        assert_eq!(error.2.code, "F1502");
+    }
 
     #[test]
     fn cyclic_replay_spends_one_shared_budget_across_functions_and_passes() {

@@ -30,8 +30,78 @@ enum Node {
     },
 }
 
+// A complete hull for each inhabited unrefined path. Field offsets distinguish
+// variants and zero stands for any array element. Missing paths in a complete
+// value are uninhabited. A missing input summary instead invalidates the whole
+// union, so a partially discovered call cannot justify a narrower range.
+#[derive(Default)]
+pub(super) struct Leaves {
+    unknown: bool,
+    ranges: std::collections::BTreeMap<Vec<usize>, Range>,
+}
+
+impl Leaves {
+    fn add(&mut self, path: Vec<usize>, range: Range) {
+        self.ranges
+            .entry(path)
+            .and_modify(|r| *r = r.join(range))
+            .or_insert(range);
+    }
+
+    fn extend(&mut self, source: Option<&Self>, prefix: Option<usize>, fuel: &mut usize) {
+        let Some(source) = source.filter(|s| !s.unknown) else {
+            self.unknown = true;
+            return;
+        };
+        for (path, &range) in &source.ranges {
+            *fuel = fuel.saturating_sub(1 + path.len());
+            if *fuel == 0 {
+                self.unknown = true;
+                return;
+            }
+            self.add(
+                prefix.into_iter().chain(path.iter().copied()).collect(),
+                range,
+            );
+        }
+    }
+
+    fn range(&self, key: usize) -> Option<Range> {
+        if self.unknown {
+            return None;
+        }
+        // Only queried for unrefined leaves after the path checks. A guarded
+        // read of a never-built alternative has an empty value set. Zero is
+        // a vacuous bound representable by either family's smallest slot.
+        Some(
+            self.ranges
+                .get([key].as_slice())
+                .copied()
+                .unwrap_or(Range::literal(0)),
+        )
+    }
+}
+
+pub(super) type AggregateReturns = std::collections::BTreeMap<Vec<Range>, std::rc::Rc<Leaves>>;
+
+#[test]
+fn incomplete_return_does_not_prove_a_leaf_bound() {
+    let mut arm = Leaves::default();
+    arm.add(vec![17], Range::literal(42));
+    let mut result = Leaves::default();
+    let mut fuel = 10;
+    result.extend(Some(&arm), None, &mut fuel);
+    assert_eq!(result.range(17), Some(Range::literal(42)));
+    result.extend(None, None, &mut fuel);
+    result.extend(Some(&arm), None, &mut fuel);
+    assert_eq!(result.range(17), None);
+    assert_eq!(result.range(23), None);
+}
+
 #[derive(Default)]
 pub(super) struct Collections {
+    leaves: HashMap<usize, std::rc::Rc<Leaves>>,
+    pub(super) returned: Leaves,
     checked: HashSet<usize>,
     limits: HashMap<Origin, Range>,
     predicates: HashSet<(Offset, Comparison, Offset)>,
@@ -52,6 +122,69 @@ pub(super) struct Collections {
 }
 
 impl Collections {
+    // Only ranges cross a call. Tags, identities and relational facts remain
+    // local to their input row and still require the usual projection proofs.
+    pub(super) fn receive(&mut self, root: usize, summary: Option<&std::rc::Rc<Leaves>>) {
+        if let Some(leaves) = summary {
+            self.leaves.insert(root, leaves.clone());
+        }
+    }
+
+    pub(super) fn parameter(&mut self, id: usize) {
+        self.roots.insert(id, id);
+        // Aggregate parameters require finite declared numerical domains.
+        // Refined observations use those domains directly.
+        self.leaves.insert(id, Default::default());
+    }
+
+    fn include(&mut self, result: &mut Leaves, root: usize, prefix: Option<usize>) {
+        self.remaining = self.remaining.saturating_sub(1);
+        result.extend(
+            self.leaves.get(&root).map(AsRef::as_ref),
+            prefix,
+            &mut self.remaining,
+        );
+    }
+
+    fn append(&mut self, result: &mut Leaves, key: usize, component: Component) {
+        match component {
+            Component::Root(root) => self.include(result, root, Some(key)),
+            Component::Scalar(Some(w)) => {
+                self.remaining = self.remaining.saturating_sub(1);
+                result.add(vec![key], w.range);
+            }
+            Component::Scalar(None) => {}
+        }
+    }
+
+    fn project(&mut self, root: usize, key: usize) -> Option<usize> {
+        let child = self.fresh_root()?;
+        if let Some(source) = self.leaves.get(&root).filter(|s| !s.unknown) {
+            let mut leaves = Leaves::default();
+            for (path, &range) in &source.ranges {
+                self.remaining = self.remaining.saturating_sub(1 + path.len());
+                if self.remaining == 0 {
+                    return None;
+                }
+                if path.first() == Some(&key) {
+                    leaves.add(path[1..].to_vec(), range);
+                }
+            }
+            self.leaves.insert(child, leaves.into());
+        }
+        Some(child)
+    }
+
+    fn replace(&mut self, next: usize, before: usize, key: usize, value: Component) {
+        let mut leaves = Leaves::default();
+        self.include(&mut leaves, before, None);
+        if key != 0 {
+            leaves.ranges.retain(|path, _| path.first() != Some(&key));
+        }
+        self.append(&mut leaves, key, value);
+        self.leaves.insert(next, leaves.into());
+    }
+
     pub(super) fn restrict(&self, mut w: Word) -> Option<Word> {
         if let Some(Offset {
             origin: Some(origin),
@@ -115,6 +248,10 @@ impl Collections {
         region: Region,
     ) {
         for (id, header) in [(head, Some(site)), (exit, None)] {
+            let mut leaves = Leaves::default();
+            self.include(&mut leaves, before, None);
+            leaves.add(vec![0], region.values);
+            self.leaves.insert(id, leaves.into());
             self.nodes.insert(
                 id,
                 Node::Region {
@@ -159,6 +296,17 @@ impl Collections {
                     self.variants.insert(join.version, tag);
                 }
             }
+            let mut leaves = Leaves::default();
+            for (input, edge) in inputs.iter().zip(edges) {
+                if edge.is_some() {
+                    if let Some(root) = input {
+                        self.include(&mut leaves, *root, None);
+                    } else {
+                        leaves.unknown = true;
+                    }
+                }
+            }
+            self.leaves.insert(join.version, leaves.into());
             self.roots.insert(join.version, join.version);
             self.nodes.insert(join.version, Node::Join { fork, inputs });
         }
@@ -410,7 +558,9 @@ impl Replay<'_, '_> {
             return self.captured(v, c, locals).map(Component::Root);
         }
         let w = self.term(v, c, locals);
-        self.contract(c, v.site, "aggregate field", ty, w);
+        if !self.contract(c, v.site, "aggregate field", ty, w) {
+            return None;
+        }
         Some(Component::Scalar(w))
     }
 
@@ -454,10 +604,13 @@ impl Replay<'_, '_> {
                 if let Some(i) = variant {
                     self.collections.variants.insert(id, *i);
                 }
+                let mut leaves = Leaves::default();
                 for (_, k, v) in fields {
                     let child = self.component(v, self.ir.records.fields[&k.offset], c, locals)?;
+                    self.collections.append(&mut leaves, k.offset, child);
                     self.collections.fields.insert((id, k.offset), child);
                 }
+                self.collections.leaves.insert(id, leaves.into());
                 self.predicate(declaration, id, false)?;
                 self.collections.checked.insert(id);
                 Some(Component::Root(id))
@@ -525,16 +678,22 @@ impl Replay<'_, '_> {
                             } else {
                                 let child = match ty {
                                     Type::Array(_) | Type::Record(_) => {
-                                        Component::Root(self.collections.fresh_root()?)
+                                        Component::Root(self.collections.project(root, k.offset)?)
                                     }
                                     Type::Num(f, Some(r)) => Component::Scalar(Some(
                                         self.refined_word(f, r.name.offset)?,
                                     )),
-                                    Type::Num(NumFamily::Natural, None) => {
-                                        Component::Scalar(Some(Word::ranged(
-                                            NumFamily::Natural,
-                                            Range(0, i128::from(u64::MAX)),
-                                        )))
+                                    Type::Num(f, None) => {
+                                        let range = self
+                                            .collections
+                                            .leaves
+                                            .get(&root)
+                                            .and_then(|s| s.range(k.offset))
+                                            .or_else(|| {
+                                                (f == NumFamily::Natural)
+                                                    .then_some(Range(0, i128::from(u64::MAX)))
+                                            })?;
+                                        Component::Scalar(Some(Word::ranged(f, range)))
                                     }
                                     Type::Bool => Component::Scalar(None),
                                     _ => return None,
@@ -583,11 +742,13 @@ impl Replay<'_, '_> {
                                     self.collections.fields.insert((next, other.offset), old);
                                 }
                             }
+                            self.collections.replace(next, parent, key, current);
                             self.collections.fields.insert((next, key), current);
                             self.predicate(d, next, false)?;
                             self.collections.checked.insert(next);
                         } else {
                             let i = coordinate?;
+                            self.collections.replace(next, parent, 0, current);
                             match current {
                                 Component::Root(child) => {
                                     self.collections
@@ -637,12 +798,12 @@ impl Replay<'_, '_> {
             break;
         }
         let Some(k) = position(index) else {
-            return self.collections.fresh_root();
+            return self.collections.project(owner, 0);
         };
         if let Some(&id) = self.collections.indexed.get(&(owner, k)) {
             return Some(id);
         }
-        let id = self.collections.fresh_root()?;
+        let id = self.collections.project(owner, 0)?;
         self.collections.indexed.insert((owner, k), id);
         Some(id)
     }
@@ -687,6 +848,21 @@ impl Replay<'_, '_> {
             _ => return None,
         }
         Some(id)
+    }
+
+    pub(super) fn return_collection(
+        &mut self,
+        value: &Term<'_>,
+        c: &Contract<'_>,
+        locals: &Locals,
+    ) {
+        let root = self.captured(value, c, locals);
+        let facts = &mut self.collections;
+        facts.returned.extend(
+            root.and_then(|id| facts.leaves.get(&id)).map(AsRef::as_ref),
+            None,
+            &mut facts.remaining,
+        );
     }
 
     pub(super) fn collection(
@@ -734,7 +910,7 @@ impl Replay<'_, '_> {
                     let replacement = self
                         .term(&w.value, c, locals)
                         .map(|w| w.with_origin(Origin::Element(id)));
-                    self.contract(c, w.start, "array replacement", ty, replacement);
+                    let valid = self.contract(c, w.start, "array replacement", ty, replacement);
                     let Some((before, index)) = path.pop() else {
                         self.note(c, value.site, "missing update coordinate", false);
                         return;
@@ -748,6 +924,10 @@ impl Replay<'_, '_> {
                         };
                         root
                     };
+                    if valid {
+                        self.collections
+                            .replace(leaf, before, 0, Component::Scalar(replacement));
+                    }
                     self.collections.nodes.insert(
                         leaf,
                         Node::Store {
@@ -771,6 +951,8 @@ impl Replay<'_, '_> {
                         };
                         root
                     };
+                    self.collections
+                        .replace(next, before, 0, Component::Root(inner));
                     self.collections
                         .replacements
                         .insert(next, (before, index, inner));
@@ -815,19 +997,25 @@ impl Replay<'_, '_> {
             return;
         };
         if matches!(shape.element.ty(), Type::Array(_) | Type::Record(_)) {
+            let mut leaves = Leaves::default();
             let mut children = vec![];
             for (site, item) in items {
                 let root = self.captured(item, c, locals);
                 self.note(c, *site, "nested initializer", root.is_some());
                 if let Some(root) = root {
+                    self.collections.include(&mut leaves, root, Some(0));
                     children.push(root)
+                } else {
+                    leaves.unknown = true;
                 }
             }
+            self.collections.leaves.insert(owner, leaves.into());
             self.collections.children.insert(owner, children);
             return;
         }
         let mut values = Vec::new();
         let mut hull: Option<Range> = None;
+        let mut leaves = Leaves::default();
         for (start, item) in items {
             let word = self
                 .term(item, c, locals)
@@ -835,12 +1023,17 @@ impl Replay<'_, '_> {
             if matches!(shape.element.ty(), Type::Bool) {
                 self.note(c, *start, "Boolean array element", true);
             }
-            self.contract(c, *start, "array element", shape.element.ty(), word);
+            leaves.unknown |= !self.contract(c, *start, "array element", shape.element.ty(), word);
             if let Some(w) = word {
                 hull = Some(hull.map_or(w.range, |r| r.join(w.range)))
             }
             values.push(word);
         }
+        if let Some(range) = hull {
+            self.spend(1);
+            leaves.add(vec![0], range);
+        }
+        self.collections.leaves.insert(owner, leaves.into());
         self.collections.literals.insert(owner, (values, hull));
     }
 
@@ -968,6 +1161,10 @@ impl Replay<'_, '_> {
                             self.refined_word(f, contract.name.offset)?
                         } else if let Some((_, Some(hull))) = literal {
                             Word::ranged(f, *hull)
+                        } else if let Some(range) =
+                            self.collections.leaves.get(&id).and_then(|s| s.range(0))
+                        {
+                            Word::ranged(f, range)
                         } else if f == NumFamily::Natural {
                             Word::ranged(f, Range(0, i128::from(u64::MAX)))
                         } else {

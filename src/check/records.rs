@@ -270,6 +270,7 @@ impl<'a> Checker<'a, '_> {
                     state.facts.calls.loop_arrays.insert(site.offset);
                 }
             } else {
+                self.constrain_projection(state, expr, &out);
                 if cyclic {
                     state.facts.calls.loop_terms.insert(out.clone());
                 }

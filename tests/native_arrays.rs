@@ -391,6 +391,293 @@ fn imported_arrays_preserve_local_generic_field_selection() {
     }
 }
 
+fn array_subject(image: &[u8]) -> (&[u8], &str) {
+    let (_, _, start, end) = locate_parts(image);
+    let proof = &image[start..end];
+    let layout = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
+    let subject = &proof[68 + layout..];
+    let evidence = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
+    let (prefix, body) = subject.split_at(6 + evidence);
+    (prefix, std::str::from_utf8(body).unwrap())
+}
+
+fn returned_program(label: &str, source: &str, expected: &str) -> serde_json::Value {
+    let image = build_multi_module(label, &[("main.mai", source)], "main.mai", expected);
+    serde_json::from_str(array_subject(&image).1).unwrap()
+}
+
+const RETURNED: &str = "either Result { Empty Full { value:natural } }
+function make()->Result { return Result.Full { value:1000 } }
+function main()->natural {
+    bind values to [1]
+    bind result to make()
+    if result == Result.Full { return result.value }
+    return 0
+}";
+
+fn inspect_return(program: &serde_json::Value, source: &str, rep: &str) {
+    let main = &program["functions"][0];
+    let make = &program["functions"][1];
+    let ty = &make["result"];
+    let variant = &ty["Either"]["variants"][1];
+    let field = &variant[1][0];
+    assert_eq!(ty["Either"]["declaration"], source.find("Result").unwrap());
+    assert_eq!(variant[0], 1);
+    assert_eq!(field[0], source.find("value:").unwrap());
+    assert_eq!(field[1]["Int"]["rep"], rep);
+    let build = &make["body"]["exit"]["Return"]["Build"];
+    assert_eq!(build["ty"], *ty);
+    assert_eq!(build["variant"], variant[0]);
+    assert_eq!(build["fields"][0][0], field[0]);
+    let stmts = &main["body"]["stmts"];
+    let binding = &stmts[1]["Bind"];
+    assert_eq!(binding["ty"], *ty);
+    let call = &binding["value"]["Call"];
+    assert_eq!(call["callee"], make["id"]);
+    assert_eq!(call["result_ty"], *ty);
+    let read = &stmts[2]["Branch"]["yes"]["exit"]["Return"]["ReadPath"];
+    assert_eq!(read["binding"], binding["binding"]);
+    assert_eq!(read["owner_ty"], *ty);
+    assert_eq!(read["steps"][0]["Field"]["field"], field[0]);
+    assert_eq!(read["result_ty"], field[1]);
+    assert_eq!(main["result"]["Int"]["rep"], rep);
+}
+
+#[test]
+fn returned_numeric_payload_widths() {
+    for (n, rep) in [
+        (42_i64, "U8"),
+        (255, "U8"),
+        (256, "U16"),
+        (1000, "U16"),
+        (200000, "U32"),
+        (5000000000, "U64"),
+        (-50, "I8"),
+        (-128, "I8"),
+        (-129, "I16"),
+        (-500, "I16"),
+        (-100000, "I32"),
+        (-5000000000, "I64"),
+    ] {
+        let family = if n < 0 { "integer" } else { "natural" };
+        let source = RETURNED
+            .replace("natural", family)
+            .replace("1000", &n.to_string());
+        let program = returned_program(rep, &source, &n.to_string());
+        inspect_return(&program, &source, rep);
+        assert_eq!(program["entry_return_bounds"]["lo"], n.min(0));
+        assert_eq!(program["entry_return_bounds"]["hi"], n.max(0));
+    }
+    let source = format!(
+        "type Score=natural where itself<=1500 {}",
+        RETURNED.replace("value:natural", "value:Score")
+    );
+    let program = returned_program("refined", &source, "1000");
+    inspect_return(&program, &source, "U16");
+    assert_eq!(
+        program["functions"][1]["result"]["Either"]["variants"][1][1][0][1]["Int"]["refinement"],
+        source.find("Score").unwrap()
+    );
+}
+
+#[test]
+fn returned_payload_correspondence() {
+    // Execute the narrow arm. The other edge still requires wide storage.
+    let source = RETURNED
+        .replace(
+            "make()->Result {",
+            "make(flag:bool)->Result { if flag{return Result.Full{value:42}}",
+        )
+        .replace("make()", "make(true)")
+        .replace("1000", "5000000000");
+    let image = build_multi_module("wide", &[("main.mai", &source)], "main.mai", "42");
+    let (prefix, program) = array_subject(&image);
+    let native: serde_json::Value = serde_json::from_str(program).unwrap();
+    inspect_return(&native, &source, "U64");
+    for (pointer, reason) in [
+        (
+            "/functions/0/body/stmts/2/Branch/yes/exit/Return/ReadPath/result_ty/Int/rep",
+            "claimed integer representation cannot hold verified expression bounds",
+        ),
+        (
+            "/functions/1/result/Either/variants/1/1/0/1/Int/rep",
+            "claimed Call result type disagrees with callee signature",
+        ),
+        (
+            "/functions/1/body/stmts/0/Branch/yes/exit/Return/Build/ty/Either/variants/1/1/0/1/Int/rep",
+            "claimed aggregate expression layout disagrees with destination type",
+        ),
+        (
+            "/functions/1/body/exit/Return/Build/ty/Either/variants/1/1/0/1/Int/rep",
+            "claimed aggregate expression layout disagrees with destination type",
+        ),
+        (
+            "/functions/1/body/exit/Return/Build/fields/0/1/Constant/rep",
+            "claimed integer representation cannot hold verified expression bounds",
+        ),
+    ] {
+        let mut wanted = native.clone();
+        let rep = wanted.pointer_mut(pointer).unwrap();
+        assert_eq!(*rep, "U64");
+        *rep = "U16".into();
+        // Keep canonical member order. Accept a byte edit only if the entire
+        // parsed tree equals the one changed at the specified JSON pointer.
+        let edited = program
+            .match_indices("\"U64\"")
+            .find_map(|(i, token)| {
+                let mut candidate = program.to_owned();
+                candidate.replace_range(i..i + token.len(), "\"U16\"");
+                (serde_json::from_str::<serde_json::Value>(&candidate).unwrap() == wanted)
+                    .then_some(candidate)
+            })
+            .unwrap();
+        let subject = [prefix, edited.as_bytes()].concat();
+        let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
+        assert_eq!(rejected.status.code(), Some(1));
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(message.contains(reason), "{pointer} {message}");
+    }
+}
+
+#[test]
+fn returned_alternatives_and_joins() {
+    let source = "either E{Full{x:natural} Empty}
+function make(f:bool)->E{if f{return E.Full{x:42}} return E.Full{x:5000000000}}
+function relay(f:bool)->E{return make(f)}
+function main()->natural{bind a to [true] bind x to relay(true) bind y to relay(false) if x==E.Full{if y==E.Full{return x.x+y.x}} return 0}";
+    let lines: Vec<_> = source.lines().collect();
+    let reversed = [lines[0], lines[2], lines[1], lines[3]].join("\n");
+    for program in [source, &reversed] {
+        let native = returned_program("joined", program, "5000000042");
+        for function in &native["functions"].as_array().unwrap()[1..] {
+            assert_eq!(
+                function["result"]["Either"]["variants"][0][1][0][1]["Int"]["rep"],
+                "U64"
+            );
+        }
+    }
+    let native = returned_program(
+        "alternatives",
+        "either E{A{x:natural} B{y:natural} Never{z:natural}}
+         function make(f:bool)->E{if f{return E.A{x:42}} return E.B{y:200000}}
+         function main()->natural{bind a to [1] bind x to make(true) bind y to make(false) if x==E.A{if y==E.B{return x.x+y.y}} return 0}",
+        "200042",
+    );
+    let variants = &native["functions"][1]["result"]["Either"]["variants"];
+    for (i, rep) in ["U8", "U32", "U8"].into_iter().enumerate() {
+        assert_eq!(variants[i][1][0][1]["Int"]["rep"], rep);
+    }
+    let native = returned_program(
+        "mixed",
+        "bundle B{n:integer}
+         function make(f:bool)->B{start b at B{n:-50} if f{set b.n to 300} return b}
+         function main()->integer{bind a to [true] bind x to make(true) bind y to make(false) return x.n+y.n}",
+        "250",
+    );
+    assert_eq!(
+        native["functions"][1]["result"]["Bundle"]["fields"][0][1]["Int"]["rep"],
+        "I16"
+    );
+    let empty = RETURNED.replace("Result.Full { value:1000 }", "Result.Empty");
+    let native = returned_program("empty", &empty, "0");
+    assert_eq!(
+        native["functions"][1]["result"]["Either"]["variants"][1][1][0][1]["Int"]["rep"],
+        "U8"
+    );
+}
+
+#[test]
+fn returned_nested_snapshots_and_specializations() {
+    let native = returned_program(
+        "nested",
+        "bundle Data{n:natural}
+         either E{Full{item:Data values:Array<natural,2>} Empty}
+         bundle Outer{e:E}
+         function make()->Outer{bind a to E.Full{item:Data{n:256} values:[7,200000]} bind b to a return Outer{e:b}}
+         function main()->natural{bind box to make() bind x to box.e if x==E.Full{return x.values[1]+x.item.n} return 0}",
+        "200256",
+    );
+    let fields =
+        &native["functions"][1]["result"]["Bundle"]["fields"][0][1]["Either"]["variants"][0][1];
+    assert_eq!(fields[0][1]["Bundle"]["fields"][0][1]["Int"]["rep"], "U16");
+    assert_eq!(fields[1][1]["Array"]["element"]["Int"]["rep"], "U32");
+    let native = returned_program(
+        "snapshot",
+        "either E{Full{x:natural} Empty}
+         function make(n:natural)->E{return E.Full{x:n}}
+         function both()->Array<E,2>{return [make(200000),make(1000)]}
+         function main()->natural{start a at both() bind saved to a set a[0] to a[1] bind x to a[0] bind y to saved[0] if x==E.Full{if y==E.Full{return x.x+y.x}} return 0}",
+        "201000",
+    );
+    assert_eq!(
+        native["functions"][2]["result"]["Array"]["element"]["Either"]["variants"][0][1][0][1]
+            ["Int"]["rep"],
+        "U32"
+    );
+    for (name, source) in [
+        ("generic", "either E<T>{length{length:T} Empty}
+function make<T>(n:T)->E<T>{return E<T>.length{length:n}}
+function id<T>(v:T)->T{return v}
+function main()->natural{bind a to [1] bind x to make(1000) if x==E<natural>.length{return id(x.length)} return 0}"),
+        ("concrete", "either Result { Empty Full { value:natural } }
+            function make<T>(n:T)->Result { return Result.Full { value:1000 } }
+            function main()->natural {
+                bind values to [1]
+                bind result to make(true)
+                if result == Result.Full { return result.value }
+                return 0
+            }"),
+        ("returned-array", "function make()->Array<natural,1>{return [1000]} function main()->natural{bind r to make() return r[0]}"),
+    ] {
+        let native = returned_program(name, source, "1000");
+        assert_eq!(native["functions"][0]["result"]["Int"]["rep"], "U16");
+    }
+}
+
+#[test]
+fn returned_bounds_do_not_authorize_invalid_paths_or_contracts() {
+    let dir = temp_dir("invalid-return");
+    let file = dir.join("main.mai");
+    for (source, reason) in [
+        (
+            RETURNED.replace(
+                "if result == Result.Full { return result.value }\n    return 0",
+                "return result.value",
+            ),
+            "cannot establish aggregate active alternative",
+        ),
+        (
+            RETURNED.replace("result == Result.Full", "result == Result.Empty"),
+            "cannot establish aggregate active alternative",
+        ),
+        (
+            RETURNED.replace(
+                "function main",
+                "function bad(r:Result)->natural{return 1} function main",
+            ),
+            "aggregate parameter requires finite named numerical fields",
+        ),
+        (
+            format!(
+                "type Score=natural where itself<=999 {}",
+                RETURNED.replace("value:natural", "value:Score")
+            ),
+            "violates its declared contract",
+        ),
+    ] {
+        fs::write(&file, source).unwrap();
+        let out = Command::new(forge_bin())
+            .args(["--json", "check"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn field_read_cannot_be_replaced_by_array_length_evidence() {
     let source = "bundle Record{length:natural}
@@ -401,12 +688,7 @@ fn field_read_cannot_be_replaced_by_array_length_evidence() {
             return identity(record.length)+identity(values.length)
         }";
     let image = build_multi_module("length-evidence", &[("main.mai", source)], "main.mai", "10");
-    let (_, _, start, end) = locate_parts(&image);
-    let proof = &image[start..end];
-    let layout = u32::from_le_bytes(proof[64..68].try_into().unwrap()) as usize;
-    let subject = &proof[68 + layout..];
-    let evidence = u32::from_le_bytes(subject[2..6].try_into().unwrap()) as usize;
-    let program = std::str::from_utf8(&subject[6 + evidence..]).unwrap();
+    let (prefix, program) = array_subject(&image);
     let native: serde_json::Value = serde_json::from_str(program).unwrap();
     let functions = native["functions"].as_array().unwrap();
     assert_eq!(functions.len(), 2);
@@ -423,7 +705,7 @@ fn field_read_cannot_be_replaced_by_array_length_evidence() {
         read.next().unwrap().unwrap(),
         sum["left"]["Call"]["args"][0]
     );
-    let mut changed = subject[..6 + evidence + at].to_vec();
+    let mut changed = [prefix, &program.as_bytes()[..at]].concat();
     changed.extend_from_slice(br#"{"Constant":{"value":3,"family":"Natural","rep":"U8"}}"#);
     changed.extend_from_slice(&program.as_bytes()[at + read.byte_offset()..]);
     let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(changed)));
