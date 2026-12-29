@@ -583,15 +583,19 @@ type SourceModules<'a> = (
     [u8; 32],
 );
 
-pub fn verify(
-    path: &std::path::Path,
-    source: Option<SourceModules<'_>>,
-) -> Result<serde_json::Value, String> {
+fn read_artifact(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let file = crate::staging::locked_file(path, false).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("verification requires a regular executable file".into());
     }
-    let bytes = read(file)?;
+    read(file)
+}
+
+pub fn verify(
+    path: &std::path::Path,
+    source: Option<SourceModules<'_>>,
+) -> Result<serde_json::Value, String> {
+    let bytes = read_artifact(path)?;
     if bytes.len() >= HOSTED_FOOTER
         && &bytes[bytes.len() - HOSTED_FOOTER..bytes.len() - HOSTED_FOOTER + 8] == MAGIC
         && bytes[bytes.len() - HOSTED_FOOTER + 11] == 4
@@ -622,19 +626,38 @@ pub fn verify(
         }
         return Ok(record);
     }
-    let claim = replay(&bytes)?;
-    if source.is_some_and(|(programs, _, _)| programs.iter().any(|p| p.structure.is_some()))
-        && !matches!(
-            claim.format,
-            PublicFormat::Composite | PublicFormat::Domains
-        )
-    {
-        return Err("structural source requires composite evidence".into());
-    }
+    verify_public(&bytes, source.map(PublicSource::Modules))
+}
+
+enum PublicSource<'a> {
+    Modules(SourceModules<'a>),
+    Arrays(
+        &'a crate::check::native::arrays::ArrayProjectEvidence,
+        [u8; 32],
+    ),
+}
+
+pub(crate) fn verify_array_with_source(
+    path: &std::path::Path,
+    expected_evidence: &crate::check::native::arrays::ArrayProjectEvidence,
+    expected_digest: [u8; 32],
+) -> Result<serde_json::Value, String> {
+    verify_public(
+        &read_artifact(path)?,
+        Some(PublicSource::Arrays(expected_evidence, expected_digest)),
+    )
+}
+
+// Keep replay, source correspondence and record construction on one snapshot.
+fn verify_public(
+    bytes: &[u8],
+    source: Option<PublicSource<'_>>,
+) -> Result<serde_json::Value, String> {
+    let claim = replay(bytes)?;
     let mut record = serde_json::json!({
         "outcome": format!("{}-verified", claim.rule.name()),
         "target": if claim.windows { "windows-x64" } else { "linux-x86-64" },
-        "artifact_sha256": format!("{:x}", Sha256::digest(&bytes))
+        "artifact_sha256": format!("{:x}", Sha256::digest(bytes))
     });
     match claim.result {
         EntryResult::Number(result, rep) => {
@@ -715,7 +738,31 @@ pub fn verify(
             "sha256"
         ]);
     }
-    if let Some((programs, imports, digest)) = source {
+    if let Some(PublicSource::Arrays(evidence, digest)) = source {
+        if claim.format != PublicFormat::Arrays || claim.rule != Rule::Machine {
+            return Err("array source requires native array Inscription evidence".into());
+        }
+        let parsed = parse_machine_proof(claim.proof)?;
+        if parsed.source_digest != digest {
+            return Err("source snapshot differs from the recorded array artifact binding".into());
+        }
+        let (embedded, _) =
+            crate::check::native::arrays::decode_a1_subject(parsed.semantic_subject)?;
+        if embedded != *evidence {
+            return Err("embedded array evidence disagrees with supplied source project".into());
+        }
+
+        record["source_correspondence"] = "resolved-public-array-project-v1".into();
+        record["verification_coverage"]["source_correspondence"] = true.into();
+    } else if let Some(PublicSource::Modules((programs, imports, digest))) = source {
+        if programs.iter().any(|p| p.structure.is_some())
+            && !matches!(
+                claim.format,
+                PublicFormat::Composite | PublicFormat::Domains
+            )
+        {
+            return Err("structural source requires composite evidence".into());
+        }
         if claim.rule == Rule::Machine {
             let parsed = parse_machine_proof(claim.proof)?;
             if parsed.source_digest != digest {
@@ -748,35 +795,6 @@ pub fn verify(
         match_source(program, &claim)?;
         record["source_correspondence"] = "closed-numeric-expression-v2".into();
     }
-    Ok(record)
-}
-
-pub(crate) fn verify_array_with_source(
-    path: &std::path::Path,
-    expected_evidence: &crate::check::native::arrays::ArrayProjectEvidence,
-    expected_digest: [u8; 32],
-) -> Result<serde_json::Value, String> {
-    let file = crate::staging::locked_file(path, false).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("verification requires a regular executable file".into());
-    }
-    let bytes = read(file)?;
-    let claim = replay(&bytes)?;
-    if claim.format != PublicFormat::Arrays || claim.rule != Rule::Machine {
-        return Err("array source requires native array Inscription evidence".into());
-    }
-    let parsed = parse_machine_proof(claim.proof)?;
-    if parsed.source_digest != expected_digest {
-        return Err("source snapshot differs from the recorded array artifact binding".into());
-    }
-    let (embedded_evidence, _) =
-        crate::check::native::arrays::decode_a1_subject(parsed.semantic_subject)?;
-    if embedded_evidence != *expected_evidence {
-        return Err("embedded array evidence disagrees with supplied source project".into());
-    }
-    let mut record = verify(path, None)?;
-    record["source_correspondence"] = "resolved-public-array-project-v1".into();
-    record["verification_coverage"]["source_correspondence"] = true.into();
     Ok(record)
 }
 
@@ -941,6 +959,62 @@ pub(crate) fn replay_expression(mut proof: &[u8]) -> Result<u16, String> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn array_verification_reports_the_acquired_artifact_after_republication() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("forge-array-snapshot-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("main.mai");
+        let path = dir.join("program");
+        let build = |text| {
+            fs::write(&source, text).unwrap();
+            crate::project::process(&source, None, Some(&path)).unwrap_or_else(|e| panic!("{e}"));
+        };
+        build("function main()->natural{bind a to [7] return 7}");
+        let snapshot = read_artifact(&path).unwrap();
+        let first = verify(&path, None).unwrap();
+        let claim = replay(&snapshot).unwrap();
+        let proof = parse_machine_proof(claim.proof).unwrap();
+        let (mut evidence, _) =
+            crate::check::native::arrays::decode_a1_subject(proof.semantic_subject).unwrap();
+        let digest = proof.source_digest.try_into().unwrap();
+
+        let expected = verify_array_with_source(&path, &evidence, digest).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| build("function main()->natural{bind a to [8] return 800}"));
+            let record =
+                verify_public(&snapshot, Some(PublicSource::Arrays(&evidence, digest))).unwrap();
+            assert_eq!(record, expected);
+        });
+        let second = verify(&path, None).unwrap();
+        for field in ["artifact_sha256", "semantic_sha256", "return_contract"] {
+            assert_ne!(first[field], second[field]);
+        }
+        assert_eq!(
+            verify_array_with_source(&path, &evidence, digest).unwrap_err(),
+            "source snapshot differs from the recorded array artifact binding"
+        );
+        let record =
+            verify_public(&snapshot, Some(PublicSource::Arrays(&evidence, digest))).unwrap();
+        assert_eq!(record, expected);
+        assert_eq!(
+            record["verification_coverage"]["source_correspondence"],
+            true
+        );
+        for field in ["artifact_sha256", "semantic_sha256", "return_contract"] {
+            assert_eq!(record[field], first[field]);
+        }
+        fs::remove_file(&path).unwrap();
+        evidence.modules[0].source.push(' ');
+        assert_eq!(
+            verify_public(&snapshot, Some(PublicSource::Arrays(&evidence, digest))).unwrap_err(),
+            "embedded array evidence disagrees with supplied source project"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn contract_only_replay_still_checks_semantics_layout_and_startup() {

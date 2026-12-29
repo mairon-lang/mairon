@@ -30,6 +30,43 @@ fn unavailable_z3_path() -> PathBuf {
     std::env::temp_dir().join("mairon-unavailable-z3-for-standalone-verify")
 }
 
+fn assert_machine_records(
+    bytes: &[u8],
+    standalone: &serde_json::Value,
+    bound: &serde_json::Value,
+    manifest: &serde_json::Value,
+    array_project: bool,
+) {
+    assert_eq!(
+        standalone["artifact_sha256"],
+        format!("{:x}", Sha256::digest(bytes))
+    );
+    assert_eq!(
+        standalone["verification_coverage"]["source_correspondence"],
+        false
+    );
+    assert!(standalone.get("source_correspondence").is_none());
+    let mut expected = standalone.clone();
+    if array_project {
+        assert_eq!(
+            standalone["function_correspondence"],
+            "universal-symbolic-v12"
+        );
+        expected["source_correspondence"] = "resolved-public-array-project-v1".into();
+    } else {
+        expected["source_correspondence"] = "resolved-public-project-v2".into();
+        assert_eq!(
+            bound["interval_evidence"]["rule"],
+            "bounded-integer-interval-v1"
+        );
+        expected["interval_evidence"] = bound["interval_evidence"].clone();
+    }
+    expected["verification_coverage"]["source_correspondence"] = true.into();
+    expected["source_sha256"] = manifest[0]["sha256"].clone();
+    expected["source_modules"] = manifest.clone();
+    assert_eq!(bound, &expected);
+}
+
 /// Build a single-module Mairon array program, execute the native binary,
 /// assert its stdout equals `expected`, verify standalone `forge verify` (with
 /// NO source file and NO Z3), and verify `forge verify --source`.
@@ -71,6 +108,7 @@ fn build_run_and_verify(label: &str, source: &str, expected: &str) -> (Vec<u8>, 
     );
 
     let verify_src = Command::new(forge_bin())
+        .env("MAIRON_Z3", unavailable_z3_path())
         .args(["--json", "verify"])
         .arg(&exe)
         .arg("--source")
@@ -92,6 +130,11 @@ fn build_run_and_verify(label: &str, source: &str, expected: &str) -> (Vec<u8>, 
         true
     );
 
+    let manifest = serde_json::json!([{
+        "path": mai.canonicalize().unwrap(),
+        "sha256": format!("{:x}", Sha256::digest(source)),
+        "start": 0, "imports": {}
+    }]);
     // Standalone verification must succeed without original source files or Z3.
     assert!(mai.exists());
     fs::remove_file(&mai).unwrap();
@@ -117,6 +160,7 @@ fn build_run_and_verify(label: &str, source: &str, expected: &str) -> (Vec<u8>, 
     );
 
     let bytes = fs::read(&exe).unwrap();
+    assert_machine_records(&bytes, &standalone_json, &src_json, &manifest, true);
     let _ = fs::remove_dir_all(&dir);
     (bytes, standalone_json)
 }
@@ -239,6 +283,7 @@ fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected
     assert_eq!(run.stdout, format!("{expected}\n").as_bytes());
 
     let v_src = Command::new(forge_bin())
+        .env("MAIRON_Z3", unavailable_z3_path())
         .args(["--json", "verify"])
         .arg(&exe)
         .arg("--source")
@@ -278,8 +323,81 @@ fn build_multi_module(label: &str, files: &[(&str, &str)], entry: &str, expected
         String::from_utf8_lossy(&v_std.stderr)
     );
     let bytes = fs::read(&exe).unwrap();
+    assert_machine_records(
+        &bytes,
+        &serde_json::from_slice(&v_std.stdout).unwrap(),
+        &serde_json::from_slice(&v_src.stdout).unwrap(),
+        &receipt["modules"],
+        receipt["schema"] == "forge.array-check.v1",
+    );
     let _ = fs::remove_dir_all(&dir);
     bytes
+}
+
+#[test]
+fn array_source_binding_requires_the_complete_project_and_matching_evidence_family() {
+    let main = "import lib function main()->natural{bind xs to lib.get() return xs.length}";
+    let lib = "export function get()->Array<bool,2>{return [false,true]}";
+    let image = build_multi_module(
+        "source-binding",
+        &[("main.mai", main), ("lib.mai", lib)],
+        "main.mai",
+        "2",
+    );
+    let dir = temp_dir("source-mismatch");
+    let entry = dir.join("main.mai");
+    let artifact = dir.join("program");
+    fs::write(&artifact, &image).unwrap();
+    fs::write(dir.join("lib.mai"), lib).unwrap();
+    fs::write(dir.join("other.mai"), lib).unwrap();
+    let reject = |text: &str, reason: &str| {
+        fs::write(&entry, text).unwrap();
+        let out = Command::new(forge_bin())
+            .env("MAIRON_Z3", unavailable_z3_path())
+            .args(["--json", "verify"])
+            .arg(&artifact)
+            .arg("--source")
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["message"], reason);
+    };
+    let mismatch = "source snapshot differs from the recorded array artifact binding";
+    reject("function main()->natural{bind a to [1] return 2}", mismatch);
+    reject(&format!("// changed\n{main}"), mismatch);
+    reject(&main.replace("lib", "other"), mismatch);
+    fs::write(dir.join("lib.mai"), lib.replace("false", "true")).unwrap();
+    reject(main, mismatch);
+    fs::write(dir.join("lib.mai"), lib).unwrap();
+
+    fs::remove_file(&artifact).unwrap();
+    let scalar = dir.join("scalar.mai");
+    fs::write(&scalar, "function main()->natural{return 2}").unwrap();
+    assert!(Command::new(forge_bin())
+        .arg("build")
+        .arg(&scalar)
+        .arg("-o")
+        .arg(&artifact)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    reject(
+        main,
+        "array source requires native array Inscription evidence",
+    );
+
+    fs::write(&artifact, &image[..32]).unwrap();
+    reject(main, "missing Inscription");
+    fs::write(&artifact, vec![0; (1 << 20) + 1]).unwrap();
+    reject(main, "inscribed image exceeds validation limit");
+    let mut invalid = image;
+    *invalid.last_mut().unwrap() ^= 1;
+    fs::write(&artifact, invalid).unwrap();
+    reject(main, "Inscription digest mismatch");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
