@@ -596,6 +596,15 @@ impl<'a, 'r> Lowerer<'a, 'r> {
         src_prefix: Vec<usize>,
         bidirectional: bool,
     ) {
+        // Scalar returns travel by value. Their proved hull already covers
+        // every returning edge. A selected element's shared storage may be
+        // wider than that hull and must not redefine the return contract.
+        if !bidirectional
+            && dst_prefix.is_empty()
+            && self.coverage.inferred_returns().contains_key(&dst_owner)
+        {
+            return;
+        }
         if dst_owner == src_owner && dst_prefix == src_prefix {
             return;
         }
@@ -674,17 +683,15 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                     }
                 }
                 Instruction::Branch { branch, joins, .. } => {
+                    let flow = self.coverage.branch_flow(fn_id, branch);
+                    self.collect_arms(branch, fn_id);
+                    if !flow.continues() {
+                        return;
+                    }
                     for j in joins {
                         if let Some(&b) = self.coverage.version_bounds.get(&j.version) {
                             join_opt_bounds(&mut self.leaf_bounds, (j.binding, vec![]), b);
                         }
-                    }
-                    match branch.as_ref() {
-                        End::When { yes, no, .. } | End::If { yes, no, .. } => {
-                            self.collect_body(yes, fn_id);
-                            self.collect_body(no, fn_id);
-                        }
-                        _ => {}
                     }
                 }
                 Instruction::Loop {
@@ -706,11 +713,18 @@ impl<'a, 'r> Lowerer<'a, 'r> {
         }
         match &body.exit {
             End::Return { value, .. } => self.collect_term_into(fn_id, &[], value),
-            End::When { yes, no, .. } | End::If { yes, no, .. } => {
-                self.collect_body(yes, fn_id);
-                self.collect_body(no, fn_id);
+            branch => self.collect_arms(branch, fn_id),
+        }
+    }
+
+    fn collect_arms(&mut self, branch: &End<'a>, fn_id: usize) {
+        if let Some(arms) = branch.arms() {
+            let flow = self.coverage.branch_flow(fn_id, branch);
+            for (body, entered) in arms.into_iter().zip(flow.entered) {
+                if entered {
+                    self.collect_body(body, fn_id);
+                }
             }
-            _ => {}
         }
     }
 
@@ -985,6 +999,23 @@ impl<'a, 'r> Lowerer<'a, 'r> {
         })
     }
 
+    fn lower_arm(
+        &self,
+        entered: bool,
+        body: &Body<'a>,
+        fn_id: usize,
+        fn_types: &HashMap<usize, NativeType>,
+    ) -> Result<ArrayBlock, Diagnostic> {
+        if entered {
+            self.lower_block(body, fn_id, fn_types)
+        } else {
+            Ok(ArrayBlock {
+                stmts: Vec::new(),
+                exit: ArrayExit::Unreachable,
+            })
+        }
+    }
+
     fn lower_block(
         &self,
         body: &Body<'a>,
@@ -1075,11 +1106,12 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                     branch,
                     joins,
                 } => {
+                    let flow = self.coverage.branch_flow(fn_id, branch);
                     let (condition, yes, no) = match branch.as_ref() {
                         End::When { condition, yes, no } => (
                             self.lower_expr(condition, Some(&NativeType::Bool), fn_types)?,
-                            self.lower_block(yes, fn_id, fn_types)?,
-                            self.lower_block(no, fn_id, fn_types)?,
+                            self.lower_arm(flow.entered[0], yes, fn_id, fn_types)?,
+                            self.lower_arm(flow.entered[1], no, fn_id, fn_types)?,
                         ),
                         End::If {
                             local,
@@ -1124,20 +1156,20 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                             };
                             (
                                 cond,
-                                self.lower_block(yes, fn_id, fn_types)?,
-                                self.lower_block(no, fn_id, fn_types)?,
+                                self.lower_arm(flow.entered[0], yes, fn_id, fn_types)?,
+                                self.lower_arm(flow.entered[1], no, fn_id, fn_types)?,
                             )
                         }
                         _ => return Err(site.error("unsupported branch form in array module")),
                     };
                     let mut ljoins = Vec::with_capacity(joins.len());
-                    for j in joins {
+                    for j in joins.iter().filter(|_| flow.continues()) {
                         let jty = self.join_type(j.binding, j.family, *site)?;
                         ljoins.push(ArrayJoin {
                             binding: j.binding,
                             version: j.version,
                             ty: jty,
-                            incoming: j.incoming,
+                            incoming: flow.incoming(j.incoming),
                         });
                     }
                     stmts.push(ArrayStmt::Branch {
@@ -1147,6 +1179,12 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                         no: Box::new(no),
                         joins: ljoins,
                     });
+                    if !flow.continues() {
+                        return Ok(ArrayBlock {
+                            stmts,
+                            exit: ArrayExit::Unreachable,
+                        });
+                    }
                 }
                 Instruction::Loop {
                     site,
@@ -1222,8 +1260,9 @@ impl<'a, 'r> Lowerer<'a, 'r> {
             End::Unreachable(_) => ArrayExit::Unreachable,
             End::When { condition, yes, no } => {
                 let cond = self.lower_expr(condition, Some(&NativeType::Bool), fn_types)?;
-                let lyes = self.lower_block(yes, fn_id, fn_types)?;
-                let lno = self.lower_block(no, fn_id, fn_types)?;
+                let flow = self.coverage.branch_flow(fn_id, &body.exit);
+                let lyes = self.lower_arm(flow.entered[0], yes, fn_id, fn_types)?;
+                let lno = self.lower_arm(flow.entered[1], no, fn_id, fn_types)?;
                 stmts.push(ArrayStmt::Branch {
                     site: condition.site.offset,
                     condition: cond,
@@ -1274,8 +1313,9 @@ impl<'a, 'r> Lowerer<'a, 'r> {
                         rep: rrep,
                     }),
                 };
-                let lyes = self.lower_block(yes, fn_id, fn_types)?;
-                let lno = self.lower_block(no, fn_id, fn_types)?;
+                let flow = self.coverage.branch_flow(fn_id, &body.exit);
+                let lyes = self.lower_arm(flow.entered[0], yes, fn_id, fn_types)?;
+                let lno = self.lower_arm(flow.entered[1], no, fn_id, fn_types)?;
                 stmts.push(ArrayStmt::Branch {
                     site: local.site.offset,
                     condition: cond,

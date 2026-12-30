@@ -29,8 +29,35 @@ struct Obligation {
     kind: &'static str,
 }
 
+/// True and false edges in source order. A returning or transferring arm
+/// executes its body but contributes no incoming version to the continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BranchFlow {
+    pub(crate) entered: [bool; 2],
+    pub(crate) resumes: [bool; 2],
+}
+
+impl BranchFlow {
+    pub(crate) fn continues(self) -> bool {
+        self.resumes.contains(&true)
+    }
+
+    pub(crate) fn incoming(self, mut versions: [Option<usize>; 2]) -> [Option<usize>; 2] {
+        for (version, resumes) in versions.iter_mut().zip(self.resumes) {
+            if !resumes {
+                *version = None;
+            }
+        }
+        versions
+    }
+}
+
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Coverage {
+    #[serde(skip)]
+    branches: HashMap<(usize, usize), BranchFlow>,
+    #[serde(skip)]
+    converged: bool,
     #[serde(skip)]
     pub(crate) cycles: HashMap<usize, Cycle>,
     #[serde(skip)]
@@ -74,6 +101,22 @@ fn join_bounds(map: &mut HashMap<usize, crate::check::native::Bounds>, key: usiz
 }
 
 impl Coverage {
+    pub(crate) fn branch_flow(&self, function: usize, branch: &End<'_>) -> BranchFlow {
+        if self.converged {
+            if let Some(flow) = branch
+                .guard_site()
+                .and_then(|site| self.branches.get(&(function, site)))
+            {
+                return *flow;
+            }
+        }
+        // No observation is not a proof of exclusion.
+        BranchFlow {
+            entered: [true; 2],
+            resumes: [true; 2],
+        }
+    }
+
     pub(crate) fn require_complete(&self) -> Result<(), Diagnostic> {
         if let Some((offset, width)) = self.unproved_index {
             return Err(Diagnostic(
@@ -365,6 +408,8 @@ pub(crate) fn check(ir: &TypedProject<'_>) -> Result<Coverage, Diagnostic> {
     loop {
         let mut coverage = pass(ir, &inputs, &mut fuel)?;
         if coverage.inputs == inputs {
+            coverage.converged =
+                coverage.require_complete().is_ok() && coverage.unproved_binding.is_none();
             return Ok(coverage);
         }
         inputs = std::mem::take(&mut coverage.inputs);
@@ -1131,6 +1176,7 @@ impl Replay<'_, '_> {
             _ => None,
         };
         let mut edges = [None, None];
+        let mut entered = [false; 2];
         for (index, arm) in arms.into_iter().enumerate() {
             let outcome = index == 0;
             if self.ir.array_source
@@ -1224,12 +1270,31 @@ impl Replay<'_, '_> {
                 }
                 self.relations.assume(difference, op);
             }
+            entered[index] = true;
             if self.block(arm, c, &mut locals, ret_range)
                 && branch.literal_arm().is_none_or(|taken| taken == index)
             {
                 edges[index] = Some(locals);
             }
             self.relations.restore(outer);
+        }
+        // A fresh table per discovery pass. Union the paths through this
+        // guard over all rows reaching it, never just the last invocation.
+        if self.ir.array_source {
+            if let Some(site) = branch.guard_site() {
+                let flow = self
+                    .coverage
+                    .branches
+                    .entry((c.name.offset, site))
+                    .or_insert(BranchFlow {
+                        entered: [false; 2],
+                        resumes: [false; 2],
+                    });
+                for i in 0..2 {
+                    flow.entered[i] |= entered[i];
+                    flow.resumes[i] |= edges[i].is_some();
+                }
+            }
         }
         edges
     }
@@ -1283,6 +1348,74 @@ mod tests {
                     coverage.expr_bounds[&text.rfind('+').unwrap()],
                     expected.bounds(),
                     "{body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_edges_require_stable_rows_and_complete_replay() {
+        let text = "function pick(x:natural)->natural{bind a to [42,5000000000] if x<10{return a[0]} return a[1]}
+                    function relay(y:natural)->natural{return pick(y)}
+                    function main()->natural{return pick(5)+relay(20)}";
+        let tokens = crate::lexer::lex(text).unwrap();
+        let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+        let id = text.find("pick").unwrap();
+        let pick = ir
+            .functions
+            .iter()
+            .find(|f| f.contract.name.offset == id)
+            .unwrap();
+        let Instruction::Branch { branch, .. } = &pick.body.statements[1] else {
+            panic!()
+        };
+        let mut fuel = 1_000_000;
+        let first = pass(&ir, &Inputs::new(), &mut fuel).unwrap();
+        let partial = pass(&ir, &first.inputs, &mut fuel).unwrap();
+        assert_ne!(first.inputs, partial.inputs);
+        assert_eq!(
+            partial.branches[&(id, branch.guard_site().unwrap())].entered,
+            [true, false]
+        );
+        assert_eq!(partial.branch_flow(id, branch).entered, [true, true]);
+        let mut complete = check(&ir).unwrap();
+        let flow = complete.branch_flow(id, branch);
+        assert_eq!(flow.entered, [true, true]);
+        assert_eq!(flow.resumes, [false, true]);
+        complete.branches.clear();
+        assert_eq!(complete.branch_flow(id, branch).resumes, [true, true]);
+        assert_eq!(
+            pass(&ir, &complete.inputs, &mut 0).err().unwrap().2.code,
+            "F1502"
+        );
+    }
+
+    #[test]
+    fn conditional_extrema_record_only_evaluated_selections() {
+        for (op, taken) in [("<", false), (">", true)] {
+            let text=format!("\nfunction main()->natural{{bind a to [3,1] if a[0]{op}a[1]{{return a[0]}} return a[1]}}");
+            let tokens = crate::lexer::lex(&text).unwrap();
+            let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+            let imports = [HashMap::new()];
+            let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+            let coverage = check(&ir).unwrap();
+            let Instruction::Branch { branch, .. } = &ir.functions[0].body.statements[1] else {
+                panic!()
+            };
+            let flow = coverage.branch_flow(10, branch);
+            assert_eq!(flow.entered, [taken, !taken]);
+            assert_eq!(flow.resumes, [false, !taken]);
+            for (offset, n, live) in [
+                (45, 3, true),
+                (50, 1, true),
+                (62, 3, taken),
+                (75, 1, !taken),
+            ] {
+                assert_eq!(
+                    coverage.expr_bounds.get(&offset).copied(),
+                    live.then(|| Range::literal(n).bounds())
                 );
             }
         }

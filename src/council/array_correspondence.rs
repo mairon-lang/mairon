@@ -117,15 +117,15 @@ pub(crate) fn validate_program(
         return Err("claimed entry representation cannot hold entry return bounds".into());
     }
 
-    let checker = Validator {
-        typed,
-        coverage,
-        fn_results: &fn_results,
-        fn_params: &fn_params,
-    };
-
     for cf in &claimed.functions {
         let tf = typed_by_id[&cf.id];
+        let checker = Validator {
+            function: cf.id,
+            typed,
+            coverage,
+            fn_results: &fn_results,
+            fn_params: &fn_params,
+        };
         let mut bindings = HashMap::new();
         for cp in &cf.parameters {
             bindings.insert(cp.id, cp.ty.clone());
@@ -476,6 +476,7 @@ fn validate_type_inner(
 }
 
 struct Validator<'a, 'r> {
+    function: usize,
     typed: &'r TypedProject<'a>,
     coverage: &'r Coverage,
     fn_results: &'r HashMap<usize, &'r NativeType>,
@@ -490,14 +491,26 @@ impl<'a, 'r> Validator<'a, 'r> {
         fn_result: &NativeType,
         bindings: &mut HashMap<usize, NativeType>,
     ) -> Result<(), String> {
-        let terminal_branch = matches!(source.exit, End::When { .. } | End::If { .. });
-        let expected_stmts = source.statements.len() + usize::from(terminal_branch);
-        if claimed.stmts.len() != expected_stmts {
-            return Err("claimed statement count disagrees with source block".into());
-        }
-
-        for (cstmt, sstmt) in claimed.stmts.iter().zip(&source.statements) {
+        for (index, sstmt) in source.statements.iter().enumerate() {
+            let cstmt = claimed
+                .stmts
+                .get(index)
+                .ok_or("claimed statement count disagrees with source block")?;
             self.validate_stmt(cstmt, sstmt, fn_result, bindings)?;
+            if let Instruction::Branch { branch, .. } = sstmt {
+                if !self.coverage.branch_flow(self.function, branch).continues() {
+                    if claimed.stmts.len() != index + 1 || claimed.exit != ArrayExit::Unreachable {
+                        return Err(
+                            "expected unreachable continuation after non-resuming branch".into(),
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let terminal_branch = source.exit.guard_site().is_some();
+        if claimed.stmts.len() != source.statements.len() + usize::from(terminal_branch) {
+            return Err("claimed statement count disagrees with source block".into());
         }
 
         match (&claimed.exit, &source.exit) {
@@ -546,18 +559,13 @@ impl<'a, 'r> Validator<'a, 'r> {
                 else {
                     return Err("expected terminal Branch statement for source branch exit".into());
                 };
+                if Some(*site) != source.exit.guard_site() {
+                    return Err("terminal branch site disagrees with source".into());
+                }
                 if !joins.is_empty() {
                     return Err("terminal branch exit must not carry join nodes".into());
                 }
-                self.validate_branch_end(
-                    *site,
-                    condition,
-                    yes,
-                    no,
-                    &source.exit,
-                    fn_result,
-                    bindings,
-                )?;
+                self.validate_branch_end(condition, yes, no, &source.exit, fn_result, bindings)?;
             }
             _ => return Err("claimed block exit disagrees with source control flow".into()),
         }
@@ -712,14 +720,16 @@ impl<'a, 'r> Validator<'a, 'r> {
                     joins: sjoins,
                 },
             ) => {
-                if *site != ssite.offset || joins.len() != sjoins.len() {
+                let flow = self.coverage.branch_flow(self.function, branch);
+                let expected = if flow.continues() { sjoins.len() } else { 0 };
+                if *site != ssite.offset || joins.len() != expected {
                     return Err("claimed Branch site or join count disagrees with source".into());
                 }
-                self.validate_branch_end(*site, condition, yes, no, branch, fn_result, bindings)?;
+                self.validate_branch_end(condition, yes, no, branch, fn_result, bindings)?;
                 for (cj, sj) in joins.iter().zip(sjoins) {
                     if cj.binding != sj.binding
                         || cj.version != sj.version
-                        || cj.incoming != sj.incoming
+                        || cj.incoming != flow.incoming(sj.incoming)
                     {
                         return Err("claimed Branch join disagrees with source".into());
                     }
@@ -798,10 +808,26 @@ impl<'a, 'r> Validator<'a, 'r> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn validate_arms(
+        &self,
+        branch: &End<'a>,
+        arms: [(&ArrayBlock, &Body<'a>); 2],
+        fn_result: &NativeType,
+        bindings: &HashMap<usize, NativeType>,
+    ) -> Result<(), String> {
+        let flow = self.coverage.branch_flow(self.function, branch);
+        for ((claimed, source), entered) in arms.into_iter().zip(flow.entered) {
+            if entered {
+                self.validate_block(claimed, source, fn_result, &mut bindings.clone())?;
+            } else if !claimed.stmts.is_empty() || claimed.exit != ArrayExit::Unreachable {
+                return Err("excluded branch arm must be empty and unreachable".into());
+            }
+        }
+        Ok(())
+    }
+
     fn validate_branch_end(
         &self,
-        _site: usize,
         condition: &ArrayExpr,
         yes: &ArrayBlock,
         no: &ArrayBlock,
@@ -816,11 +842,7 @@ impl<'a, 'r> Validator<'a, 'r> {
                 no: sno,
             } => {
                 self.validate_expr(condition, scond, Some(&NativeType::Bool), bindings)?;
-                let mut yes_b = bindings.clone();
-                self.validate_block(yes, syes, fn_result, &mut yes_b)?;
-                let mut no_b = bindings.clone();
-                self.validate_block(no, sno, fn_result, &mut no_b)?;
-                Ok(())
+                self.validate_arms(branch, [(yes, syes), (no, sno)], fn_result, bindings)
             }
             End::If {
                 local,
@@ -878,11 +900,7 @@ impl<'a, 'r> Validator<'a, 'r> {
                 if *value != *bound || !rep.contains(rbounds) {
                     return Err("claimed If guard bound disagrees with source".into());
                 }
-                let mut yes_b = bindings.clone();
-                self.validate_block(yes, syes, fn_result, &mut yes_b)?;
-                let mut no_b = bindings.clone();
-                self.validate_block(no, sno, fn_result, &mut no_b)?;
-                Ok(())
+                self.validate_arms(branch, [(yes, syes), (no, sno)], fn_result, bindings)
             }
             _ => Err("unexpected source branch form".into()),
         }

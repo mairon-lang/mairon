@@ -127,6 +127,50 @@ Section StructuredLoop.
   Qed.
 End StructuredLoop.
 
+(* A guard step includes its evaluation and resulting state. The same
+   restriction must hold for every admitted entry, including loop iterations.
+   An unknown guard permits both outcomes. *)
+Section ConditionalEdges.
+  Context {State Result : Type}.
+  Variable admitted : State -> Prop.
+  Variable evaluate : State -> bool -> State -> Prop.
+  Variable arm : bool -> State -> @body_step_result State Result -> Prop.
+  Variable possible : bool -> Prop.
+
+  Definition conditional (edge : bool -> State -> @body_step_result State Result -> Prop)
+      (s : State) (out : @body_step_result State Result) : Prop :=
+    exists taken next, evaluate s taken next /\ edge taken next out.
+
+  Definition retained_arm taken next out :=
+    possible taken /\ arm taken next out.
+
+  Hypothesis guard_coverage : forall s taken next,
+    admitted s -> evaluate s taken next -> possible taken.
+
+  Theorem impossible_arm_omission : forall s out, admitted s ->
+    (conditional arm s out <-> conditional retained_arm s out).
+  Proof.
+    intros s out valid. split.
+    - intros (taken & next & guard & step).
+      exists taken, next. split; [exact guard |].
+      split; [eapply guard_coverage; eassumption | exact step].
+    - intros (taken & next & guard & _ & step).
+      exists taken, next. now split.
+  Qed.
+
+  Theorem no_resuming_predecessor :
+    (forall taken next finish, possible taken ->
+      ~ arm taken next (@body_fallthrough State Result finish)) ->
+    forall s finish, admitted s ->
+      ~ conditional arm s (@body_fallthrough State Result finish).
+  Proof.
+    intros terminal s finish valid run.
+    apply (proj1 (impossible_arm_omission s _ valid)) in run.
+    destruct run as (taken & next & _ & allowed & step).
+    exact (terminal taken next finish allowed step).
+  Qed.
+End ConditionalEdges.
+
 (* A shared mathematical index relates every coordinate of a translation.
    The machine does not have to store this index. *)
 Definition coordinate (initial stride k : Z) := (initial + k * stride)%Z.

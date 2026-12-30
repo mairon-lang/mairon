@@ -961,6 +961,136 @@ mod unit_tests {
     use super::*;
 
     #[test]
+    fn conditional_correspondence_rejects_resealed_false_claims() {
+        use crate::check::native::{arrays::*, IntRep};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("forge-edges-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("main.mai");
+        let path = dir.join("program");
+        fs::write(
+            &source,
+            "function pick(flag:bool)->natural{if flag{return 42}else{return 5000000000}}
+            function main()->natural{bind a to [3,1] start v at 1
+            if false{set v to 5000000000}else{set v to 2}
+            bind x to pick(true) if true{return pick(false)} return v}",
+        )
+        .unwrap();
+        crate::project::process(&source, None, Some(&path)).unwrap_or_else(|e| panic!("{e}"));
+        let bytes = read_artifact(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let claim = replay(&bytes).unwrap();
+        let proof = parse_machine_proof(claim.proof).unwrap();
+        let (evidence, native) = decode_a1_subject(proof.semantic_subject).unwrap();
+        let reject = |altered: &ArrayNativeProgram, expected: &str| {
+            let base = bytes.len() - FOOTER;
+            let mut forged = bytes[..base - claim.proof.len()].to_vec();
+            let subject = encode_a1_subject(&evidence, altered).unwrap();
+            let semantic = crate::council::array_machine::semantic_digest(&subject);
+            let new =
+                encode_machine_proof(&native.source_digest, &semantic, &proof.layouts, &subject)
+                    .unwrap();
+            forged.extend_from_slice(&new);
+            forged.extend_from_slice(&bytes[base..base + HEADER]);
+            let digest = Sha256::digest(&forged);
+            forged.extend_from_slice(&digest);
+            let err = replay(&forged).err().unwrap();
+            assert!(err.contains(expected), "{err}, expected {expected}");
+        };
+        for change in 0..8 {
+            let mut altered = native.clone();
+            let body = &mut altered
+                .functions
+                .iter_mut()
+                .find(|f| f.id == native.entry)
+                .unwrap()
+                .body;
+            let ArrayStmt::Branch {
+                site,
+                yes,
+                no,
+                condition,
+                joins,
+            } = &mut body.stmts[2]
+            else {
+                panic!()
+            };
+            assert_eq!(joins[0].incoming[0], None);
+            assert!(yes.stmts.is_empty() && matches!(yes.exit, ArrayExit::Unreachable));
+            let expected = match change {
+                0 => {
+                    std::mem::swap(yes, no);
+                    "excluded branch arm"
+                }
+                1 => {
+                    yes.stmts.clone_from(&no.stmts);
+                    "excluded branch arm"
+                }
+                2 => {
+                    yes.exit = ArrayExit::Resume;
+                    "excluded branch arm"
+                }
+                3 => {
+                    joins[0].incoming[0] = joins[0].incoming[1];
+                    "Branch join disagrees"
+                }
+                4 => {
+                    *site += 1;
+                    "Branch site"
+                }
+                5 => {
+                    *condition = ArrayExpr::Bool(true);
+                    "disagrees"
+                }
+                6 => {
+                    body.exit = ArrayExit::Resume;
+                    "expected unreachable continuation"
+                }
+                _ => {
+                    no.stmts.clear();
+                    no.exit = ArrayExit::Unreachable;
+                    "statement count"
+                }
+            };
+            reject(&altered, expected);
+        }
+        for change in 0..4 {
+            let mut altered = native.clone();
+            let body = &mut altered
+                .functions
+                .iter_mut()
+                .find(|f| f.id != native.entry)
+                .unwrap()
+                .body;
+            let ArrayStmt::Branch { site, yes, no, .. } = &mut body.stmts[0] else {
+                panic!()
+            };
+            let expected = match change {
+                0 => {
+                    yes.exit = ArrayExit::Unreachable;
+                    "block exit"
+                }
+                1 => {
+                    no.exit = ArrayExit::Unreachable;
+                    "block exit"
+                }
+                2 => {
+                    *site += 1;
+                    "terminal branch site"
+                }
+                _ => {
+                    let ArrayExit::Return(ArrayExpr::Constant { rep, .. }) = &mut no.exit else {
+                        panic!()
+                    };
+                    *rep = IntRep::U8;
+                    "representation cannot hold"
+                }
+            };
+            reject(&altered, expected);
+        }
+    }
+
+    #[test]
     fn array_verification_reports_the_acquired_artifact_after_republication() {
         use std::fs;
 

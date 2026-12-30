@@ -177,6 +177,15 @@ impl<'a> End<'a> {
         }
     }
 
+    /// Resolved guard coordinates include module and specialization relocation.
+    pub(crate) fn guard_site(&self) -> Option<usize> {
+        match self {
+            Self::When { condition, .. } => Some(condition.site.offset),
+            Self::If { local, .. } => Some(local.site.offset),
+            _ => None,
+        }
+    }
+
     pub(crate) fn literal_arm(&self) -> Option<usize> {
         match self {
             Self::When { condition, .. } => match condition.kind {

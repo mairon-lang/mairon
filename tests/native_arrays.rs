@@ -3308,3 +3308,290 @@ function main() -> integer {
         "expected independent Either payload numerical sufficiency rejection, got: {stderr}"
     );
 }
+
+#[test]
+fn conditional_extrema_keep_the_guard_and_only_the_selected_return() {
+    for (x, y, small, large) in [
+        (3_i64, 1, "U8", "U8"),
+        (1, 3, "U8", "U8"),
+        (3, 3, "U8", "U8"),
+        (0, 255, "U8", "U8"),
+        (256, 1, "U8", "U16"),
+        (5000000000, 42, "U8", "U64"),
+        (-500, -1, "I16", "I8"),
+        (-5000000000, 42, "I64", "U8"),
+    ] {
+        let (family, annotation) = if x < 0 {
+            ("integer", ":Array<integer,2>")
+        } else {
+            ("natural", "")
+        };
+        for (op, taken, value, rep) in
+            [("<", x < y, x.min(y), small), (">", x > y, x.max(y), large)]
+        {
+            let text = format!("\nfunction main()->{family}{{bind a{annotation} to [{x},{y}] if a[0]{op}a[1]{{return a[0]}} return a[1]}}");
+            let native = returned_program("extrema", &text, &value.to_string());
+            let entry = &native["functions"][0];
+            assert_eq!(
+                native["entry_return_bounds"],
+                serde_json::json!({"lo":value,"hi":value})
+            );
+            assert_eq!(entry["result"]["Int"]["rep"], rep);
+            let branch = &entry["body"]["stmts"][1]["Branch"];
+            let guard = &branch["condition"]["Compare"];
+            for (operand, index) in [("left", 0), ("right", 1)] {
+                assert_eq!(
+                    guard[operand]["ReadPath"]["steps"][0]["Index"]["index"]["Constant"]["value"],
+                    index
+                );
+            }
+            assert_eq!(
+                branch[if taken { "no" } else { "yes" }],
+                serde_json::json!({"stmts":[],"exit":"Unreachable"})
+            );
+            let exit = if taken {
+                assert_eq!(entry["body"]["exit"], "Unreachable");
+                &branch["yes"]["exit"]
+            } else {
+                assert_eq!(branch["no"]["exit"], "Resume");
+                &entry["body"]["exit"]
+            };
+            assert_eq!(
+                exit["Return"]["ReadPath"]["steps"][0]["Index"]["index"]["Constant"]["value"],
+                i32::from(!taken)
+            );
+        }
+    }
+}
+
+#[test]
+fn conditional_rows_combine_before_selecting_the_result_width() {
+    let choose="function choose(x:natural)->natural{bind a to [42,5000000000] if x<10{return a[0]} return a[1]}";
+    for (calls, result, rep, yes, no) in [
+        ("choose(5)", "42", "U8", true, false),
+        ("choose(20)", "5000000000", "U64", false, true),
+        ("choose(5)+choose(20)", "5000000042", "U64", true, true),
+        ("choose(20)+choose(5)", "5000000042", "U64", true, true),
+        ("choose(5)", "42", "U8", true, false),
+    ] {
+        let source = format!("{choose} function main()->natural{{return {calls}}}");
+        let native = returned_program("input-rows", &source, result);
+        let callee = &native["functions"][1];
+        assert_eq!(callee["result"]["Int"]["rep"], rep);
+        let branch = &callee["body"]["stmts"][1]["Branch"];
+        assert_eq!(branch["yes"]["exit"]["Return"].is_object(), yes);
+        assert_eq!(branch["no"]["exit"] == "Resume", no);
+        assert_eq!(callee["body"]["exit"]["Return"].is_object(), no);
+    }
+}
+
+#[test]
+fn conditional_specializations_and_imports_keep_distinct_guard_identities() {
+    let native = returned_program(
+        "distinct-guards",
+        "function choose<T>(v:T,x:natural)->natural{if x<10{return 42}return 5000000000}
+        function main()->natural{bind a to [3,1] return choose(true,5)+choose(1,20)}",
+        "5000000042",
+    );
+    let mut arms = Vec::new();
+    for f in &native["functions"].as_array().unwrap()[1..] {
+        let branch = &f["body"]["stmts"][0]["Branch"];
+        arms.push((
+            branch["yes"]["exit"] == "Unreachable",
+            branch["no"]["exit"] == "Unreachable",
+        ));
+    }
+    arms.sort();
+    assert_eq!(arms, [(false, true), (true, false)]);
+    let native=returned_program("array-specializations","function select<T>(a:Array<T,2>)->Array<T,2>{if a.length==2{return a}return [a[1],a[0]]}
+        type N=natural where itself<=10 function main()->natural{bind a:Array<N,2> to [1,2] bind b to select(a) bind c to select([true,false]) if c[0]{return b[0]} return 0}","1");
+    assert_eq!(native["functions"].as_array().unwrap().len(), 3);
+    for f in &native["functions"].as_array().unwrap()[1..] {
+        assert_eq!(f["body"]["stmts"][0]["Branch"]["no"]["exit"], "Unreachable");
+    }
+    build_multi_module(
+        "array-activation",
+        &[
+            (
+                "main.mai",
+                "import other function main()->natural{if false{return 5000000000} return 7}",
+            ),
+            (
+                "other.mai",
+                "export function get()->natural{bind a to [1] return a[0]}",
+            ),
+        ],
+        "main.mai",
+        "7",
+    );
+    for imports in ["import lib import other", "import other import lib"] {
+        let main = format!("{imports} function main()->natural{{return lib.pick()}}");
+        build_multi_module("imported-extrema",&[("main.mai",&main),("lib.mai","export function pick()->natural{bind a to [3,1] if a[0]<a[1]{return a[0]} return a[1]}"),("other.mai","export function get()->natural{bind a to [1] return a[0]}")],"main.mai","1");
+    }
+}
+
+#[test]
+fn conditional_joins_exclude_only_non_resuming_predecessors() {
+    for (text,expected) in [
+        ("function main()->natural{bind a to [3,1] start v at 1 if a[0]<a[1]{set v to 5000000000}else{set v to 2} return v}","2"),
+        ("function main()->natural{start b at [7] bind old to b if true{set b to [8]}else{set b to [5000000000]} return old[0]+b[0]}","15"),
+        ("either E{A{x:natural} B{y:natural}} function main()->natural{bind a to [3,1] start e at E.A{x:7} if false{set e to E.B{y:5000000000}} if e==E.A{return e.x} return 0}","7"),
+    ] {
+        let native=returned_program("conditional-join",text,expected);
+        let body=&native["functions"][0]["body"];
+        let branch=&body["stmts"][2]["Branch"];
+        let dead=usize::from(branch["no"]["exit"]=="Unreachable");
+        let join=&branch["joins"][0];
+        assert!(join["incoming"][dead].is_null());
+        assert!(join["incoming"][1-dead].is_number());
+        assert!(!join["ty"].to_string().contains("U64"));
+        assert_eq!(native["functions"][0]["result"]["Int"]["rep"],"U8");
+    }
+}
+
+#[test]
+fn conditional_control_preserves_nested_transfers_and_guard_calls() {
+    for (text,result) in [
+        ("function main()->natural{bind a to [3,1] if true{if true{return 7}} return a[1]}","7"),
+        ("function main()->natural{bind a to [3,1] if 3<1{return a[0]}else{return a[1]}}","1"),
+        ("function main()->natural{bind a to [3,1] if false{return a[3]}return 1}","1"),
+        ("function main()->natural{bind a to [3,1] start i at 2 while i<2{if false{set i to i+1} set i to i+1} return a[1]}","1"),
+        ("function main()->natural{bind a to [3,1] bind x to a[0] bind y to a[1] if x<y{return x} return y}","1"),
+        ("function main()->natural{bind a to [3,1] start i at 0 while i<2{set i to i+1 if false{continue} if i==2{break}} return i}","2"),
+        ("bundle P{length:natural} either E{A{p:P} B} function make()->E{return E.A{p:P{length:1}}}
+        function main()->natural{start m at [[1,2]] if false{bind b to make() if b==E.A{set m[0] to [b.p.length,m[0][1]+1]} return m[0][1]} return m[0][0]}","1"),
+        ("bundle P{x:natural y:natural} where itself.x+itself.y==100 function main()->natural{bind a to [3,1] bind p to P{x:30 y:70} if p.x+p.y==100{return 7} return a[0]}","7"),
+    ] {
+        let native=returned_program("conditional-control",text,result);
+        assert!(native["functions"][0]["body"].to_string().contains("Unreachable"));
+    }
+    let guard=returned_program("guard-call","function guard()->natural{return 3} function main()->natural{bind a to [3,1] if guard()>1{return 7} return a[1]}","7");
+    let branch = &guard["functions"][0]["body"]["stmts"][1]["Branch"];
+    assert!(branch["condition"]["Compare"]["left"]["Call"].is_object());
+    assert_eq!(branch["no"]["exit"], "Unreachable");
+    let signed = returned_program(
+        "signed-result",
+        "function main()->integer{bind a to [1] if true{return -5} return -5000000000}",
+        "-5",
+    );
+    assert_eq!(signed["functions"][0]["result"]["Int"]["rep"], "I8");
+}
+
+#[test]
+fn conditional_machine_edges_require_exact_targets_and_self_jump() {
+    fn unique(code: &[u8], pattern: &[u8]) -> usize {
+        let hits: Vec<_> = code
+            .windows(pattern.len())
+            .enumerate()
+            .filter_map(|(i, w)| (w == pattern).then_some(i))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        hits[0]
+    }
+    fn reject(image: &[u8], at: usize, value: u8, expected: &str) {
+        let mut changed = image.to_vec();
+        assert_ne!(changed[at], value);
+        changed[at] = value;
+        resign_inscription(&mut changed);
+        let out = verify_bytes(&changed);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(expected), "{err}");
+    }
+    let image = build_multi_module(
+        "conditional-target",
+        &[(
+            "main.mai",
+            "function main()->natural{bind a to [3,1] if a[0]<a[1]{return a[0]} return a[1]}",
+        )],
+        "main.mai",
+        "1",
+    );
+    let (start, len, ..) = locate_parts(&image);
+    let at = start
+        + unique(
+            &image[start..start + len],
+            &[
+                0x85, 0xc0, 0x0f, 0x84, 2, 0, 0, 0, 0xeb, 0xfe, 0xb8, 1, 0, 0, 0,
+            ],
+        );
+    reject(&image, at + 4, 0, "branch else target disagrees");
+    reject(&image, at + 4, 1, "branch target splits an instruction");
+    reject(&image, at + 9, 0, "unsupported x86-64 opcode");
+    reject(
+        &image,
+        at + 11,
+        0,
+        "immediate disagrees with semantic constant",
+    );
+
+    let image = build_multi_module(
+        "conditional-join-target",
+        &[(
+            "main.mai",
+            "function main()->natural{bind a to [1] start v at 1 if true{set v to 2} return v}",
+        )],
+        "main.mai",
+        "2",
+    );
+    let (start, len, ..) = locate_parts(&image);
+    let at = start + unique(&image[start..start + len], &[0xe9, 2, 0, 0, 0, 0xeb, 0xfe]);
+    reject(&image, at + 1, 0, "branch join target disagrees");
+}
+
+#[test]
+fn conditional_admission_and_reachable_obligations_still_reject_invalid_programs() {
+    let dir = temp_dir("conditional-rejection");
+    let path = dir.join("main.mai");
+    let exe = dir.join("invalid.exe");
+    for (pre,body,code) in [
+        ("","if false{return 18446744073709551616}","F0002"),
+        ("","if false{return absent}","F0002"),
+        ("","if false{return *}","F0002"),
+        ("","if false{return true}","F1203"),
+        ("function id<T>(v:T)->T{return v}","if false{return id(true,1)}","F0002"),
+        ("","if true{return a[2]}","F1102"),
+        ("","if true{return a[-1]}","F1102"),
+        ("","if true{return 18446744073709551615+1}","F1102"),
+        ("","if true{return 1-3}","F1102"),
+        ("","if true{return 3/0}","F1102"),
+        ("type N=natural where itself<=10","if true{bind x:N to 11 return x}","F1104"),
+        ("either E{A{x:natural} B}","bind e to E.B if true{return e.x}","F1105"),
+        ("bundle P{x:natural} where itself.x<=1","if true{bind p to P{x:2} return p.x}","F1105"),
+        ("type N=natural where itself<=2 function f(x:N)->natural{bind a to [1,2] if x>0{return a[x]}return 1}","bind z to f(0)+f(2)","F1102"),
+    ] {
+        fs::write(&path,format!("{pre} function main()->natural{{bind a to [3,1] {body} return 1}}")).unwrap();
+        for action in ["check","build"] {
+            let mut cmd=Command::new(forge_bin());
+            cmd.args(["--json",action]).arg(&path);
+            if action=="build"{cmd.arg("-o").arg(&exe);}
+            let out=cmd.output().unwrap();
+            assert!(!out.status.success() && !exe.exists(),"{body}");
+            let diagnostic:serde_json::Value=serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(diagnostic["code"],code,"{body}: {diagnostic}");
+        }
+    }
+    let mut source = String::from("function f0()->natural{return 1}");
+    for i in 1..=19 {
+        let j = i - 1;
+        source.push_str(&format!(
+            " function f{i}()->natural{{if false{{bind v to f{j}() bind w to f{j}()}}return 1}}"
+        ));
+    }
+    source.push_str(" function main()->natural{bind a to [1] return f19()}");
+    fs::write(&path, source).unwrap();
+    let out = Command::new(forge_bin())
+        .args(["--json", "build"])
+        .arg(&path)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && !exe.exists());
+    let diagnostic: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "F1502");
+    assert!(diagnostic["message"]
+        .as_str()
+        .unwrap()
+        .contains("one million function invocations"));
+    fs::remove_dir_all(dir).unwrap();
+}
