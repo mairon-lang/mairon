@@ -3595,3 +3595,48 @@ fn conditional_admission_and_reachable_obligations_still_reject_invalid_programs
         .contains("one million function invocations"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn scalar_projection_uses_value_bounds_independently_of_shared_array_storage() {
+    for (source, value, storage, result, depth) in [
+        ("function main()->natural{bind a to [5000000000,42] return a[1]}",42_i64,"U64","U8",1),
+        ("function main()->integer{bind a:Array<integer,2> to [-5000000000,-5] return a[1]}",-5,"I64","I8",1),
+        ("function main()->natural{bind a to [[5000000000,42]] return a[0][1]}",42,"U64","U8",2),
+        ("function main()->natural{start a at [5000000000,0] set a[1] to 42 return a[1]}",42,"U64","U8",1),
+        ("function pick()->natural{bind a to [5000000000,42] return a[1]} function main()->natural{return pick()}",42,"U64","U8",1),
+        ("function main()->natural{bind a to [5000000000,42] return a[0]}",5000000000,"U64","U64",1),
+    ] {
+        let native=returned_program("projection-width", source, &value.to_string());
+        assert_eq!(native["entry_return_bounds"],serde_json::json!({"lo":value,"hi":value}));
+        let functions=native["functions"].as_array().unwrap();
+        for f in functions {
+            assert_eq!(f["result"]["Int"]["rep"],result,"{source}");
+        }
+        let owner=functions.iter().find(|f| f["body"]["stmts"][0]["Bind"].is_object()).unwrap();
+        let mut ty=&owner["body"]["stmts"][0]["Bind"]["ty"];
+        for _ in 0..depth {
+            ty=&ty["Array"]["element"];
+        }
+        assert_eq!(ty["Int"]["rep"],storage,"{source}");
+    }
+}
+
+#[test]
+fn loop_conditional_retains_both_contributing_updates_across_iterations() {
+    let native = returned_program(
+        "iteration-guards",
+        "function main()->natural{bind a to [2,3,7,9] start i at 0 start t at 0
+         while i<a.length{if i<2{set t to t+a[i]}else{set t to t+10} set i to i+1} return t}",
+        "25",
+    );
+    let body = &native["functions"][0]["body"]["stmts"][3]["Loop"]["body"];
+    let branch = &body["stmts"][0]["Branch"];
+    for arm in ["yes", "no"] {
+        assert!(branch[arm]["stmts"][0]["SetWhole"].is_object());
+        assert_eq!(branch[arm]["exit"], "Resume");
+    }
+    let incoming = branch["joins"][0]["incoming"].as_array().unwrap();
+    assert_eq!(incoming.len(), 2);
+    assert!(incoming.iter().all(serde_json::Value::is_number));
+    assert_ne!(incoming[0], incoming[1]);
+}
