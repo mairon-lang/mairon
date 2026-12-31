@@ -65,7 +65,7 @@ impl Relations {
         }
     }
 
-    pub(super) fn bounds(&mut self, difference: Difference) -> RangeInclusive<i64> {
+    pub(super) fn bounds(&mut self, difference: Difference) -> RangeInclusive<i128> {
         let (left, right) = difference.origins;
         let lo = self
             .upper(left, right)
@@ -73,7 +73,8 @@ impl Relations {
         let hi = self
             .upper(right, left)
             .and_then(|k| difference.delta.checked_add(k));
-        lo.unwrap_or(i64::MIN)..=hi.unwrap_or(i64::MAX)
+        // Missing graph bounds must not narrow either mathematical endpoint.
+        lo.map_or(i128::MIN, i128::from)..=hi.map_or(i128::MAX, i128::from)
     }
 
     fn upper(&mut self, source: Origin, target: Origin) -> Option<i64> {
@@ -113,4 +114,37 @@ fn reachable_bounds(edges: &[Edge], source: Origin) -> HashMap<Origin, i64> {
         }
     }
     HashMap::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_difference_bounds_do_not_constrain_the_other_direction() {
+        let mut graph = Relations::default();
+        let difference = |x, y, delta| Difference {
+            origins: (Origin::Local(x), Origin::Local(y)),
+            delta,
+        };
+        let xy = difference(1, 2, 0);
+        assert_eq!(graph.bounds(xy), i128::MIN..=i128::MAX);
+        graph.assume(xy, Comparison::GreaterEqual);
+        assert_eq!(graph.bounds(xy), 0..=i128::MAX);
+        assert_eq!(graph.bounds(difference(2, 1, 0)), i128::MIN..=0);
+
+        graph.assume(difference(1, 2, -1), Comparison::LessEqual);
+        assert_eq!(
+            graph.bounds(difference(1, 2, i64::MAX)),
+            i128::from(i64::MAX)..=i128::MAX
+        );
+        assert_eq!(
+            graph.bounds(difference(2, 1, i64::MIN)),
+            i128::MIN..=i128::from(i64::MIN)
+        );
+
+        // A path whose cost exceeds the graph width cannot justify a bound.
+        graph.assume(difference(2, 3, -i64::MAX), Comparison::LessEqual);
+        assert_eq!(graph.bounds(difference(1, 3, 0)), i128::MIN..=i128::MAX);
+    }
 }

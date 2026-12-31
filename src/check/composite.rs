@@ -1403,6 +1403,48 @@ pub(crate) fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_correspondence_requires_the_guard_to_imply_the_constructor_predicate() {
+        let source = "type N=natural where itself<=48
+            bundle P{x:N y:N}where itself.x+itself.y<=48
+            function make(x:N,y:N)->P{
+                if x+y>48{return P{x:0 y:0}}
+                return P{x:x y:y}
+            }";
+        let weaker = source.replace("x+y>48", "x+y>49");
+        let check = |text: &str, ops: &[Op]| {
+            let p = parser::parse(lexer::lex(text).unwrap(), text.len()).unwrap();
+            crate::council::correspondence::check(&p, ops, &Map::new())
+        };
+        let strong = expand(source, &Map::new()).unwrap().unwrap().ops;
+        let mut weak = expand(&weaker, &Map::new()).unwrap().unwrap().ops;
+        check(source, &strong).unwrap();
+        check(&weaker, &weak).unwrap();
+
+        // Keep the weaker source and its matching guard. Replace only the
+        // mandatory difference obligation with the original comparison.
+        let mut changed = 0;
+        assert_eq!(strong.len(), weak.len());
+        for (original, claim) in strong.iter().zip(&mut weak) {
+            if let (
+                Op::Bind(id, false, None, Term::Binary(cmp, ..)),
+                Op::Bind(other, false, Some(Ty::Relation(_, rel)), Term::Binary(op, ..)),
+            ) = (original, &*claim)
+            {
+                assert_eq!(id, other);
+                assert_eq!((cmp.as_str(), rel.as_str(), op.as_str()), ("<=", "Ge", "-"));
+                *claim = original.clone();
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 1);
+        assert_eq!(
+            check(&weaker, &weak).unwrap_err(),
+            "invalid composite correspondence"
+        );
+    }
+
     #[test]
     fn structural_assignments_are_checked_against_original_paths() {
         let src="bundle Pair{x:natural y:natural} either Item{None Some{value:Pair}}

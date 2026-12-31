@@ -1698,6 +1698,118 @@ mod tests {
     }
 
     #[test]
+    fn native_subtraction_requires_order_on_every_continuation_and_call() {
+        use Comparison::{Greater, GreaterEqual, Less, LessEqual};
+        let block = |exit| {
+            Box::new(Block {
+                transitions: Default::default(),
+                bindings: vec![],
+                exit,
+            })
+        };
+        let guard = |left, op, right, taken: bool| {
+            let mut yes = block(Exit::Resume);
+            let mut no = ret(Expr::Constant(0));
+            if !taken {
+                std::mem::swap(&mut yes, &mut no);
+            }
+            Exit::When {
+                condition: Expr::Compare(
+                    op,
+                    Box::new(Expr::Local(left)),
+                    Box::new(Expr::Local(right)),
+                ),
+                yes,
+                no,
+            }
+        };
+        let run = |branch: Exit, second_call: bool| {
+            let natural = Signature::Num(NumFamily::Natural);
+            let bounded = Signature::Refined(NumFamily::Natural, 99);
+            let call = |flag| {
+                Expr::Call(
+                    5,
+                    CallKind::Local,
+                    vec![Expr::Constant(3), Expr::Constant(7), Expr::Constant(flag)],
+                )
+            };
+            let entry = if second_call {
+                Expr::Binary(Arithmetic::Add, Box::new(call(0)), Box::new(call(1)))
+            } else {
+                call(0)
+            };
+            let main = Function {
+                id: 1,
+                module: 0,
+                exported: false,
+                parameters: vec![],
+                result: natural,
+                body: *ret(entry),
+            };
+            let callee = Function {
+                id: 5,
+                module: 0,
+                exported: false,
+                parameters: vec![(2, bounded), (3, bounded), (4, natural)],
+                result: natural,
+                body: *block(Exit::Join {
+                    branch: Box::new(branch),
+                    joins: vec![],
+                    next: ret(Expr::Binary(
+                        Arithmetic::Subtract,
+                        Box::new(Expr::Local(3)),
+                        Box::new(Expr::Local(2)),
+                    )),
+                }),
+            };
+            let domain = NumRefinement {
+                id: 99,
+                module: 0,
+                family: NumFamily::Natural,
+                conditions: vec![(LessEqual, 10)],
+            };
+            replay(&encode(1, &[Module { imports: vec![] }], &[main, callee], &[domain]).unwrap())
+        };
+        for (a, op, b, taken) in [
+            (2, LessEqual, 3, true),
+            (3, GreaterEqual, 2, true),
+            (2, Greater, 3, false),
+            (3, Less, 2, false),
+        ] {
+            assert_eq!(run(guard(a, op, b, taken), false).unwrap(), 4);
+            assert!(run(guard(a, op, b, !taken), false)
+                .unwrap_err()
+                .contains("cannot prove public arithmetic"));
+        }
+        let continuing = |branch| {
+            block(Exit::Join {
+                branch: Box::new(branch),
+                joins: vec![],
+                next: block(Exit::Resume),
+            })
+        };
+        let split = |local, bound, no| Exit::If {
+            local,
+            comparison: Comparison::Equal,
+            bound,
+            yes: continuing(guard(2, LessEqual, 3, true)),
+            no,
+        };
+        assert_eq!(
+            run(split(2, 5, continuing(guard(3, Less, 2, false))), false).unwrap(),
+            4
+        );
+        assert!(run(split(2, 5, block(Exit::Resume)), false)
+            .unwrap_err()
+            .contains("cannot prove public arithmetic"));
+        // Only the first calling row selects the guarded continuation.
+        assert_eq!(run(split(4, 0, block(Exit::Resume)), false).unwrap(), 4);
+        assert!(run(split(4, 0, block(Exit::Resume)), true)
+            .unwrap_err()
+            .contains("cannot prove public arithmetic"));
+    }
+
+    #[test]
     fn replay_checks_dead_arms_and_uses_typed_guards() {
         let select = |guard, unselected| {
             closed(Exit::When {

@@ -338,10 +338,7 @@ impl Word {
             }
             _ if matches!(op, Arithmetic::Subtract) => {
                 let bounds = Difference::between(self, right)
-                    .map(|difference| {
-                        let r = relations.bounds(difference);
-                        i128::from(*r.start())..=i128::from(*r.end())
-                    })
+                    .map(|difference| relations.bounds(difference))
                     .unwrap_or(i128::MIN..=i128::MAX);
                 self.range.subtract(right.range, bounds, family)?
             }
@@ -1685,6 +1682,33 @@ mod tests {
         // the other source checks that run before numeric replay.
         let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
         check(&ir).unwrap()
+    }
+
+    #[test]
+    fn subtraction_keeps_full_width_extrema_before_native_admission() {
+        let text = "
+            type Wide = natural where itself <= 18446744073709551615
+            type Half = natural where itself <= 9223372036854775807
+            type Minimum = integer where itself == -9223372036854775808
+            type Bit = integer where itself >= 0 && itself <= 1
+            function wide(x:Wide,y:Wide)->Half {
+                if y > x { return 0 }
+                return x - y
+            }
+            function below(x:Minimum,y:Bit)->integer { return x - y }";
+        let coverage = replay(text);
+        assert_eq!(
+            coverage.expr_bounds[&text.find("- y").unwrap()],
+            Range(0, i128::from(u64::MAX)).bounds()
+        );
+        assert!(coverage
+            .forge_checked
+            .iter()
+            .any(|o| o.offset == text.find("- y").unwrap() && o.kind == "return"));
+        assert!(coverage
+            .forge_checked
+            .iter()
+            .any(|o| o.offset == text.rfind("- y").unwrap() && o.kind == "arithmetic"));
     }
 
     #[test]

@@ -729,6 +729,76 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Bounds, LoopDomain, Range, ValueFacts};
+    use crate::check::native::Expr;
+
+    #[test]
+    fn ordering_follows_snapshots_not_reassigned_or_loop_carried_values() {
+        let mut values = ValueFacts::default();
+        for id in [1, 2] {
+            values.define(id, None, ());
+            values.computed(id + 2, &Expr::Local(id), ());
+        }
+        values.order(1, 2);
+        assert!(values.ordered(3, 4));
+        let bounds = Range(0, 10).bounds();
+        let domain = LoopDomain {
+            indexed: false,
+            partner: None,
+            change: Bounds::singleton(0),
+            header: bounds,
+            iteration: bounds,
+            exit: bounds,
+        };
+        for id in [1, 2] {
+            let mut changed = values.clone();
+            changed.computed(id, &Expr::Constant(5), ());
+            assert!(!changed.ordered(1, 2));
+            assert!(changed.ordered(3, 4));
+            let mut iteration = values.clone();
+            iteration.header(id, (), 10, Range(0, 10), domain);
+            assert!(!iteration.ordered(1, 2));
+            assert!(iteration.ordered(3, 4));
+        }
+    }
+
+    #[test]
+    fn arm_local_ordering_cannot_survive_fact_slot_reuse() {
+        let mut outer = ValueFacts::default();
+        outer.define(1, None, ());
+        let arm = |id| {
+            let mut edge = outer.clone();
+            edge.define(id, None, ());
+            edge.order(1, id);
+            edge.order(id, 1);
+            edge
+        };
+        let (a, b) = (arm(2), arm(3));
+        let mut single = outer.clone();
+        single.retain_refinements(&a);
+        outer.join_refinements(&a, &b, |_, _, _| {});
+        for mut joined in [single, outer] {
+            joined.define(4, None, ());
+            assert!(!joined.ordered(1, 4));
+            assert!(!joined.ordered(4, 1));
+        }
+    }
+
+    #[test]
+    fn ordering_capacity_preserves_known_pairs_without_inventing_new_ones() {
+        let mut values = ValueFacts::default();
+        values.define(0, None, ());
+        for id in 1..=129 {
+            values.define(id, None, ());
+            values.order(0, id);
+        }
+        for id in 1..=128 {
+            assert!(values.ordered(0, id));
+            assert!(!values.ordered(id, 0));
+        }
+        assert!(!values.ordered(0, 129));
+    }
+
     #[test]
     fn shifted_exclusions_preserve_only_representable_translations() {
         use super::Exclusions;

@@ -581,7 +581,7 @@ fn guarded_bundle_construction_tracks_versions_and_capacity() {
 }
 
 #[test]
-fn guarded_constructor_rejects_a_changed_machine_comparison() {
+fn guarded_constructor_rejects_a_changed_array_native_program_bound() {
     let source = "type N=natural where itself<=48
         bundle P{x:N y:N}where itself.x+itself.y<=48
         function f(x:N,y:N)->P{

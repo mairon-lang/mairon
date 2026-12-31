@@ -273,6 +273,21 @@ Proof.
   unfold in_bounds in *. simpl in *. lia.
 Qed.
 
+(* The graph may fail to supply either endpoint independently. The fallback
+   spans the analysis domain, not the graph's coefficient representation. *)
+Definition intersect_difference (base : bounds) (lower upper : option Z) :=
+  mk_bounds
+    (Z.max (lo base) (match lower with Some n => n | None => -2^127 end))
+    (Z.min (hi base) (match upper with Some n => n | None => 2^127-1 end)).
+
+Theorem absent_difference_endpoint : forall base other,
+  -2^127 <= lo base -> hi base <= 2^127-1 ->
+  lo (intersect_difference base None other) = lo base /\
+  hi (intersect_difference base other None) = hi base.
+Proof.
+  intros base other L H. split; [apply Z.max_l | apply Z.min_l]; assumption.
+Qed.
+
 Theorem interval_neg_sound : forall a x,
   in_bounds a x ->
   in_bounds (mk_bounds (- hi a) (- lo a)) (- x).
