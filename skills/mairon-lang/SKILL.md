@@ -103,7 +103,8 @@ Use a `bundle` for fields that belong together and an `either` for exclusive alt
 
 ```mairon
 type Count = natural where itself <= 100
-bundle Stock { free: Count used: Count } where itself.free + itself.used == 100
+bundle Stock { free: Count used: Count }
+    where itself.free + itself.used == 100
 either Report { Empty Current { stock: Stock } }
 
 function used(r: Report) -> natural {

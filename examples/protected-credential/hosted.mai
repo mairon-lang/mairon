@@ -1,0 +1,7 @@
+type Word = natural where itself <= 65535
+
+function main(input: UnseenSource<Word>) -> natural {
+    bind credential to UnseenSource.read(input)
+    bind matched to credential == 42
+    return 0
+}

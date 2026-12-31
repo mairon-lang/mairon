@@ -1,0 +1,62 @@
+type Number = integer where itself >= -100 && itself <= 100
+type Depth = natural where itself <= 2
+bundle Stack<T> { cells: Array<T, 2> depth: Depth }
+either Instruction { Push { operand: Number } Divide Remainder Exchange }
+either Step<T> { Ready { stack: Stack<T> } Full Short Undefined }
+
+function push<T>(stack: Stack<T>, value: T) -> Step<T> {
+    bind depth to stack.depth
+    if depth >= 2 { return Step<T>.Full }
+    start next at stack
+    set next.cells[depth] to value
+    set next.depth to depth + 1
+    return Step<T>.Ready { stack: next }
+}
+
+function apply(stack: Stack<Number>, op: Instruction) -> Step<Number> {
+    if op == Instruction.Push { return push(stack, op.operand) }
+    bind depth to stack.depth
+    if depth < 2 { return Step<Number>.Short }
+    bind left to stack.cells[depth - 2]
+    bind right to stack.cells[depth - 1]
+    if op == Instruction.Exchange {
+        return Step<Number>.Ready { stack: Stack<Number> { cells: [right, left] depth: 2 } }
+    }
+    if right > 0 {
+        if op == Instruction.Remainder { return answer(left % right) }
+        return answer(left / right)
+    }
+    if right < 0 {
+        if op == Instruction.Remainder { return answer(left % right) }
+        return answer(left / right)
+    }
+    return Step<Number>.Undefined
+}
+
+function answer(value: Number) -> Step<Number> {
+    return Step<Number>.Ready { stack: Stack<Number> { cells: [value, 0] depth: 1 } }
+}
+
+function run(program: Array<Instruction, 3>) -> integer {
+    start cells: Array<Number, 2> at [0, 0]
+    // Depth at each instruction boundary, including the final state.
+    start depths: Array<Depth, 4> at [0, 0, 0, 0]
+    start pc at 0
+    while pc < program.length {
+        bind result to apply(Stack<Number> { cells: cells depth: depths[pc] }, program[pc])
+        if result == Step<Number>.Full { return 101 }
+        if result == Step<Number>.Short { return 102 }
+        if result == Step<Number>.Undefined { return 103 }
+        set cells[0] to result.stack.cells[0]
+        set cells[1] to result.stack.cells[1]
+        set depths[pc + 1] to result.stack.depth
+        set pc to pc + 1
+    }
+    bind depth to depths[3]
+    if depth == 0 { return 104 }
+    return cells[depth - 1]
+}
+
+function main() -> integer {
+    return run([Instruction.Push { operand: -7 }, Instruction.Push { operand: 3 }, Instruction.Divide])
+}

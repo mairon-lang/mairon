@@ -1,0 +1,11 @@
+type Word = natural where itself <= 65535
+
+function matches(credential: Unseen<Word>, candidate: Word) -> Unseen<bool> {
+    return credential == candidate
+}
+
+function compare(input: Unseen<Word>) -> Unseen<bool> {
+    bind credential to input
+    bind result to matches(credential, 42)
+    return result
+}

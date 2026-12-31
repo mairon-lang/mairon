@@ -1,0 +1,32 @@
+type Balance = natural where itself <= 1000
+type Quantity = natural where itself <= 65535
+bundle Ledger { available: Balance distributed: Balance }
+    where itself.available + itself.distributed == 1000
+either Transaction { Rejected Settled { ledger: Ledger } }
+
+function total(count: natural, amount: natural) -> natural {
+    return count * amount
+}
+
+function settle(required: Balance) -> Transaction {
+    start ledger at Ledger { available: 1000 distributed: 0 }
+    while ledger.distributed < required {
+        set ledger to Ledger {
+            available: ledger.available - 1
+            distributed: ledger.distributed + 1
+        }
+    }
+    return Transaction.Settled { ledger: ledger }
+}
+
+function transfer(count: Quantity, amount: Quantity) -> Transaction {
+    bind required to total(count, amount)
+    if required > 1000 { return Transaction.Rejected }
+    return settle(required)
+}
+
+function main() -> natural {
+    bind result to transfer(4, 125)
+    if result == Transaction.Rejected { return 1001 }
+    return result.ledger.distributed
+}

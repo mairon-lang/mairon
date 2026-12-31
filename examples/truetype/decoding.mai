@@ -1,0 +1,6 @@
+type Byte = natural where itself <= 255
+type Word = natural where itself <= 4294967295
+
+export function big_endian(a: Byte, b: Byte, c: Byte, d: Byte) -> Word {
+    return ((a * 256 + b) * 256 + c) * 256 + d
+}

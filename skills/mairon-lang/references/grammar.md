@@ -129,3 +129,5 @@ A `show` parameter accepts shared access to the same declared resource type. Exp
 Use decimal integer literals (with optional leading `-` for `integer`). Values must stay within supported 64-bit unsigned (`0..=18446744073709551615`) or signed (`-9223372036854775808..=9223372036854775807`) native representation bounds and satisfy every condition in their declared type.
 
 Names start with an ASCII letter or underscore and may continue with ASCII letters, underscores, and digits. Single quotes escape keywords as names, except `myself` and `itself`. Quoted and unquoted spellings of the same ordinary name refer to the same binding. `to` and `at` are contextual separators and remain ordinary identifiers elsewhere. Whitespace, `//` line comments and non-nesting `/* ... */` comments separate tokens. Omit statement terminators.
+
+A newline separates tokens without ending a declaration. A `bundle` predicate can start with `where` on the same line as the closing `}` or on the next line.

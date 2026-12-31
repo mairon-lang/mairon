@@ -62,12 +62,281 @@ fn generic_declaration_diagnostics() {
 }
 
 #[test]
-fn example_parses_and_checks() {
+fn refinement_and_assignment_fixtures_parse_and_check() {
     for command in ["parse", "check"] {
-        forge(command, include_str!("../examples/port.mai"), None);
-        forge(command, include_str!("../examples/mutation.mai"), None);
-        forge(command, include_str!("../examples/conditional.mai"), None);
+        forge(command, include_str!("fixtures/port.mai"), None);
+        forge(command, include_str!("fixtures/mutation.mai"), None);
+        forge(command, include_str!("fixtures/conditional.mai"), None);
     }
+}
+
+#[test]
+fn security_examples_parse_and_check() {
+    for path in [
+        "heartbeat/main.mai",
+        "batch-transfer/main.mai",
+        "truetype/main.mai",
+        "pdf-calculator/main.mai",
+        "protected-credential/comparison.mai",
+        "protected-credential/hosted.mai",
+        "file-lifecycle/main.mai",
+    ] {
+        for command in ["parse", "check"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_forge"))
+                .arg(command)
+                .arg(PathBuf::from("examples").join(path))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{command} {path}: {output:?}");
+        }
+    }
+}
+
+#[test]
+fn security_examples_reject_unsafe_changes() {
+    let dir = std::env::temp_dir().join(format!("mairon-obligations-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut failures = Vec::new();
+    for (project, entry, module, from, to, code, category, expected) in [
+        (
+            "heartbeat",
+            "main",
+            "main",
+            "if claimed > payload.length { return Response.Rejected }",
+            "",
+            "F1104",
+            "refinement",
+            "binding 'length' violates",
+        ),
+        (
+            "heartbeat",
+            "main",
+            "main",
+            "payload[i]",
+            "payload[i + 1]",
+            "F1105",
+            "bounds",
+            "safe access to 'payload'",
+        ),
+        (
+            "truetype",
+            "main",
+            "main",
+            "if length > font.length - 28 { return 256 }",
+            "",
+            "F1105",
+            "bounds",
+            "cannot establish aggregate bundle predicate",
+        ),
+        (
+            "truetype",
+            "main",
+            "main",
+            "where itself.offset + itself.length <= 48",
+            "",
+            "F1102",
+            "bounds",
+            "outside length 48",
+        ),
+        (
+            "batch-transfer",
+            "main",
+            "main",
+            "while ledger",
+            "set ledger.available to 999 while ledger",
+            "F1104",
+            "refinement",
+            "999 violates itself == 1000",
+        ),
+        (
+            "batch-transfer",
+            "main",
+            "main",
+            "count * amount",
+            "count * amount * 18446744073709551615",
+            "F1102",
+            "arithmetic",
+            "exceeds supported 64-bit",
+        ),
+        (
+            "pdf-calculator",
+            "main",
+            "main",
+            "if depth >= 2 { return Step<T>.Full }",
+            "",
+            "F1102",
+            "bounds",
+            "invalid access to 'next'",
+        ),
+        (
+            "pdf-calculator",
+            "main",
+            "main",
+            "if depth < 2 { return Step<Number>.Short }",
+            "",
+            "F1102",
+            "arithmetic",
+            "is below zero",
+        ),
+        (
+            "pdf-calculator",
+            "main",
+            "main",
+            "if right > 0",
+            "if right >= 0",
+            "F1102",
+            "arithmetic",
+            "divisor is zero",
+        ),
+        (
+            "protected-credential",
+            "comparison",
+            "comparison",
+            "-> Unseen<bool>",
+            "-> bool",
+            "F1302",
+            "confidentiality",
+            "secret value cannot become a public value",
+        ),
+        (
+            "protected-credential",
+            "comparison",
+            "comparison",
+            "return result",
+            "if result { return Unseen(true) } return Unseen(false)",
+            "F1301",
+            "confidentiality",
+            "secret values cannot control a branch",
+        ),
+        (
+            "protected-credential",
+            "hosted",
+            "hosted",
+            "65535",
+            "65534",
+            "F0002",
+            "source",
+            "UnseenSource requires a complete 0..=65535 natural refinement without excluded values",
+        ),
+        (
+            "file-lifecycle",
+            "main",
+            "file",
+            "bind closed to release(owned)",
+            "",
+            "F0002",
+            "source",
+            "resource 'owned' leaves scope without a move",
+        ),
+        (
+            "file-lifecycle",
+            "main",
+            "file",
+            "return success",
+            "return acquired(show owned)",
+            "F1201",
+            "ownership",
+            "resource 'owned' already moved",
+        ),
+        (
+            "file-lifecycle",
+            "main",
+            "file",
+            "bind closed to release(owned)",
+            "bind copy to owned bind closed to release(owned) bind again to release(copy)",
+            "F1201",
+            "ownership",
+            "resource 'owned' already moved",
+        ),
+        (
+            "file-lifecycle",
+            "main",
+            "file",
+            "start owned at",
+            "bind owned to",
+            "F0002",
+            "source",
+            "lend requires a mutable local",
+        ),
+        (
+            "file-lifecycle",
+            "main",
+            "main",
+            "! {Disk}",
+            "",
+            "F1401",
+            "effect",
+            "calling 'try_open' requires capability 'Disk' in 'probe'",
+        ),
+    ] {
+        let root = PathBuf::from("examples").join(project);
+        let name = format!("{module}.mai");
+        let source = fs::read_to_string(root.join(&name)).unwrap();
+        assert!(source.contains(from), "{project}: {from}");
+        fs::write(dir.join(&name), source.replacen(from, to, 1)).unwrap();
+        let sibling = match (project, module) {
+            ("truetype", _) => Some("decoding.mai"),
+            ("file-lifecycle", "main") => Some("file.mai"),
+            ("file-lifecycle", _) => Some("main.mai"),
+            _ => None,
+        };
+        if let Some(file) = sibling {
+            fs::copy(root.join(file), dir.join(file)).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "check"])
+            .arg(dir.join(format!("{entry}.mai")))
+            .output()
+            .unwrap();
+        fs::remove_file(dir.join(&name)).unwrap();
+        if let Some(file) = sibling {
+            fs::remove_file(dir.join(file)).unwrap();
+        }
+        let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr)
+            .unwrap_or_else(|error| panic!("{project}: {from}: {error}: {output:?}"));
+        let details = &diagnostic["details"];
+        let obligation_matches = match (project, category, code) {
+            ("heartbeat", "bounds", _) => {
+                details["obligation"] == "index"
+                    && details["abstraction"] == "loop-invariant"
+                    && details["length"] == "4"
+            }
+            ("truetype", "bounds", "F1102") => details["length"] == "48",
+            ("batch-transfer", "arithmetic", _) => details["counterexample"]["operator"] == "*",
+            ("pdf-calculator", "bounds", _) => details["index"] == "2" && details["length"] == "2",
+            ("pdf-calculator", "arithmetic", _) if expected == "is below zero" => {
+                details["counterexample"]["operator"] == "-"
+                    && details["counterexample"]["right"] == 2
+            }
+            ("pdf-calculator", "arithmetic", _) => {
+                details["counterexample"]["operator"] == "%"
+                    && details["counterexample"]["right"] == 0
+            }
+            ("protected-credential", _, "F1302") => {
+                details["actual_type"] == "Unseen<bool>" && details["expected_type"] == "bool"
+            }
+            _ => true,
+        };
+        if output.status.code() != Some(1)
+            || diagnostic["outcome"] != "rejected"
+            || diagnostic["code"] != code
+            || diagnostic["category"] != category
+            || !diagnostic["path"]
+                .as_str()
+                .is_some_and(|path| std::path::Path::new(path).ends_with(&name))
+            || !diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(expected))
+            || !obligation_matches
+        {
+            failures.push(format!(
+                "{project}: {from}: {}: {diagnostic}",
+                output.status
+            ));
+        }
+    }
+    fs::remove_dir(dir).unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -504,7 +773,7 @@ fn native_affine_loops_verify_exact_results() {
         output.stdout
     };
     for (program, expected) in [
-        (include_str!("../examples/process.mai"),1000_i128),
+        (include_str!("fixtures/process.mai"),1000_i128),
         ("function main() -> natural { start n at 0 start a at 1 start b at 2 while n < 3 { start j at 0 while j < 4 { set j to j + 1 set a to a + 1 if j == 2 { continue } set b to b + 2 } set n to n + 1 } return a + b }",33),
         ("function run(active: bool) -> natural { start x at 0 start y at 100 while active { if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 } } return x + y } function main() -> natural { return run(false) }",100),
         ("function main() -> natural { start active at true start x at 0 start y at 100 while active { if x == 100 { set x to 0 set y to 100 } else { set x to x + 1 set y to y - 1 } set active to false } return y }",99),
@@ -1019,7 +1288,7 @@ fn native_mutation_matches_reference_and_replays() {
             expected,
         ));
     }
-    cases.push((include_str!("../examples/mutation.mai").into(), 90));
+    cases.push((include_str!("fixtures/mutation.mai").into(), 90));
 
     for (i, (source, expected)) in cases.into_iter().enumerate() {
         let image = dir.join(format!("mutation-{i}{}", std::env::consts::EXE_SUFFIX));
@@ -1164,7 +1433,7 @@ fn calls_check_both_sides_of_the_contract() {
 
 #[test]
 fn runtime_solver_substitution_fails_verification_only() {
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/port.mai");
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/port.mai");
     for (command, succeeds) in [("parse", true), ("check", false)] {
         let output = Command::new(env!("CARGO_BIN_EXE_forge"))
             .env("MAIRON_Z3", example.join("missing-solver"))
@@ -4625,6 +4894,139 @@ mod aggregate_returns {
     }
 
     #[test]
+    fn security_examples_heartbeat_copies_only_the_requested_prefix() {
+        let dir = fixture("heartbeat-prefix");
+        let (processor, _) = include_str!("../examples/heartbeat/main.mai")
+            .split_once("function main()")
+            .unwrap();
+        for claimed in 0..=4 {
+            // Encode the length and all four bytes in a single observable result.
+            let source = format!(
+                "{processor}function main() -> natural {{
+                    bind response to respond([10, 20, 30, 40], {claimed})
+                    if response == Response.Rejected {{ return 5 * 4294967296 }}
+                    bind bytes to response.bytes
+                    return (((response.length * 256 + bytes[0]) * 256 + bytes[1]) * 256 + bytes[2]) * 256 + bytes[3]
+                }}"
+            );
+            let mut bytes = [0; 4];
+            bytes[..claimed].copy_from_slice(&[10, 20, 30, 40][..claimed]);
+            let expected = ((claimed as i128) << 32) + i128::from(u32::from_be_bytes(bytes));
+            build(&dir, &[("main.mai", &source)], expected);
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn security_examples_execute_and_replay() {
+        let dir = fixture("security-examples");
+        let heartbeat = include_str!("../examples/heartbeat/main.mai");
+        let batch = include_str!("../examples/batch-transfer/main.mai");
+        let font = include_str!("../examples/truetype/main.mai");
+        let calculator = include_str!("../examples/pdf-calculator/main.mai");
+        for (source, from, to, expected) in [
+            (heartbeat, "", "", 30),
+            (heartbeat, "40], 3", "40], 0", 0),
+            (heartbeat, "40], 3", "40], 4", 40),
+            (heartbeat, "40], 3", "40], 5", 256),
+            (heartbeat, "40], 3", "40], 65535", 256),
+            (batch, "", "", 500),
+            (batch, "4, 125", "4, 0", 0),
+            (batch, "4, 125", "8, 125", 1000),
+            (batch, "4, 125", "65535, 65535", 1001),
+            (font, "", "", 68),
+            (font, "0, 0, 0, 28", "0, 0, 0, 32", 72),
+            (font, "0, 0, 0, 28", "0, 0, 0, 36", 76),
+            (font, "0, 0, 0, 28", "0, 0, 0, 40", 80),
+            (font, "0, 0, 0, 28", "0, 0, 0, 44", 84),
+            (font, "0, 0, 0, 28", "0, 0, 0, 29", 256),
+            (font, "0, 0, 0, 28", "0, 0, 0, 24", 256),
+            (font, "0, 0, 0, 28", "0, 0, 0, 48", 256),
+            (font, "0, 0, 0, 28", "1, 0, 0, 28", 256),
+            (font, "0, 0, 0, 4", "1, 0, 0, 4", 256),
+            (font, "28, 0, 0, 0, 4", "44, 0, 0, 0, 5", 256),
+            (font, "0, 0, 0, 4", "0, 0, 0, 20", 84),
+            (font, "0, 0, 0, 4", "0, 0, 0, 21", 256),
+            (font, "0, 1, 0, 16", "0, 2, 0, 16", 256),
+            (font, "0, 0, 0, 28", "255, 255, 255, 255", 256),
+            (font, "0, 0, 0, 4", "255, 255, 255, 255", 256),
+            (font, "0, 0, 0, 4", "0, 0, 0, 0", 256),
+            (font, "0, 0, 0, 4", "0, 0, 0, 1", 65),
+            (calculator, "", "", -3),
+            (calculator, "Instruction.Divide", "Instruction.Exchange", -7),
+            (calculator, "Instruction.Divide", "Instruction.Remainder", 2),
+            (
+                calculator,
+                "Instruction.Divide",
+                "Instruction.Push { operand: 1 }",
+                101,
+            ),
+            (
+                calculator,
+                "Instruction.Push { operand: -7 }",
+                "Instruction.Divide",
+                102,
+            ),
+            (calculator, "operand: 3", "operand: 0", 103),
+            (calculator, "operand: 3", "operand: -3", 3),
+        ] {
+            assert!(source.contains(from), "{from}");
+            let edited = source.replacen(from, to, 1);
+            let mut files = vec![("main.mai", edited.as_str())];
+            if source == font {
+                files.push((
+                    "decoding.mai",
+                    include_str!("../examples/truetype/decoding.mai"),
+                ));
+            }
+            build(&dir, &files, expected);
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn security_examples_hosted_credential() {
+        use std::io::Write;
+        let dir = fixture("credential");
+        let source = PathBuf::from("examples/protected-credential/hosted.mai");
+        let exe = dir.join(format!("hosted{}", std::env::consts::EXE_SUFFIX));
+        let forge = env!("CARGO_BIN_EXE_forge");
+        for command in [
+            Command::new(forge)
+                .arg("build")
+                .arg(&source)
+                .arg("-o")
+                .arg(&exe),
+            Command::new(forge).arg("verify").arg(&exe),
+            Command::new(forge)
+                .arg("verify")
+                .arg(&exe)
+                .arg("--source")
+                .arg(&source),
+        ] {
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(1));
+        let image = fs::read(&exe).unwrap();
+        let identity = Sha256::digest(&image).into();
+        for bytes in [vec![0], vec![0, 0], vec![42, 0], vec![255, 255]] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(&bytes).unwrap();
+            drop(writer);
+            let result =
+                mairon_host::ReadDiscardGrant::issue(identity, reader).read_discard(&image);
+            if bytes.len() == 1 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), 0);
+            }
+        }
+        fs::remove_file(exe).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn call_domains_preserve_results_and_reject_altered_specializations() {
         let dir = fixture("contexts");
         for (src,n) in [
@@ -5217,7 +5619,7 @@ function main() -> natural {
         let dir = fixture("generic-declarations");
         build(
             &dir,
-            &[("main.mai", include_str!("../examples/requirements.mai"))],
+            &[("main.mai", include_str!("fixtures/requirements.mai"))],
             42,
         );
         let src = "bundle Pair<A,B>{first:A second:B}

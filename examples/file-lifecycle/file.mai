@@ -1,0 +1,23 @@
+function acquired(handle: show FileHandle) -> bool {
+    return true
+}
+
+function confirm(handle: lend FileHandle) -> bool {
+    return acquired(show handle)
+}
+
+function release(handle: FileHandle) -> unit ! {Disk} {
+    Disk.close(handle)
+    return
+}
+
+export function try_open(permit: show FileRead) -> bool ! {Disk} {
+    if bind handle to Disk.open(permit) {
+        start owned at handle
+        bind success to confirm(lend owned)
+        bind closed to release(owned)
+        return success
+    } else {
+        return false
+    }
+}

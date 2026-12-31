@@ -1,0 +1,28 @@
+type Byte = natural where itself <= 255
+type Claim = natural where itself <= 65535
+type Length = natural where itself <= 4
+either Response {
+    Rejected
+    Echo { bytes: Array<Byte, 4> length: Length }
+}
+
+function respond(payload: Array<Byte, 4>, claimed: Claim) -> Response {
+    if claimed > payload.length { return Response.Rejected }
+
+    start reply: Array<Byte, 4> at [0, 0, 0, 0]
+    start i at 0
+    while i < payload.length {
+        if i == claimed { break }
+        set reply[i] to payload[i]
+        set i to i + 1
+    }
+    return Response.Echo { bytes: reply length: claimed }
+}
+
+function main() -> natural {
+    bind response to respond([10, 20, 30, 40], 3)
+    if response == Response.Rejected { return 256 }
+    bind length to response.length
+    if length == 0 { return 0 }
+    return response.bytes[length - 1]
+}

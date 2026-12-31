@@ -1,9 +1,0 @@
-type Incrementable = natural where itself < 65535
-
-function increment(n: Incrementable) -> natural {
-    return n + 1
-}
-
-function main() -> natural {
-    return increment(41)
-}
