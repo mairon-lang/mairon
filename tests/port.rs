@@ -71,7 +71,7 @@ fn example_parses_and_checks() {
 }
 
 #[test]
-fn cl03_conditional_scope_and_function_completion() {
+fn conditional_scope_and_function_completion() {
     let valid = [
         "function f(flag: bool) -> natural { if flag { return 7 } return 9 }",
         "function f() -> natural { if true { return 7 } }",
@@ -114,7 +114,7 @@ fn cl03_conditional_scope_and_function_completion() {
 }
 
 #[test]
-fn cl03_unit_requires_an_explicit_typed_return() {
+fn unit_requires_an_explicit_typed_return() {
     forge(
         "check",
         "function produce() -> unit { return } function forward() -> unit { return produce() }",
@@ -173,7 +173,7 @@ fn affine_induction() {
 }
 
 #[test]
-fn cl03_loop_syntax_requires_a_guard_and_an_enclosing_loop() {
+fn loop_syntax_requires_a_guard_and_an_enclosing_loop() {
     forge(
         "check",
         "function main() -> unit { while true { if true { break } } }",
@@ -220,7 +220,7 @@ fn cl03_loop_syntax_requires_a_guard_and_an_enclosing_loop() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl03_native_indefinite_entry_has_no_result() {
+fn native_indefinite_entry_has_no_result() {
     use std::{process::Stdio, time::Duration};
     let dir = std::env::temp_dir().join(format!("forge-cycle-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -298,7 +298,7 @@ fn cl03_native_indefinite_entry_has_no_result() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl03_contract_only_native_entries() {
+fn native_entries_replay_return_contracts_without_claiming_results() {
     use sha2::{Digest, Sha256};
     use std::{
         process::Stdio,
@@ -425,7 +425,7 @@ fn cl03_contract_only_native_entries() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl03_native_unit_completion_and_call_abi() {
+fn native_unit_completion_and_call_abi() {
     use sha2::{Digest, Sha256};
     let dir = std::env::temp_dir().join(format!("forge-unit-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -488,7 +488,7 @@ fn cl03_native_unit_completion_and_call_abi() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl03_native_affine_loops() {
+fn native_affine_loops_verify_exact_results() {
     let dir = std::env::temp_dir().join(format!("forge-affine-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let source = dir.join("main.mai");
@@ -561,7 +561,7 @@ fn cl03_native_affine_loops() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl03_generated_affine_families() {
+fn generated_affine_loops_match_reference_execution() {
     let dir = std::env::temp_dir().join(format!("forge-generated-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let source = dir.join("main.mai");
@@ -653,7 +653,7 @@ fn cl03_generated_affine_families() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl03_native_shared_continuations() {
+fn native_shared_continuations_execute_and_reject_tampering() {
     use sha2::{Digest, Sha256};
     let dir = std::env::temp_dir().join(format!("forge-continuation-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -745,7 +745,7 @@ fn cl03_native_shared_continuations() {
 }
 
 #[test]
-fn cl02_assignment_rejects_invalid_targets_and_contracts() {
+fn assignment_rejects_invalid_targets_and_contracts() {
     let cases = [
         (
             "set missing to 1 return 0",
@@ -876,7 +876,7 @@ fn cl02_assignment_rejects_invalid_targets_and_contracts() {
 }
 
 #[test]
-fn cl02_guard_facts_stay_with_the_tested_version() {
+fn guard_facts_stay_with_the_tested_version() {
     let prefix = "type Amount = natural where itself <= 100";
     for (division, expected) in [
         ("100 / divisor", Some("divisor is zero")),
@@ -915,8 +915,8 @@ fn cl02_guard_facts_stay_with_the_tested_version() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl02_native_mutation_matches_reference_and_replays() {
-    let dir = std::env::temp_dir().join(format!("forge-cl02-{}", std::process::id()));
+fn native_mutation_matches_reference_and_replays() {
+    let dir = std::env::temp_dir().join(format!("forge-mutation-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
     let binary = env!("CARGO_BIN_EXE_forge");
@@ -3713,8 +3713,9 @@ fn rewrite_rule6_artifact(
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn mr023_executable_rejects_discarded_unsafe_arithmetic() {
-    let dir = std::env::temp_dir().join(format!("forge-mr023-{}", std::process::id()));
+fn council_rejects_discarded_unsafe_arithmetic() {
+    let dir =
+        std::env::temp_dir().join(format!("forge-discarded-arithmetic-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
@@ -3834,8 +3835,8 @@ function main() -> natural {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn mr024_executable_rejects_invalid_native_call_preconditions() {
-    let dir = std::env::temp_dir().join(format!("forge-mr024-{}", std::process::id()));
+fn council_rejects_discarded_calls_with_invalid_arguments() {
+    let dir = std::env::temp_dir().join(format!("forge-call-preconditions-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
@@ -3963,8 +3964,8 @@ function main() -> natural {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn mr025_executable_rejects_overlapping_stack_widths() {
-    let dir = std::env::temp_dir().join(format!("forge-mr025-{}", std::process::id()));
+fn council_rejects_stale_stack_facts_after_overlapping_writes() {
+    let dir = std::env::temp_dir().join(format!("forge-stack-overlap-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
     let binary = env!("CARGO_BIN_EXE_forge");
@@ -4122,7 +4123,7 @@ function main() -> natural {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl01_bounded_integers_widening_euclidean_and_representation_inference() {
+fn bounded_integers_widening_euclidean_and_representation_inference() {
     // 1. Public fixed-width types, unbounded parameters, negative naturals, and mixed families fail closed.
     for (source, expected) in [
         ("function f() -> u16 { return 1 }", "unknown or unsupported type 'u16'"),
@@ -4141,7 +4142,7 @@ fn cl01_bounded_integers_widening_euclidean_and_representation_inference() {
     // 2. End-to-end build, native execution, standalone `forge verify`, and `--source` verify
     //    covering intermediate widening, negative integers, Euclidean div/rem across all 4 sign combos,
     //    inferred return bounds (`multiply`), and negative 64-bit decimal output.
-    let dir = std::env::temp_dir().join(format!("forge-cl01-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("forge-bounded-integers-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.mai");
@@ -4274,13 +4275,13 @@ function main() -> integer {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn mr030_mr031_mr032_cli_build_run_and_verify() {
-    let dir = std::env::temp_dir().join(format!("forge-mr030-032-{}", std::process::id()));
+fn native_guarded_division_mixed_storage_comparisons_and_64_bit_limits() {
+    let dir = std::env::temp_dir().join(format!("forge-guarded-arithmetic-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
     let binary = env!("CARGO_BIN_EXE_forge");
 
-    // 1. MR-031 guarded division + MR-030 mixed-storage signed comparison + MR-032 64-bit boundaries.
+    // Guarded division, mixed-storage signed comparison and 64-bit boundaries.
     let entry = dir.join("guarded.mai");
     let exe = dir.join(format!("guarded{}", std::env::consts::EXE_SUFFIX));
     let source = "\
@@ -4365,7 +4366,7 @@ function main() -> integer {
         String::from_utf8_lossy(&verified.stderr)
     );
 
-    // 2. MR-032: Exact i64::MIN and u64::MAX native executables run and verify.
+    // Exact i64::MIN and u64::MAX native executables run and verify.
     for (name, ret_ty, lit, expected_rep) in [
         ("i64_min", "integer", "-9223372036854775808", "i64"),
         ("u64_max", "natural", "18446744073709551615", "u64"),
@@ -4398,7 +4399,7 @@ function main() -> integer {
         assert_eq!(receipt["representation"], expected_rep);
     }
 
-    // 3. MR-030 negative: cross-sign `==` and `<` between [-10, -1] and [0, u64::MAX]
+    // Cross-sign `==` and `<` between [-10, -1] and [0, u64::MAX]
     //    must fail closed at native build.
     for op in ["==", "!=", "<", ">="] {
         let bad_src = dir.join("cross_sign.mai");
@@ -4431,7 +4432,7 @@ function main() -> integer {
 }
 
 #[test]
-fn mr036_unseen_source_complete_domain_and_preservation() {
+fn unseen_source_requires_and_preserves_the_complete_domain() {
     // 1. Positive: complete 0..=65535 natural refinements and equivalent predicates
     //    succeed, and the acquired Unseen value preserves the 0..=65535 domain.
     for pred in [
@@ -4624,7 +4625,7 @@ mod aggregate_returns {
     }
 
     #[test]
-    fn cl05_call_domains() {
+    fn call_domains_preserve_results_and_reject_altered_specializations() {
         let dir = fixture("contexts");
         for (src,n) in [
             ("function identity(value:natural)->natural{return value} function main()->natural{return identity(42)}",42),
@@ -5509,7 +5510,7 @@ function main() -> natural {
     }
 
     #[test]
-    fn cl05_reject_invalid_domains() {
+    fn rejects_invalid_call_domains_and_result_contracts() {
         for (src,why) in [
             ("type Age=natural where itself<=150 function doubleAge(x:Age)->Age{return x*2} function main()->natural{return doubleAge(1)}","counterexample"),
             ("type Age=natural where itself<=150 function twice<T>(x:T)->T{return x+x} function main()->natural{bind age:Age to 1 return twice(age)}","counterexample"),
@@ -5915,7 +5916,7 @@ function main() -> natural {
 }
 
 #[test]
-fn cl04_ordinary_operations_and_composite_boundaries() {
+fn composite_contracts_and_interfaces_coexist_with_scalar_code() {
     let post="type N=natural where itself<=10 bundle P{x:N y:N}where itself.x+itself.y==10 function relay(p:P)->P{return p}";
     forge("check",&format!("{post} function wrong(a:P,b:P)->P{{bind p to relay(a) bind q to relay(b) return P{{x:p.x y:q.y}}}}"),Some("from call contracts"));
     forge(
@@ -5958,7 +5959,7 @@ fn cl04_ordinary_operations_and_composite_boundaries() {
 }
 
 #[test]
-fn cl04_rejects_invalid_structure_and_stale_variants() {
+fn composites_reject_invalid_structure_and_stale_variants() {
     for (source,reason) in [
         ("bundle A{} bundle B{} function f()->A{return B{}}","nominal"),
         ("bundle A{} export function f()->A{return A{}}","unsupported export"),
@@ -5989,7 +5990,7 @@ fn cl04_rejects_invalid_structure_and_stale_variants() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl04_native_values_and_structural_replay() {
+fn native_composite_values_execute_and_replay_structural_evidence() {
     use sha2::{Digest, Sha256};
     let mut cases=vec![
 (r#"bundle Allocation { available:natural allocated:natural } where itself.available + itself.allocated == 100
@@ -6306,7 +6307,7 @@ function main()->natural{bind old to P{x:2 y:8} bind new to swap(old) return new
             k * (1 + k),
         ));
     }
-    let dir = std::env::temp_dir().join(format!("forge-cl04-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("forge-composites-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let binary = env!("CARGO_BIN_EXE_forge");
     let source = dir.join("main.mai");
@@ -6386,9 +6387,9 @@ function main()->natural{bind old to P{x:2 y:8} bind new to swap(old) return new
 
 #[test]
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-fn cl04_rehashed_native_cells_and_induction_are_checked() {
+fn composite_replay_checks_rehashed_native_cells_and_loop_induction() {
     use sha2::{Digest, Sha256};
-    let dir = std::env::temp_dir().join(format!("forge-cl04-replay-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("forge-composite-replay-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let source = dir.join("main.mai");
     let image = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));

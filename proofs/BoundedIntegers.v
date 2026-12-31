@@ -1,4 +1,4 @@
-(* Formal numerical foundations for CL-01:
+(* Formal foundations for bounded integers:
    - Finite mathematical integer domains and families
    - Automatic representation selection and sufficiency (u8..u64, i8..i64)
    - Bit-level two's-complement encoding, sign/zero extension, narrowing, widening

@@ -2418,7 +2418,7 @@ mod tests {
     }
 
     #[test]
-    fn cl03_rejects_bad_join_inputs_and_native_destinations() {
+    fn rejects_bad_join_inputs_and_native_destinations() {
         let text = "
             function select(flag: bool) -> natural {
                 start result at 10
@@ -2484,7 +2484,7 @@ mod tests {
     }
 
     #[test]
-    fn cl02_replay_checks_binding_versions_contracts_and_snapshot_storage() {
+    fn replay_checks_binding_versions_contracts_and_snapshot_storage() {
         use crate::check::native::BindingTransition::{Declare, Set};
         let ty = Signature::Num(NumFamily::Natural);
         let refinements = [NumRefinement {
@@ -2764,7 +2764,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_cl01_widening_signed_euclidean_and_seven_arg_stack_abi() {
+    fn validates_widening_signed_euclidean_and_seven_arg_stack_abi() {
         let make_program = || {
             let refinements = vec![
                 NumRefinement {
@@ -2939,7 +2939,7 @@ mod tests {
             // (-7).div_euclid(-3) = 3, (-7).rem_euclid(-3) = 2 => 3 + 2 = 5!
             assert_eq!(ir.closed_result().unwrap(), Some(5));
 
-            // Adversarial CL-01 mutation: replace MOVSX I8 (48 0F BE) with MOVZX U8 (0F B6)
+            // Change the extension signedness: replace MOVSX I8 (48 0F BE) with MOVZX U8 (0F B6)
             // inside `euclid_div` — Council MUST reject wrong sign extension!
             let div_start = layouts[2].offset as usize;
             let div_end = div_start + layouts[2].size as usize;
@@ -3014,7 +3014,7 @@ mod tests {
     }
 
     #[test]
-    fn mr029_byte_register_decoding_rejects_legacy_high_bytes_and_enforces_abi() {
+    fn byte_register_decoding_rejects_legacy_high_bytes_and_enforces_abi() {
         // Direct decoder tests for 8-bit stores `[RSP+8]` (ModRM = 0x44 | (reg<<3), SIB = 0x24, disp8 = 0x08).
         for windows in [false, true] {
             // Without REX (0x88): AL(0), CL(1), DL(2) succeed on both platforms.
@@ -3134,12 +3134,10 @@ mod tests {
     }
 
     #[test]
-    fn mr030_mr031_mr032_comparison_path_bounds_and_explicit_constants() {
-        // 1. MR-031: Guarded division whose safety depends on branch-narrowed bounds
-        //    (both direct `if d != 0` and aliased `bind alias to n; if alias != 0 { 100 / n }`)
-        //    plus MR-030: unsigned `integer` [0, u64::MAX] compared with [0, 100],
-        //    negative `integer` [-100, -1] compared with nonnegative `integer` [0, 1000] (U16),
-        //    plus MR-032: boundary 64-bit constants (-1, i64::MIN, i64::MAX+1, u64::MAX).
+    fn validates_comparison_signedness_branch_bounds_and_64_bit_constants() {
+        // Division safety depends on branch bounds, including guards on aliases.
+        // Check comparison signedness across storage widths and preserve the exact
+        // values of -1, i64::MIN, i64::MAX + 1 and u64::MAX in the same module.
         let make_program = || {
             let refinements = vec![
                 NumRefinement {
@@ -3174,7 +3172,7 @@ mod tests {
                 },
             ];
             let functions = vec![
-                // MR-031: safe_div(n: Word) -> natural { bind d to n; if d != 0 { return 100 / d } else { return 0 } }
+                // safe_div(n: Word) -> natural { bind d to n; if d != 0 { return 100 / d } else { return 0 } }
                 Function {
                     id: 10,
                     module: 0,
@@ -3205,7 +3203,7 @@ mod tests {
                         },
                     },
                 },
-                // MR-031: safe_sdiv(x: SignedRange) -> integer { if x >= 1 { return -100 / x } else { if x <= -1 { return -100 / x } else { return 0 } } }
+                // safe_sdiv(x: SignedRange) -> integer { if x >= 1 { return -100 / x } else { if x <= -1 { return -100 / x } else { return 0 } } }
                 Function {
                     id: 20,
                     module: 0,
@@ -3254,7 +3252,7 @@ mod tests {
                         },
                     },
                 },
-                // MR-030 + MR-032: cmp_big(a: BigInt) -> bool { return a >= 9223372036854775808 }
+                // cmp_big(a: BigInt) -> bool { return a >= 9223372036854775808 }
                 Function {
                     id: 30,
                     module: 0,
@@ -3271,7 +3269,7 @@ mod tests {
                         )),
                     },
                 },
-                // MR-030: cmp_mixed_storage(a: SignedRange, b: SmallNonNegInt) -> bool { return a < b }
+                // cmp_mixed_storage(a: SignedRange, b: SmallNonNegInt) -> bool { return a < b }
                 Function {
                     id: 40,
                     module: 0,
@@ -3291,7 +3289,7 @@ mod tests {
                         )),
                     },
                 },
-                // MR-032: exact boundary constants in the same module without cross-contamination:
+                // exact boundary constants in the same module without cross-contamination:
                 // ret_u64_max() -> natural { return u64::MAX }
                 Function {
                     id: 50,
@@ -3318,7 +3316,7 @@ mod tests {
                         exit: Exit::Return(Expr::Constant(i128::from(i64::MIN))),
                     },
                 },
-                // main() -> natural { bind _a to safe_div(5); bind _b to safe_sdiv(-7); ... return 1 }
+                // main() -> natural { bind _a to safe_div(5); bind _b to safe_sdiv(-7); ... return _a }
                 Function {
                     id: 70,
                     module: 0,
@@ -3366,10 +3364,10 @@ mod tests {
             assert_eq!(verified.result().number().unwrap().0, 20);
             assert!(
                 verify_module(&code, windows, &verified, &layouts).is_ok(),
-                "MR-030/031/032 positive validation failed on windows={windows}"
+                "valid guarded division, comparisons and boundary constants failed validation on windows={windows}"
             );
 
-            // MR-030 negative: flipping unsigned SETAE (0x93) -> signed SETGE (0x9d)
+            // Flipping unsigned SETAE (0x93) -> signed SETGE (0x9d)
             // in cmp_big (which compares against 2^63 > i64::MAX) MUST be rejected!
             let cmp_big_layout = layouts.iter().find(|l| l.id == 30).unwrap();
             let s = cmp_big_layout.offset as usize;
@@ -3382,7 +3380,7 @@ mod tests {
             bad_cc[s + pos + 4] = 0x9d; // SETGE (signed)
             assert!(verify_module(&bad_cc, windows, &verified, &layouts).is_err());
 
-            // MR-030 negative: flipping signed SETL (0x9c) -> unsigned SETB (0x92)
+            // Flipping signed SETL (0x9c) -> unsigned SETB (0x92)
             // in cmp_mixed_storage (which compares [-100,100] < [0,1000]) MUST be rejected!
             let cmp_mix_layout = layouts.iter().find(|l| l.id == 40).unwrap();
             let s = cmp_mix_layout.offset as usize;
@@ -3395,14 +3393,14 @@ mod tests {
             bad_mix[s + pos + 4] = 0x92; // SETB (unsigned)
             assert!(verify_module(&bad_mix, windows, &verified, &layouts).is_err());
 
-            // MR-032 negative: changing ret_u64_max's return_rep from U64 to I64 MUST fail.
+            // Changing ret_u64_max's return_rep from U64 to I64 MUST fail.
             let mut bad_layouts = layouts.clone();
             let u64_idx = bad_layouts.iter().position(|l| l.id == 50).unwrap();
             bad_layouts[u64_idx].return_rep = Some(IntRep::I64);
             assert!(verify_module(&code, windows, &verified, &bad_layouts).is_err());
         }
 
-        // MR-030 negative: cross-sign equality/inequality/ordering between [-10, -1]
+        // Cross-sign equality/inequality/ordering between [-10, -1]
         // and [0, u64::MAX] must be rejected in BOTH Expr::Compare and Exit::If!
         for cmp in [
             Comparison::Equal,

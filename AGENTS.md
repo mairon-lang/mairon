@@ -48,6 +48,8 @@ Name files, modules, types, functions, internal interfaces, tests and test artif
 
 Test names and failure messages must describe the behavior, invariant, verification property or regression condition being tested.
 
+Use architectural or language-feature prefixes when they clarify what a test exercises. Prefer existing module context over redundant prefixes. Integration tests may name the responsible component, subsystem or language feature. Choose prefixes for their enduring technical meaning.
+
 Development milestone identifiers, review finding identifiers and temporary implementation phases must not determine permanent naming or appear as substitutes for technical descriptions in source code, tests or current technical documentation.
 
 Identifiers with actual semantic, architectural or protocol meaning are unaffected by this policy.

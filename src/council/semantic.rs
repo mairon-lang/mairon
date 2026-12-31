@@ -1201,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn cl02_source_replay_checks_mutability_annotations_and_versions() {
+    fn source_replay_checks_mutability_annotations_and_versions() {
         let source = "
             function f() -> natural {
                 start x: natural at 0
@@ -1363,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn mr036_replay_checks_unseen_source_domain_and_preservation() {
+    fn replay_checks_unseen_source_domain_and_preservation() {
         let source = "
             type Complete = natural where itself <= 65535
             type Equivalent = natural where itself >= 0 && itself < 65536

@@ -1,4 +1,4 @@
-(* CL-02 public scalar mutation. This model assumes established expression,
+(* Public scalar mutation. This model assumes established expression,
    path and availability premises. It does not verify the Rust implementation,
    the x86-64 decoder or the correspondence of either to these definitions. *)
 From Coq Require Import Bool List ZArith Lia.
