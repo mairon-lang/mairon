@@ -180,14 +180,13 @@ function probe(permit: show FileRead) -> natural ! {Disk} {
 An immutable local can hold an arithmetic expression or a call result. Use a public `bool` expression as the guard. Use `true` and `false` as Boolean literals. Compare numbers of the same family directly, and use `==` or `!=` for Booleans. Forge carries the condition into the true arm and its inverse into the false arm, including through immutable aliases.
 
 ```mairon
-type Amount = natural where itself <= 65535
-function divide_or_zero(amount: Amount, divisor: Amount) -> natural {
+type Number = integer where itself >= -100 && itself <= 100
+function divide_or_zero(amount: Number, divisor: Number) -> Number {
     bind d to divisor
     if d == 0 {
         return 0
-    } else {
-        return amount / divisor
     }
+    return amount / divisor
 }
 ```
 
@@ -226,6 +225,8 @@ type Temperature = integer where itself >= -100 && itself <= 200
 function average(a: Amount, b: Amount) -> Amount { return (a + b) / 2 }
 function offset(t: Temperature) -> integer { return t - 50 }
 ```
+
+For a signed divisor, handle zero once before `/` or `%`. Either sign is then allowed. Guard the value you actually use; assigning a replacement does not transfer the proof.
 
 Refinement checking requires the Z3 installation pinned by the Forge distributor at compiler build time. If Z3 is unavailable or cannot decide a query, report the failed verification and fix the solver setup before claiming proof. Lexing and parsing work independently.
 

@@ -22,15 +22,9 @@ function apply(stack: Stack<Number>, op: Instruction) -> Step<Number> {
     if op == Instruction.Exchange {
         return Step<Number>.Ready { stack: Stack<Number> { cells: [right, left] depth: 2 } }
     }
-    if right > 0 {
-        if op == Instruction.Remainder { return answer(left % right) }
-        return answer(left / right)
-    }
-    if right < 0 {
-        if op == Instruction.Remainder { return answer(left % right) }
-        return answer(left / right)
-    }
-    return Step<Number>.Undefined
+    if right == 0 { return Step<Number>.Undefined }
+    if op == Instruction.Remainder { return answer(left % right) }
+    return answer(left / right)
 }
 
 function answer(value: Number) -> Step<Number> {

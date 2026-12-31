@@ -182,8 +182,8 @@ fn security_examples_reject_unsafe_changes() {
             "pdf-calculator",
             "main",
             "main",
-            "if right > 0",
-            "if right >= 0",
+            "if right == 0",
+            "if right == 1",
             "F1102",
             "arithmetic",
             "divisor is zero",
@@ -4918,6 +4918,262 @@ mod aggregate_returns {
     }
 
     #[test]
+    fn signed_divisors_follow_versions_and_continuing_edges() {
+        let dir = fixture("signed-edges");
+        let source = "
+            type N=integer where itself>=-100 && itself<=100
+            type Nonzero=integer where itself>=-100 && itself<=100 && itself!=0
+            function saved(x:N,d:N)->N {
+                start v at d
+                bind old to v
+                if 0==v {return 0}
+                set v to 0
+                if old==5 {return 1}
+                return x / old
+            }
+            function joined(x:N,d:N)->N {
+                start v at d
+                if d<0 { set v to -3 } else { set v to 3 }
+                return x % v
+            }
+            function nested(x:N,d:N)->N {
+                if 0!=d {
+                    if d==5 {return 1}
+                    return (x / d) / d
+                }
+                return 0
+            }
+            function named(x:N,d:Nonzero)->N { return x % d }
+            function continuing(x:N,d:N)->N {
+                if d==0 {return 0}
+                start v at d
+                if d==0 {set v to 0} else {set v to 3}
+                return x / v
+            }
+            function guarded(x:N,d:N)->N { while d!=0 {return x / d} return 0 }
+            function main()->integer {
+                return saved(-7,3)*10000 + joined(-7,-3)*1000 + nested(18,-3)*100
+                     + named(7,-3)*10 + guarded(-7,-3) + continuing(12,3)
+            }";
+        forge("check", source, None);
+        build(&dir, &[("main.mai", source)], -27783);
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn signed_divisors_require_current_nonzero_and_safe_intermediates() {
+        let dir = fixture("signed-rejections");
+        let file = dir.join("main.mai");
+        let image = dir.join(format!("bad{}", std::env::consts::EXE_SUFFIX));
+        for (body, code, reason) in [
+            ("return x / d", "F1102", "divisor is zero"),
+            (
+                "if d==5 {return 0} return x % d",
+                "F1102",
+                "divisor is zero",
+            ),
+            (
+                "if x!=0 {return x / d} return 0",
+                "F1102",
+                "divisor is zero",
+            ),
+            (
+                "start v at d if v!=0 {set v to 0 return x / v} return 0",
+                "F1102",
+                "divisor is zero",
+            ),
+            (
+                "start v at d if x>0 {set v to -1} return x % v",
+                "F1102",
+                "divisor is zero",
+            ),
+            (
+                "start v at d if x>0 {set v to 0} else {set v to -1} return x % v",
+                "F1102",
+                "divisor is zero",
+            ),
+            (
+                "if d==0{return 0} start v at d while x!=0 {bind q to x / v set v to 0} return 0",
+                "F1105",
+                "divisor is zero",
+            ),
+            (
+                "if d==0{return 0} return -9223372036854775808 / d",
+                "F1102",
+                "division overflows",
+            ),
+            (
+                "if d==0{return 0} return -9223372036854775808 % d",
+                "F1102",
+                "division overflows",
+            ),
+            (
+                "if d==0{return 0} return (9223372036854775807 * x) / d",
+                "F1102",
+                "exceeds supported 64-bit",
+            ),
+            (
+                "if d==0{return 0} bind q:P to x / d return q",
+                "F1104",
+                "violates its declared contract",
+            ),
+        ] {
+            fs::write(
+                &file,
+                format!(
+                    "type N=integer where itself>=-100 && itself<=100
+                type P=integer where itself>=1 && itself<=100
+                function f(x:N,d:N)->integer {{ {body} }}
+                function main()->integer {{return f(-7,3)}}"
+                ),
+            )
+            .unwrap();
+            for command in ["check", "build"] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+                cmd.args(["--json", command]).arg(&file);
+                if command == "build" {
+                    cmd.arg("-o").arg(&image);
+                }
+                let out = cmd.output().unwrap();
+                assert_eq!(out.status.code(), Some(1), "{body}");
+                assert!(!image.exists());
+                let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+                assert_eq!(error["code"], code, "{body}: {error}");
+                assert!(
+                    error["message"].as_str().unwrap().contains(reason),
+                    "{error}"
+                );
+            }
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn signed_divisors_bind_machine_operands_to_checked_guards() {
+        let dir = fixture("signed-machine");
+        let source = "type N=integer where itself>=-100 && itself<=100
+            function divide(x:N,d:N)->N {if d==0 {return 0} return x / d}
+            function remain(x:N,d:N)->N {if d!=0 {return x % d} return 0}
+            function main()->integer {
+                return divide(-7,3)*1000 + remain(-7,-3)*100 + divide(-7,-3)*10 + remain(7,3)
+            }";
+        let file = dir.join("main.mai");
+        fs::write(&file, source).unwrap();
+        let check = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(["--json", "check"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let record: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+        assert_eq!(
+            record["numeric_replay"]["forge_checked"],
+            serde_json::json!([])
+        );
+        let original = build(&dir, &[("main.mai", source)], -2769);
+        assert!(!file.exists());
+        let image = dir.join("verified.bin");
+        let verify = |bytes: &[u8]| {
+            fs::write(&image, bytes).unwrap();
+            Command::new(env!("CARGO_BIN_EXE_forge"))
+                .env("MAIRON_Z3", dir.join("unavailable"))
+                .env_remove("FORGE_TRUSTED_Z3")
+                .env_remove("FORGE_TRUSTED_Z3_SHA256")
+                .args(["--json", "verify"])
+                .arg(&image)
+                .output()
+                .unwrap()
+        };
+        let control = verify(&original);
+        assert!(control.status.success());
+        let receipt: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
+        assert_eq!(receipt["outcome"], "closed-public-machine-verified");
+        assert_eq!(receipt["representation"], "i32");
+        for (fault, expected) in [
+            ("guard", "comparison"),
+            ("operand", "matching verified semantic obligation"),
+            ("width", "claimed parameter representation"),
+            ("unsigned", "unsigned division requires"),
+        ] {
+            let bad = rewrite_rule6_artifact(&original, |functions, layouts| {
+                let i = layouts
+                    .iter()
+                    .position(|l| l.id == source.find("divide").unwrap())
+                    .unwrap();
+                let code = &mut functions[i];
+                assert_eq!(layouts[i].return_rep.as_deref(), Some("I8"));
+                let div = code
+                    .windows(5)
+                    .position(|w| w == [0x48, 0x99, 0x48, 0xf7, 0xf9])
+                    .unwrap();
+                match fault {
+                    "guard" => {
+                        let cmp = code
+                            .windows(3)
+                            .position(|w| w == [0x0f, 0x94, 0xc0])
+                            .unwrap();
+                        code[cmp + 1] = 0x95;
+                    }
+                    "operand" => {
+                        assert_eq!(&code[div - 6..div - 1], &[0x48, 0x0f, 0xbe, 0x4c, 0x24]);
+                        code[div - 1] = code[div - 7];
+                    }
+                    "width" => layouts[i].param_reps[1] = Some("U8".into()),
+                    "unsigned" => {
+                        code[div..div + 5].copy_from_slice(&[0x31, 0xd2, 0x48, 0xf7, 0xf1]);
+                        // Keep the segment decodable and all branch offsets intact.
+                        for neg in code[div + 5..div + 23].as_chunks_mut::<3>().0 {
+                            neg.copy_from_slice(&[0x48, 0xf7, 0xd8]);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            let out = verify(&bad);
+            assert!(!out.status.success(), "{fault}");
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(error.contains(expected), "{fault}: {error}");
+        }
+        // Alter semantic evidence without changing the native image or its layouts.
+        let x = source.find("x:N").unwrap();
+        let d = source.find("d:N").unwrap();
+        for (old, new) in [
+            (String::from("\"bound\":0"), String::from("\"bound\":1")),
+            (format!("\"local\":{d}"), format!("\"local\":{x}")),
+            (format!("\"Local\":{d}"), format!("\"Local\":{x}")),
+        ] {
+            let mut bad = original.clone();
+            let end = bad.len() - 64;
+            let read = |i| u32::from_le_bytes(original[i..i + 4].try_into().unwrap()) as usize;
+            let proof = read(end + 24).next_multiple_of(4096);
+            let subject = proof + 68 + read(proof + 64);
+            let text = std::str::from_utf8(&bad[subject..end]).unwrap();
+            let at = subject + text.find(&old).unwrap();
+            bad[at..at + old.len()].copy_from_slice(new.as_bytes());
+            let mut hash = Sha256::new();
+            hash.update(b"mairon-semantic-program-v3");
+            hash.update(&bad[subject..end]);
+            bad[proof + 32..proof + 64].copy_from_slice(&hash.finalize());
+            let digest = Sha256::digest(&bad[..end + 32]);
+            bad[end + 32..].copy_from_slice(&digest);
+            let out = verify(&bad);
+            assert!(!out.status.success());
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.contains("cannot prove public arithmetic"),
+                "{old}: {error}"
+            );
+        }
+        fs::remove_file(image).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn security_examples_execute_and_replay() {
         let dir = fixture("security-examples");
         let heartbeat = include_str!("../examples/heartbeat/main.mai");
@@ -4968,6 +5224,8 @@ mod aggregate_returns {
                 102,
             ),
             (calculator, "operand: 3", "operand: 0", 103),
+            (calculator, "operand: -7", "operand: 7", 2),
+            (calculator, "operand: -7", "operand: 0", 0),
             (calculator, "operand: 3", "operand: -3", 3),
         ] {
             assert!(source.contains(from), "{from}");
@@ -4980,6 +5238,20 @@ mod aggregate_returns {
                 ));
             }
             build(&dir, &files, expected);
+        }
+        for (left, right, op, result) in [
+            (7, -3, "Divide", -2),
+            (7, 3, "Remainder", 1),
+            (-7, -3, "Remainder", 2),
+            (7, -3, "Remainder", 1),
+            (0, -3, "Remainder", 0),
+            (7, 0, "Remainder", 103),
+        ] {
+            let edited = calculator
+                .replace("operand: -7", &format!("operand: {left}"))
+                .replace("operand: 3", &format!("operand: {right}"))
+                .replace("Instruction.Divide", &format!("Instruction.{op}"));
+            build(&dir, &[("main.mai", &edited)], result);
         }
         fs::remove_dir(dir).unwrap();
     }

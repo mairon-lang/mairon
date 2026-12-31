@@ -13,6 +13,40 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Range(pub(crate) i128, pub(crate) i128);
 
+/// Keep zero independently of the most recent other disequality.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Exclusions {
+    pub(crate) zero: bool,
+    other: Option<i128>,
+}
+
+impl Exclusions {
+    pub(crate) fn with_zero(zero: bool) -> Self {
+        Self { zero, other: None }
+    }
+
+    pub(crate) fn insert(&mut self, value: i128) {
+        if value == 0 {
+            self.zero = true;
+        } else {
+            self.other = Some(value);
+        }
+    }
+
+    pub(crate) fn contains(self, value: i128) -> bool {
+        (value == 0 && self.zero) || self.other == Some(value)
+    }
+
+    pub(crate) fn extend_shifted(&mut self, base: Self, shift: i128) {
+        if base.zero {
+            self.insert(shift);
+        }
+        if let Some(k) = base.other.and_then(|k| k.checked_add(shift)) {
+            self.insert(k);
+        }
+    }
+}
+
 pub(super) type Equation = ((usize, Option<usize>), Range, i128);
 
 /// A scoped map from logical versions to mathematical facts. A direct read
@@ -300,6 +334,32 @@ impl Range {
             GreaterEqual => Self(lo.max(k), hi),
         };
         (range.0 <= range.1).then_some(range)
+    }
+
+    pub(crate) fn arithmetic_with_exclusion(
+        self,
+        op: Arithmetic,
+        b: Self,
+        family: NumFamily,
+        excludes_zero: bool,
+    ) -> Option<Self> {
+        if !excludes_zero
+            || !matches!(op, Arithmetic::Divide | Arithmetic::Remainder)
+            || b.0 > 0
+            || b.1 < 0
+        {
+            return self.arithmetic(op, b, family);
+        }
+        // An absent half is empty; failure on a present half rejects the operation.
+        let mut result = None;
+        if b.0 < 0 {
+            result = Some(self.arithmetic(op, Self(b.0, -1), family)?);
+        }
+        if b.1 > 0 {
+            let positive = self.arithmetic(op, Self(1, b.1), family)?;
+            result = Some(result.map_or(positive, |negative| negative.join(positive)));
+        }
+        result
     }
 
     /// Sound interval arithmetic with Euclidean division/remainder.
@@ -639,6 +699,60 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_divisors_cover_every_small_euclidean_result() {
+        use super::{Arithmetic::*, NumFamily::Integer, Range};
+        let intervals: Vec<_> = (-5..=5)
+            .flat_map(|lo| (lo..=5).map(move |hi| Range(lo, hi)))
+            .collect();
+        for &a in &intervals {
+            for &b in &intervals {
+                for excluded in [false, true] {
+                    let infer = |op| a.arithmetic_with_exclusion(op, b, Integer, excluded);
+                    let (q, r) = (infer(Divide), infer(Remainder));
+                    if b == Range(0, 0) || (!excluded && b.bounds().contains_value(0)) {
+                        assert_eq!((q, r), (None, None));
+                        continue;
+                    }
+                    for x in a.0..=a.1 {
+                        for y in (b.0..=b.1).filter(|&y| y != 0) {
+                            let rem = ((x % y) + y.abs()) % y.abs();
+                            let quot = (x - rem) / y;
+                            assert!(q.unwrap().bounds().contains_value(quot));
+                            assert!(r.unwrap().bounds().contains_value(rem));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nonzero_does_not_remove_signed_division_overflow() {
+        use super::{Arithmetic::*, NumFamily::Integer, Range};
+        let min = i128::from(i64::MIN);
+        let max = i128::from(i64::MAX);
+        for op in [Divide, Remainder] {
+            assert_eq!(
+                Range(min, max).arithmetic_with_exclusion(op, Range(-1, 1), Integer, true),
+                None
+            );
+            assert!(Range(min, max)
+                .arithmetic_with_exclusion(op, Range(min, -2), Integer, true)
+                .is_some());
+            for magnitude in [
+                1, 2, 3, 10, 100, 127, 128, 255, 256, 32767, 32768, 2147483647, 2147483648, max,
+            ] {
+                let a = Range(-magnitude, magnitude);
+                let expected = if op == Divide { a } else { Range(0, max) };
+                assert_eq!(
+                    a.arithmetic_with_exclusion(op, Range(min, max), Integer, true),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
     #[test]
     fn translation_domains_cover_all_small_prefixes_and_exits() {
         use super::{crossings, Comparison, NumFamily, Progress, Range};

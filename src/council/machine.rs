@@ -441,7 +441,7 @@ impl SymVal {
 
 #[derive(Default)]
 struct SymArena {
-    operations: std::sync::Arc<HashMap<Expr, Bounds>>,
+    operations: std::sync::Arc<super::public::VerifiedOperations>,
     exprs: Vec<SymExpr>,
     index: HashMap<SymExpr, usize>,
     obligations: VecDeque<(usize, Option<Bounds>)>,
@@ -531,12 +531,28 @@ impl SymArena {
                 // Public semantic replay has already checked the numerical family.
                 // Native correspondence needs the mathematical result even when
                 // two nonnegative integer operands produce a negative value.
-                let path = Range::from_bounds(ab).arithmetic(
+                let divisor = self.operations.divisors.get(expr);
+                if matches!(op, Arithmetic::Divide | Arithmetic::Remainder)
+                    && bb.contains_value(0)
+                    && divisor.is_none()
+                {
+                    return Err("division lacks a verified nonzero divisor domain".into());
+                }
+                let rhs = match divisor {
+                    Some(d) => Bounds::new(bb.lo.max(d.lo), bb.hi.min(d.hi))
+                        .ok_or("inconsistent divisor bounds")?,
+                    None => bb,
+                };
+                let path = Range::from_bounds(ab).arithmetic_with_exclusion(
                     *op,
-                    Range::from_bounds(bb),
+                    Range::from_bounds(rhs),
                     NumFamily::Integer,
+                    divisor.is_some(),
                 );
-                let rb = match (path, self.operations.get(expr)) {
+                let rb = match (path, self.operations.results.get(expr)) {
+                    (None, _) if divisor.is_some() => {
+                        return Err("cannot establish safe native divisor domain".into())
+                    }
                     (Some(r), Some(all)) => Bounds::new(r.0.max(all.lo), r.1.min(all.hi))
                         .ok_or("inconsistent path and calling bounds")?,
                     (Some(r), None) => r.bounds(),
@@ -1047,7 +1063,7 @@ impl<'a> FunctionVerifier<'a> {
                                     "machine arithmetic requires whole-number operands",
                                 )?,
                             };
-                            if ab.lo < 0 || bb.lo <= 0 {
+                            if ab.lo < 0 || bb.lo < 0 || bb.hi == 0 {
                                 return Err(
                                     "unsigned division requires nonnegative dividend and positive divisor"
                                         .into(),
@@ -1083,8 +1099,8 @@ impl<'a> FunctionVerifier<'a> {
                                         .into(),
                                 );
                             }
-                            if bb.contains_value(0) {
-                                return Err("signed Euclidean division divisor may be zero".into());
+                            if bb == Bounds::singleton(0) {
+                                return Err("signed Euclidean division divisor is zero".into());
                             }
                             if ab.lo == i128::from(i64::MIN) && bb.contains_value(-1) {
                                 return Err(
@@ -1145,6 +1161,9 @@ impl<'a> FunctionVerifier<'a> {
                         }
                         _ => unreachable!(),
                     };
+                    // Nonzero is checked when queuing the semantic operation.
+                    // Matching both symbolic operands here binds that proof to
+                    // this decoded instruction, not just its result bounds.
                     let _ = (ab, bb);
                     let id = self.arena.intern(SymExpr::Binary(op, aid, bid));
                     let rb = self.arena.require_operation(
@@ -1604,6 +1623,17 @@ impl<'a> FunctionVerifier<'a> {
                                 "native edges disagree on the destination of a joined continuation"
                                     .into(),
                             );
+                        }
+                        // Both arms and their transfers have been checked. A
+                        // contradictory edge supplies no state to the shared tail.
+                        if joins.first().is_some_and(|join| {
+                            self.arena
+                                .operations
+                                .excluded_edges
+                                .get(&(self.func.id, join.version))
+                                == Some(&Some(index))
+                        }) {
+                            continue;
                         }
                         for join in joins {
                             let value = join.incoming[index]

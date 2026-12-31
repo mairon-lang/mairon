@@ -90,6 +90,5 @@ cargo test --offline --test port security_examples
 
 * **TrueType:** Council uses `Table`'s `where` clause to verify `last_byte`, but cannot yet prove `offset + length <= 48` from a single dynamic guard. `read` splits the five aligned offsets so each length check has a fixed upper bound.
 * **Heartbeat & PDF Calculator:** Forge cannot yet infer bounds for `while i < claimed` or carry a mutable stack bundle across loop iterations, so the examples use a fixed traversal with `break` and explicit `depths` tracking.
-* **Signed Division:** Council currently requires separate `right > 0` and `right < 0` guards rather than a single `right != 0` check for signed division in `pdf-calculator`.
 
 An unavailable proof is not evidence that a particular input would fail at runtime.

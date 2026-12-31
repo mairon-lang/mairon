@@ -1437,6 +1437,39 @@ function main() -> natural {
 }
 
 #[test]
+fn signed_divisors_from_imported_generic_projections() {
+    build_multi_module(
+        "signed-projections",
+        &[
+            ("math.mai", "
+                type N=integer where itself>=-100 && itself<=100
+                bundle Box<T>{value:T}
+                either Item<T>{Some{value:T} Empty}
+                function identity<T>(x:T)->T{return x}
+                function quotient(b:Box<N>,x:N)->N {
+                    bind d to b.value
+                    if d==0 {return 0}
+                    return x / d
+                }
+                function remainder(item:Item<N>,x:N)->N {
+                    if item==Item<N>.Empty {return 0}
+                    bind d to item.value
+                    if 0!=d {return x % d}
+                    return 0
+                }
+                export function compute(t:Array<Array<N,1>,1>,x:N)->integer {
+                    bind d to identity(t[0][0])
+                    if d==0 {return 0}
+                    return (x / d)*100 + quotient(Box<N>{value:d},x)*10 + remainder(Item<N>.Some{value:d},x)
+                }"),
+            ("main.mai", "import math function main()->integer{return math.compute([[-3]],-7)}"),
+        ],
+        "main.mai",
+        "332",
+    );
+}
+
+#[test]
 fn native_arrays_cross_module_imports_and_exports() {
     build_multi_module(
         "cross-module-arrays",

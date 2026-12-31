@@ -6,7 +6,7 @@ use crate::{
         typed::{Body, Contract, End, Instruction, Term, TermKind, TypedProject},
         Type,
     },
-    council::interval::{domain, Domain, Range, ValueFacts},
+    council::interval::{domain, Domain, Exclusions, Range, ValueFacts},
     lexer::Token,
     Diagnostic,
 };
@@ -251,7 +251,7 @@ struct Word {
     offset: Option<Offset>,
     residue: Residue,
     contract: Option<usize>,
-    excluded: Option<i128>,
+    excluded: Exclusions,
 }
 
 impl Word {
@@ -262,7 +262,7 @@ impl Word {
             offset: None,
             residue: range.singleton().map_or(Residue::ANY, Residue::literal),
             contract: None,
-            excluded: None,
+            excluded: Default::default(),
         }
     }
 
@@ -276,7 +276,7 @@ impl Word {
             }),
             residue: Residue::literal(value),
             contract: None,
-            excluded: None,
+            excluded: Default::default(),
         }
     }
 
@@ -311,7 +311,7 @@ impl Word {
                 .singleton()
                 .map_or_else(|| self.residue.negate(), Residue::literal),
             contract: None,
-            excluded: None,
+            excluded: Default::default(),
         })
     }
 
@@ -344,7 +344,12 @@ impl Word {
                     .unwrap_or(i128::MIN..=i128::MAX);
                 self.range.subtract(right.range, bounds, family)?
             }
-            _ => self.range.arithmetic(op, right.range, family)?,
+            _ => self.range.arithmetic_with_exclusion(
+                op,
+                right.range,
+                family,
+                right.excluded.zero,
+            )?,
         };
         let residue = range.singleton().map_or_else(
             || {
@@ -365,7 +370,7 @@ impl Word {
             offset,
             residue,
             contract: None,
-            excluded: None,
+            excluded: Default::default(),
         })
     }
 }
@@ -603,7 +608,17 @@ struct Replay<'a, 'r> {
 }
 
 impl Replay<'_, '_> {
-    fn arithmetic(&mut self, op: Arithmetic, left: Word, right: Word) -> Option<Word> {
+    fn nonzero(&self, word: Word) -> bool {
+        !word.range.bounds().contains_value(0)
+            || word.excluded.zero
+            || word
+                .contract
+                .and_then(|id| self.domains.get(&id))
+                .is_some_and(|d| !d.permits(0))
+    }
+
+    fn arithmetic(&mut self, op: Arithmetic, left: Word, mut right: Word) -> Option<Word> {
+        right.excluded.zero = self.nonzero(right);
         let mark = self.relations.len();
         if op == Arithmetic::Subtract {
             if let Some(diff) = Difference::between(left, right) {
@@ -683,7 +698,7 @@ impl Replay<'_, '_> {
                 w.family == family
                     && self.domains.get(&ty.name.offset).is_some_and(|d| {
                         d.contains_where(w.range, |k| {
-                            w.excluded != Some(k)
+                            !w.excluded.contains(k)
                                 && w.residue.allows(k)
                                 && w.contract.is_none_or(|id| self.domains[&id].permits(k))
                         })
@@ -863,7 +878,18 @@ impl Replay<'_, '_> {
         }
         match (&left.kind, &right.kind) {
             (TermKind::Read(l), TermKind::Literal(k)) => Some(Guard::Literal(l.version, *op, *k)),
+            (TermKind::Literal(k), TermKind::Read(r)) => {
+                Some(Guard::Literal(r.version, op.swapped(), *k))
+            }
             _ => Some(Guard::Difference(Difference::between(a?, b?)?, *op)),
+        }
+    }
+
+    fn enter_loop(&mut self, condition: &Term<'_>, c: &Contract<'_>, frame: &mut Locals) {
+        if let Some(Guard::Literal(id, Comparison::Unequal, 0)) = self.guard(condition, c, frame) {
+            if let Some(word) = frame.get_mut(&id) {
+                word.excluded.insert(0);
+            }
         }
     }
 
@@ -966,7 +992,7 @@ impl Replay<'_, '_> {
                     if let Some(mut invariant) =
                         self.induction(site.offset, condition, body, carried, locals)
                     {
-                        self.guard(condition, c, &mut invariant);
+                        self.enter_loop(condition, c, &mut invariant);
                         self.block(body, c, &mut invariant, ret_range);
                     } else {
                         self.coverage.unproved_binding.get_or_insert_with(|| {
@@ -995,10 +1021,12 @@ impl Replay<'_, '_> {
                             locals.active.clone_from(&edge.active);
                             locals.excluded_tags.clone_from(&edge.excluded_tags);
                         }
-                        [Some(a), Some(b)] if self.ir.array_source => {
-                            locals.join_refinements(a, b, |w, x, y| w.range = x.range.join(y.range))
-                        }
-                        _ => {}
+                        [Some(a), Some(b)] => locals.join_refinements(a, b, |w, x, y| {
+                            if self.ir.array_source {
+                                w.range = x.range.join(y.range);
+                            }
+                            w.excluded.zero = self.nonzero(*x) && self.nonzero(*y);
+                        }),
                     }
                     for join in joins {
                         if self.ir.array_source {
@@ -1011,18 +1039,21 @@ impl Replay<'_, '_> {
                         let Some(family) = join.family else { continue };
                         let mut range: Option<Range> = None;
                         let mut known = true;
+                        let mut nonzero = true;
                         for (edge, incoming) in edges.iter().zip(join.incoming) {
                             let Some(edge) = edge else { continue };
                             match incoming.and_then(|id| edge.get(&id)) {
                                 Some(word) if word.family == family => {
+                                    nonzero &= self.nonzero(*word);
                                     range = Some(range.map_or(word.range, |r| r.join(word.range)));
                                 }
                                 _ => known = false,
                             }
                         }
                         if let Some(range) = range.filter(|range| known && range.fits_native()) {
-                            let word = Word::ranged(family, range)
+                            let mut word = Word::ranged(family, range)
                                 .with_origin(Origin::Local(join.version));
+                            word.excluded.zero = nonzero;
                             let word = Word {
                                 contract: edges
                                     .iter()
@@ -1179,8 +1210,14 @@ impl Replay<'_, '_> {
         let mut entered = [false; 2];
         for (index, arm) in arms.into_iter().enumerate() {
             let outcome = index == 0;
+            let contradictory = narrowed.is_some_and(|(_, op, k, w)| {
+                k == 0
+                    && (if outcome { op } else { op.negated() }) == Comparison::Equal
+                    && self.nonzero(w)
+            });
             if self.ir.array_source
-                && (branch.literal_arm().is_some_and(|taken| taken != index)
+                && (contradictory
+                    || branch.literal_arm().is_some_and(|taken| taken != index)
                     || matches!(guard,Some(Guard::Known(b)) if b!=outcome)
                     || narrowed
                         .is_some_and(|(_, op, k, w)| w.range.branch(op, k, outcome).is_none()))
@@ -1217,19 +1254,19 @@ impl Replay<'_, '_> {
                 }
                 let residue = range.singleton().map_or(original.residue, Residue::literal);
                 let comparison = if outcome { op } else { op.negated() };
-                let excluded = if comparison == Comparison::Unequal {
-                    Some(k)
-                } else {
-                    original.excluded
-                };
-                *locals.get_mut(&id).unwrap() = Word {
+                let mut excluded = original.excluded;
+                if comparison == Comparison::Unequal {
+                    excluded.insert(k);
+                }
+                let narrowed = Word {
                     range,
                     residue,
                     excluded,
                     ..original
                 };
+                *locals.get_mut(&id).unwrap() = narrowed;
                 if self.ir.array_source {
-                    arrays::refine_aliases(&mut locals, original.offset, range);
+                    arrays::refine_aliases(&mut locals, narrowed);
                 }
             }
             let outer = self.relations.len();
@@ -1272,6 +1309,7 @@ impl Replay<'_, '_> {
             }
             entered[index] = true;
             if self.block(arm, c, &mut locals, ret_range)
+                && !contradictory
                 && branch.literal_arm().is_none_or(|taken| taken == index)
             {
                 edges[index] = Some(locals);

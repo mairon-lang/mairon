@@ -390,9 +390,7 @@ fn refined_position(mut w: Word, locals: &Locals) -> Word {
             w.range = overlap;
         }
     }
-    if let Some(k) = base.excluded.and_then(|k| k.checked_add(shift)) {
-        w.excluded = Some(k);
-    }
+    w.excluded.extend_shifted(base.excluded, shift);
     w
 }
 
@@ -404,8 +402,8 @@ fn equal(a: Word, b: Word, locals: &Locals, edge: Option<(Guard, usize)>) -> Opt
     if let (Some(x), Some(y)) = (a.range.singleton(), b.range.singleton()) {
         return Some(x == y);
     }
-    if a.excluded.is_some() && a.excluded == b.range.singleton()
-        || b.excluded.is_some() && b.excluded == a.range.singleton()
+    if b.range.singleton().is_some_and(|k| a.excluded.contains(k))
+        || a.range.singleton().is_some_and(|k| b.excluded.contains(k))
     {
         return Some(false);
     }
@@ -1302,11 +1300,12 @@ pub(super) fn comparison(
 
 // Apply a branch constraint only to immutable aliases of the same word,
 // translating each checked constant offset independently.
-pub(super) fn refine_aliases(locals: &mut Locals, base: Option<Offset>, range: Range) {
+pub(super) fn refine_aliases(locals: &mut Locals, base: Word) {
+    let range = base.range;
     let Some(Offset {
         origin: Some(origin),
         delta,
-    }) = base
+    }) = base.offset
     else {
         return;
     };
@@ -1315,6 +1314,7 @@ pub(super) fn refine_aliases(locals: &mut Locals, base: Option<Offset>, range: R
             continue;
         };
         let shift = i128::from(alias.delta) - i128::from(delta);
+        word.excluded.extend_shifted(base.excluded, shift);
         if let (Some(lo), Some(hi)) = (range.0.checked_add(shift), range.1.checked_add(shift)) {
             let intersection = Range(word.range.0.max(lo), word.range.1.min(hi));
             if intersection.0 <= intersection.1 {

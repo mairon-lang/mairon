@@ -3,8 +3,10 @@
 //! in topological call order.
 use super::{Block, ContractSite, Exit, Expr, Function, Obligations, Result, Scalar, Table};
 use crate::{
-    check::native::{compare_strategy, Bounds, Comparison, IntRep, NumFamily, Signature},
-    council::interval::{Domain, Range, ValueFacts},
+    check::native::{
+        compare_strategy, Arithmetic, Bounds, Comparison, IntRep, NumFamily, Signature,
+    },
+    council::interval::{Domain, Exclusions, Range, ValueFacts},
 };
 use std::collections::HashMap;
 
@@ -21,7 +23,7 @@ fn widen<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Bounds>, key: K, r: Range
 }
 
 pub(super) struct VerifiedDomains {
-    pub(super) operations: HashMap<Expr, Bounds>,
+    pub(super) operations: super::VerifiedOperations,
     pub(super) param_bounds: HashMap<(usize, usize), Bounds>,
     pub(super) return_bounds: HashMap<usize, Bounds>,
     pub(super) joined_bounds: HashMap<usize, Bounds>,
@@ -29,7 +31,7 @@ pub(super) struct VerifiedDomains {
 }
 
 struct Checker<'a> {
-    operations: std::cell::RefCell<HashMap<Expr, Bounds>>,
+    operations: std::cell::RefCell<super::VerifiedOperations>,
     fuel: std::cell::Cell<usize>,
     pending: std::cell::RefCell<Option<Request>>,
     summaries: HashMap<Request, Option<Range>>,
@@ -47,7 +49,7 @@ struct Word<'a> {
     family: NumFamily,
     range: Range,
     contract: Option<&'a Domain>,
-    excluded: Option<i128>,
+    excluded: Exclusions,
 }
 
 impl Word<'_> {
@@ -56,12 +58,14 @@ impl Word<'_> {
             family,
             range,
             contract: None,
-            excluded: None,
+            excluded: Exclusions::default(),
         }
     }
 
     fn permits(self, value: i128) -> bool {
-        self.excluded != Some(value) && self.contract.is_none_or(|domain| domain.permits(value))
+        self.range.bounds().contains_value(value)
+            && !self.excluded.contains(value)
+            && self.contract.is_none_or(|domain| domain.permits(value))
     }
 }
 
@@ -309,11 +313,15 @@ impl<'a> Checker<'a> {
                 }
                 let res = a
                     .range
-                    .arithmetic(*op, b.range, a.family)
+                    .arithmetic_with_exclusion(*op, b.range, a.family, !b.permits(0))
                     .ok_or("cannot prove public arithmetic is defined across the input domain")?;
                 // Equal trees can occur in several paths. Combine their
                 // proven results only after checking each path separately.
-                widen(&mut self.operations.borrow_mut(), e.clone(), res)?;
+                let mut operations = self.operations.borrow_mut();
+                if matches!(op, Arithmetic::Divide | Arithmetic::Remainder) {
+                    widen(&mut operations.divisors, e.clone(), b.range)?;
+                }
+                widen(&mut operations.results, e.clone(), res)?;
                 Some(Word::new(a.family, res))
             }
             Expr::Call(id, _, args) => {
@@ -415,11 +423,10 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 let comparison = if taken { op } else { op.negated() };
-                let excluded = if comparison == Comparison::Unequal {
-                    Some(k)
-                } else {
-                    original.excluded
-                };
+                let mut excluded = original.excluded;
+                if comparison == Comparison::Unequal {
+                    excluded.insert(k);
+                }
                 if let Some((other, r)) = arm_locals.complement(id, range) {
                     if let Some(w) = arm_locals.get_mut(&other) {
                         w.range = r;
@@ -504,6 +511,11 @@ impl<'a> Checker<'a> {
                     );
                 }
                 self.expr(condition, &invariant, None)?;
+                if let Some((id, Comparison::Unequal, 0)) = condition.narrow() {
+                    if let Some(word) = invariant.get_mut(&id) {
+                        word.excluded.insert(0);
+                    }
+                }
                 if !self.block(body, function, ret_family, &mut invariant, inferred_return)? {
                     return Err("invalid backedge".into());
                 }
@@ -517,7 +529,28 @@ impl<'a> Checker<'a> {
                 joins,
                 next,
             } => {
-                let edges = self.branch(branch, function, ret_family, locals, inferred_return)?;
+                let mut edges =
+                    self.branch(branch, function, ret_family, locals, inferred_return)?;
+                if let (Some(join), Some((id, op, 0))) = (joins.first(), branch.narrow()) {
+                    if matches!(op, Comparison::Equal | Comparison::Unequal) {
+                        let index = usize::from(op == Comparison::Unequal);
+                        let impossible = locals.get(&id).is_some_and(|w| !w.permits(0));
+                        let excluded = impossible.then_some(index);
+                        self.operations
+                            .borrow_mut()
+                            .excluded_edges
+                            .entry((function, join.version))
+                            .and_modify(|prior| {
+                                if *prior != excluded {
+                                    *prior = None;
+                                }
+                            })
+                            .or_insert(excluded);
+                        if impossible {
+                            edges[index] = None;
+                        }
+                    }
+                }
                 if let Some(taken) = branch.terminating_literal_arm(joins, next) {
                     if edges[taken].is_some() {
                         return Err("unjustified unreachable numerical continuation".into());
@@ -533,7 +566,9 @@ impl<'a> Checker<'a> {
                         return Err("cannot establish domains for the public continuation".into())
                     }
                     [Some(edge), None] | [None, Some(edge)] => locals.retain_refinements(edge),
-                    _ => {}
+                    [Some(a), Some(b)] => locals.join_refinements(a, b, |w, x, y| {
+                        w.excluded.zero = !x.permits(0) && !y.permits(0);
+                    }),
                 }
                 for join in joins {
                     let Some(family) = self.binding_types[&join.version].family() else {
@@ -541,6 +576,7 @@ impl<'a> Checker<'a> {
                     };
                     let site = ContractSite::Binding(join.version);
                     let mut joined: Option<Range> = None;
+                    let mut nonzero = true;
                     for (edge, incoming) in edges.iter().zip(join.incoming) {
                         let Some(edge) = edge else { continue };
                         let word = incoming
@@ -548,6 +584,7 @@ impl<'a> Checker<'a> {
                             .copied()
                             .ok_or("missing independent public join bounds")?;
                         self.require(function, site, Some(word))?;
+                        nonzero &= !word.permits(0);
                         joined = Some(joined.map_or(word.range, |range| range.join(word.range)));
                     }
                     let range = joined
@@ -558,6 +595,7 @@ impl<'a> Checker<'a> {
                         join.version,
                         None,
                         Word {
+                            excluded: Exclusions::with_zero(nonzero),
                             contract: self
                                 .obligations
                                 .get(&(function, site))

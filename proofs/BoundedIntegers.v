@@ -368,6 +368,55 @@ Proof.
   - apply Z.ltb_ge in Hr. split; [exact Hqr | lia].
 Qed.
 
+Definition negative_part (b : bounds) := mk_bounds (lo b) (Z.min (-1) (hi b)).
+Definition positive_part (b : bounds) := mk_bounds (Z.max 1 (lo b)) (hi b).
+Definition hull (a b : bounds) := mk_bounds (Z.min (lo a) (lo b)) (Z.max (hi a) (hi b)).
+
+Theorem nonzero_partition : forall b y,
+  (in_bounds b y /\ y <> 0) <->
+  (in_bounds (negative_part b) y \/ in_bounds (positive_part b) y).
+Proof. intros; unfold in_bounds, negative_part, positive_part; simpl; lia. Qed.
+
+Theorem empty_part_has_no_member : forall b y,
+  ~ valid_bounds b -> ~ in_bounds b y.
+Proof. unfold valid_bounds, in_bounds; intros; lia. Qed.
+
+Theorem exclusion_survives_join : forall a b k x,
+  (in_bounds a x /\ x <> k) \/ (in_bounds b x /\ x <> k) ->
+  in_bounds (hull a b) x /\ x <> k.
+Proof. unfold in_bounds, hull; simpl; intros; lia. Qed.
+
+Theorem shifted_exclusion : forall x k delta : Z,
+  x <> k -> x + delta <> k + delta.
+Proof. intros; lia. Qed.
+
+Theorem nonzero_guard_continuation : forall b x (zero_arm other_arm : Z -> Prop),
+  in_bounds (negative_part b) x \/ in_bounds (positive_part b) x ->
+  (x = 0 /\ zero_arm x) \/ (x <> 0 /\ other_arm x) ->
+  other_arm x.
+Proof.
+  intros b x zero_arm other_arm part edge.
+  apply (proj2 (nonzero_partition b x)) in part. tauto.
+Qed.
+
+(* The per-sign bound proofs are separate from physical IDIV safety. *)
+Theorem partitioned_euclidean_bounds : forall a b nq nr pq pr x y,
+  (forall u v, in_bounds a u -> in_bounds (negative_part b) v ->
+    in_bounds nq (euclid_div u v) /\ in_bounds nr (euclid_rem u v)) ->
+  (forall u v, in_bounds a u -> in_bounds (positive_part b) v ->
+    in_bounds pq (euclid_div u v) /\ in_bounds pr (euclid_rem u v)) ->
+  in_bounds a x -> in_bounds b y -> y <> 0 ->
+  in_bounds (hull nq pq) (euclid_div x y) /\
+  in_bounds (hull nr pr) (euclid_rem x y) /\
+  x = y * euclid_div x y + euclid_rem x y /\ 0 <= euclid_rem x y < Z.abs y.
+Proof.
+  intros a b nq nr pq pr x y neg pos ax bin nz.
+  pose proof (euclid_div_rem_spec x y nz) as spec.
+  destruct (proj1 (nonzero_partition b y) (conj bin nz)) as [n|p].
+  - specialize (neg x y ax n). unfold in_bounds, hull in *; simpl in *; lia.
+  - specialize (pos x y ax p). unfold in_bounds, hull in *; simpl in *; lia.
+Qed.
+
 Theorem euclid_unique : forall a b q r,
   b <> 0 ->
   a = b * q + r ->

@@ -573,7 +573,7 @@ impl Replay<'_, '_> {
                 }
             }
         }
-        self.guard(condition, c, &mut frame);
+        self.enter_loop(condition, c, &mut frame);
         let continues = self.block(body, c, &mut frame, ret);
         for u in carried {
             if let Some(roots) = cycle.arrays.get(&u.binding) {

@@ -91,12 +91,22 @@ impl EntryResult {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct VerifiedOperations {
+    pub(crate) results: HashMap<Expr, Bounds>,
+    // Hulls of independently checked divisor domains, always minus zero.
+    pub(super) divisors: HashMap<Expr, Bounds>,
+    // Indexed by function and first joined version. Only contradictions
+    // established in every calling context can exclude a predecessor.
+    pub(super) excluded_edges: HashMap<(usize, usize), Option<usize>>,
+}
+
 /// Independently validated public semantic program decoded from untrusted bytes.
 /// Restricted construction: only `replay_program` may issue this value after
 /// canonical decoding, type/visibility/call-bound checks, universal domain
 /// range checks and mandatory entry contracts succeed.
 pub(crate) struct VerifiedPublicProgram {
-    pub(crate) operations: std::sync::Arc<HashMap<Expr, Bounds>>,
+    pub(crate) operations: std::sync::Arc<VerifiedOperations>,
     entry: usize,
     functions: Vec<Function>,
     bounds: HashMap<usize, (usize, usize)>,
@@ -151,7 +161,7 @@ impl VerifiedPublicProgram {
 
 /// Council's admission of the exact immutable public program used by Shaper.
 pub(crate) struct AdmittedProgram<'a> {
-    pub(crate) operations: std::sync::Arc<HashMap<Expr, Bounds>>,
+    pub(crate) operations: std::sync::Arc<VerifiedOperations>,
     program: &'a Program,
     subject: Vec<u8>,
     param_bounds: HashMap<(usize, usize), Bounds>,
