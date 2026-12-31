@@ -7,6 +7,8 @@ use crate::council::interval::{LoopDomain, Progress};
 
 #[derive(Default)]
 pub(crate) struct Cycle {
+    // Driver output and stable binding at an exact ordinary crossing.
+    pub exhaustion: Option<(usize, usize)>,
     pub edges: Vec<Carry>,
     pub empty: bool,
     pub guaranteed_entry: bool,
@@ -26,6 +28,8 @@ pub(crate) struct Roots {
 pub(crate) struct Region {
     pub forward: bool,
     pub positions: Range,
+    pub site: usize,
+    pub(super) stop: Word,
     pub values: Range,
     pub driver: usize,
     pub offset: i128,
@@ -133,18 +137,54 @@ impl Shift {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Index {
+    Affine(Option<usize>, i128),
+    Stable(Offset),
+    Version(usize),
+}
+
+type Store = (Index, Shift);
+
 #[derive(Default)]
-struct Transition {
+struct Transition<'a> {
+    // The bounded pass substitutes the active interval for the driver.
+    // Keep symbolic coordinates separate so equal hulls never imply equality.
+    symbolic: Option<&'a Transition<'a>>,
+    writes: HashMap<usize, Store>,
     changing: HashSet<usize>,
     thresholds: HashMap<usize, i128>,
     values: HashMap<usize, Shift>,
     sides: Vec<(bool, HashMap<usize, usize>)>,
     returns: bool,
     // A unique unconditional store may describe a swept interval.
-    stores: HashMap<usize, Option<(Shift, Range)>>,
+    stores: HashMap<usize, Option<Store>>,
 }
 
-impl Transition {
+impl Transition<'_> {
+    fn coordinate(
+        &self,
+        e: &Term<'_>,
+        replay: &mut Replay<'_, '_>,
+        locals: &Locals,
+    ) -> Option<Index> {
+        let symbolic = self.symbolic.unwrap_or(self);
+        if let Some(Shift(base, r)) = symbolic.expr(e, replay, locals) {
+            if let Some(offset) = r.singleton() {
+                return Some(Index::Affine(base, offset));
+            }
+        }
+        let TermKind::Read(x) = &e.kind else {
+            return None;
+        };
+        if !self.changing.contains(&x.version) {
+            if let Some(offset) = locals.get(&x.version).and_then(|w| w.offset) {
+                return Some(Index::Stable(offset));
+            }
+        }
+        Some(Index::Version(x.version))
+    }
+
     fn expr(&self, e: &Term<'_>, replay: &mut Replay<'_, '_>, locals: &Locals) -> Option<Shift> {
         replay.spend(1)?;
         let constant = |n| Some(Shift(None, Range::literal(n)));
@@ -156,11 +196,41 @@ impl Transition {
                 };
                 constant(i128::try_from(s.count).ok()?)
             }
-            TermKind::Read(x) => self
-                .values
-                .get(&x.version)
-                .copied()
-                .or_else(|| Some(Shift(None, locals.get(&x.version)?.range))),
+            TermKind::Read(x) => self.values.get(&x.version).copied().or_else(|| {
+                Some(Shift(
+                    None,
+                    locals.restrict_field(*locals.get(&x.version)?)?.range,
+                ))
+            }),
+            TermKind::Select(s)
+                if s.tail.is_empty()
+                    && s.length.is_none()
+                    && self.writes.contains_key(&s.owner.version) =>
+            {
+                let &(index, stored) = self.writes.get(&s.owner.version)?;
+                if self.coordinate(&s.index, replay, locals) == Some(index) {
+                    return Some(stored);
+                }
+                let Type::Num(_, Some(r)) = e.ty else {
+                    return None;
+                };
+                Some(Shift(None, replay.domains.get(&r.name.offset)?.range))
+            }
+            TermKind::Call { target, .. } if matches!(e.ty, Type::Num(_, None)) => {
+                let callee = &replay.ir.functions[*target].contract;
+                replay.spend(callee.parameters.len())?;
+                let id = callee.name.offset;
+                // Contextual summaries require a checked argument row.
+                if !replay.established_returns.contains(&id)
+                    || callee
+                        .parameters
+                        .iter()
+                        .any(|(p, _)| matches!(p.ty, Type::Num(_, None)))
+                {
+                    return None;
+                }
+                Some(Shift(None, *replay.inferred_returns.get(&id)?))
+            }
             TermKind::Select(s)
                 if !self.changing.contains(&s.owner.version)
                     && replay.collections.literal_range(s.owner.version).is_some() =>
@@ -224,24 +294,7 @@ impl Transition {
         for stmt in &b.statements {
             let (id, e) = match stmt {
                 Instruction::Bind(d, e) => (d.name.offset, e),
-                Instruction::Set(x, e) => {
-                    if matches!(x.declaration.ty, Type::Array(_)) {
-                        let store = match &e.kind {
-                            TermKind::Update(w) if outer && w.position.tail.is_empty() => {
-                                self.expr(&w.position.index, replay, locals).zip(
-                                    self.expr(&w.value, replay, locals)
-                                        .and_then(|Shift(base, r)| base.is_none().then_some(r)),
-                                )
-                            }
-                            _ => None,
-                        };
-                        self.stores
-                            .entry(x.declaration.name.offset)
-                            .and_modify(|s| *s = None)
-                            .or_insert(store);
-                    }
-                    (x.site.offset, e)
-                }
+                Instruction::Set(x, e) => (x.site.offset, e),
                 Instruction::Branch { branch, joins, .. } => {
                     if let End::When { condition, .. } = branch.as_ref() {
                         if let TermKind::Compare(op, l, r) = &condition.kind {
@@ -298,6 +351,26 @@ impl Transition {
                 }
                 Instruction::Close { .. } => return None,
             };
+            let write = match &e.kind {
+                TermKind::Update(w) if w.position.tail.is_empty() => self
+                    .coordinate(&w.position.index, replay, locals)
+                    .zip(self.expr(&w.value, replay, locals)),
+                TermKind::Read(x) => self.writes.get(&x.version).copied(),
+                _ => None,
+            };
+            if let Instruction::Set(x, _) = stmt {
+                if matches!(x.declaration.ty, Type::Array(_)) {
+                    let sweep = write.filter(|_| outer && matches!(e.kind, TermKind::Update(_)));
+                    self.stores
+                        .entry(x.declaration.name.offset)
+                        .and_modify(|s| *s = None)
+                        .or_insert(sweep);
+                }
+            }
+            if let Some(write) = write {
+                replay.spend(1)?;
+                self.writes.insert(id, write);
+            }
             if let Some(v) = self.expr(e, replay, locals) {
                 self.values.insert(id, v);
             }
@@ -354,6 +427,7 @@ impl Replay<'_, '_> {
         c: &Contract<'_>,
         locals: &mut Locals,
         ret: &mut Option<Range>,
+        reason: &mut &'static str,
     ) -> Option<()> {
         let Instruction::Loop {
             site,
@@ -368,6 +442,7 @@ impl Replay<'_, '_> {
         let mut t = Transition::default();
         // Reserve the carried map, header and successor facts, and edge
         // validation before constructing any candidate for this visit.
+        self.spend(locals.fields.len())?;
         self.spend(carried.len().checked_mul(4)?.checked_add(1)?)?;
         cycle.edges.clone_from(carried);
         for u in carried {
@@ -379,6 +454,7 @@ impl Replay<'_, '_> {
         }
         let mut frame = locals.clone();
         let mut sweep = None;
+        let mut crossing = None;
         let domains = match &condition.kind {
             TermKind::Bool(true) => {
                 cycle.guaranteed_entry = true;
@@ -411,24 +487,60 @@ impl Replay<'_, '_> {
                 product
             }
             TermKind::Compare(op, l, r) => {
-                if ![l, r].iter().all(|e| {
-                    matches!(
-                        e.kind,
-                        TermKind::Read(_) | TermKind::Length(..) | TermKind::Literal(_)
-                    )
-                }) {
-                    return None;
-                }
-                let Shift(x, a) = t.expr(l, self, locals)?;
-                let Shift(y, b) = t.expr(r, self, locals)?;
-                let (driver, op, limit) = match (x, y) {
-                    (Some(id), None) if a.singleton() == Some(0) => (id, *op, b),
-                    (None, Some(id)) if b.singleton() == Some(0) => (id, op.swapped(), a),
+                use crate::check::typed::records::{Operation, Step};
+                let mut operand = |e: &Term<'_>| {
+                    let stable = |arg: &Term<'_>| match &arg.kind {
+                        TermKind::Read(x) => !t.changing.contains(&x.version),
+                        TermKind::Length(..) | TermKind::Literal(_) => true,
+                        _ => false,
+                    };
+                    match &e.kind {
+                        TermKind::Read(_) | TermKind::Length(..) | TermKind::Literal(_) => {
+                            return t.expr(e, self, locals)
+                        }
+                        TermKind::Record(path) => {
+                            let Operation::Path {
+                                owner,
+                                steps,
+                                value: None,
+                            } = path.as_ref()
+                            else {
+                                return None;
+                            };
+                            self.spend(steps.len())?;
+                            if t.changing.contains(&owner.version)
+                                || !steps.iter().all(|s| matches!(s, Step::Field(..)))
+                            {
+                                return None;
+                            }
+                        }
+                        TermKind::Call { arguments, .. } => {
+                            self.spend(arguments.len())?;
+                            if !arguments.iter().all(stable) {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                    Some(Shift(None, self.term(e, c, locals)?.range))
+                };
+                let Shift(x, a) = operand(l)?;
+                let Shift(y, b) = operand(r)?;
+                let (driver, op, limit, bound) = match (x, y) {
+                    (Some(id), None) if a.singleton() == Some(0) => (id, *op, b, r),
+                    (None, Some(id)) if b.singleton() == Some(0) => (id, op.swapped(), a, l),
                     _ => return None,
                 };
                 let initial = locals.get(&driver)?.range;
-                let end = limit.singleton()?;
-                cycle.guaranteed_entry = initial.branch(op, end, false).is_none();
+                let (end, nearest) = match op {
+                    Comparison::Less => (limit.1, limit.0),
+                    Comparison::Greater => (limit.0, limit.1),
+                    _ => {
+                        let k = limit.singleton()?;
+                        (k, k)
+                    }
+                };
+                cycle.guaranteed_entry = initial.branch(op, nearest, false).is_none();
                 if initial.branch(op, end, true).is_none() {
                     self.guard(condition, c, &mut frame);
                     for u in carried {
@@ -450,10 +562,12 @@ impl Replay<'_, '_> {
                 }
                 t.visit(body, self, locals, true)?;
                 self.spend(carried.len().checked_mul(t.sides.len().checked_add(1)?)?)?;
+                *reason = "consistent counter progress on every continuing loop edge";
                 let counter = *carried.iter().find(|u| u.input == driver)?;
                 let step = t.delta(counter, true)?.singleton()?;
                 let progress = Progress::verify(initial, op, limit, step)?;
                 let mut changes = Vec::new();
+                *reason = "a bounded accumulator change from the current array versions on every loop edge";
                 let mut bounded = None;
                 for &u in carried {
                     if locals.get(&u.input).is_none() {
@@ -467,7 +581,10 @@ impl Replay<'_, '_> {
                         // Once progress is proved, substitute the active driver
                         // interval for affine increments of other coordinates.
                         if bounded.is_none() {
-                            let mut image = Transition::default();
+                            let mut image = Transition {
+                                symbolic: Some(&t),
+                                ..Default::default()
+                            };
                             self.spend(carried.len().checked_mul(t.sides.len().checked_add(1)?)?)?;
                             let (header, _) = progress.bounds(
                                 initial,
@@ -497,13 +614,30 @@ impl Replay<'_, '_> {
                 let breaks = t.sides.iter().any(|s| s.0);
                 cycle.breaks = breaks;
                 cycle.early = t.returns;
-                if t.sides.is_empty() && step.unsigned_abs() == 1 {
-                    if let (Some(start), Some(stop)) =
-                        (initial.singleton(), progress.driver.singleton())
-                    {
-                        sweep = Some((driver, counter.output, start, stop, step));
+                if !breaks && step.unsigned_abs() == 1 {
+                    let mut stop = Word::ranged(locals.get(&driver)?.family, progress.driver)
+                        .with_origin(Origin::Header(site.offset, driver));
+                    // A unit step cannot skip the limit. An initially false
+                    // guard gives equality only if entry was not already past it.
+                    if (step > 0 && initial.1 <= limit.0) || (step < 0 && initial.0 >= limit.1) {
+                        if let TermKind::Read(x) = &bound.kind {
+                            let limit_word = locals.restrict_field(*locals.get(&x.version)?)?;
+                            if stop.family != limit_word.family {
+                                return None;
+                            }
+                            stop = limit_word;
+                            cycle.exhaustion = Some((counter.output, x.declaration.name.offset));
+                            crossing = Some((counter.output, x.version));
+                        }
+                    }
+                    if t.sides.is_empty() {
+                        if let Some(start) = initial.singleton() {
+                            let active = initial.join(progress.driver).branch(op, end, true)?;
+                            sweep = Some((driver, counter.output, start, stop, step, active));
+                        }
                     }
                 }
+                *reason = "representable counter and accumulator bounds including overshoot";
                 Proof::envelopes(driver, op, limit, step, changes, breaks, |id| {
                     locals.get(&id).map(|w| (w.range, w.family))
                 })?
@@ -518,7 +652,9 @@ impl Replay<'_, '_> {
             frame.header(u.input, current, site.offset, w.range, d);
             locals.define(
                 u.output,
-                None,
+                crossing
+                    .filter(|(output, _)| *output == u.output)
+                    .map(|(_, version)| version),
                 Word::ranged(w.family, Range::from_bounds(d.exit))
                     .with_origin(Origin::Header(site.offset, u.input)),
             );
@@ -537,25 +673,36 @@ impl Replay<'_, '_> {
             if let Some(&before) = self.collections.roots.get(&u.input) {
                 let head = self.collections.fresh_root()?;
                 let exit = self.collections.fresh_root()?;
-                let region = sweep.and_then(|(driver, output, start, stop, step)| {
-                    let (Shift(base, offset), value) = (*t.stores.get(&u.binding)?)?;
+                self.spend(1)?;
+                let region = sweep.and_then(|(driver, output, start, stop, step, active)| {
+                    let (Index::Affine(base, offset), value) = (*t.stores.get(&u.binding)?)? else {
+                        return None;
+                    };
                     if base != Some(driver) {
                         return None;
                     }
-                    let lo = start
-                        .min(stop)
-                        .checked_add(i128::from(step < 0))?
-                        .checked_add(offset.singleton()?)?;
-                    let hi = start
-                        .max(stop)
-                        .checked_sub(i128::from(step > 0))?
-                        .checked_add(offset.singleton()?)?;
+                    let value = match value {
+                        Shift(None, r) => r,
+                        Shift(Some(id), r) if id == driver => {
+                            Range(active.0.checked_add(r.0)?, active.1.checked_add(r.1)?)
+                        }
+                        _ => return None,
+                    };
+                    // Only the final frontier varies. The starting edge
+                    // never moves, including on an empty traversal.
+                    let (lo, hi) = if step > 0 {
+                        (start, stop.range.1.checked_sub(1)?)
+                    } else {
+                        (stop.range.0.checked_add(1)?, start)
+                    };
                     Some(Region {
                         forward: step > 0,
-                        positions: Range(lo, hi),
+                        site: site.offset,
+                        stop,
+                        positions: Range(lo.checked_add(offset)?, hi.checked_add(offset)?),
                         values: value,
                         driver: output,
-                        offset: offset.singleton()?,
+                        offset,
                     })
                 });
                 cycle.arrays.insert(

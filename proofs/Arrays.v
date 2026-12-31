@@ -332,7 +332,40 @@ Proof.
   destruct (every_prefix _ _ _ _ run) as [_ [L [F _]]].
   apply (proj1 (symbolic A P xs _ xs j (complete A P xs F))). now rewrite L.
 Qed.
+(* At normal exhaustion the unit-step frontier is the validated count.
+   A break only gives the prefix up to the current frontier. *)
+Theorem bounded_prefix : forall n count i xs,
+  visits n 0 i xs -> i <= count <= Z.of_nat (length snapshot) ->
+  swept 0 i xs /\
+  (i < count -> 0 <= i < Z.of_nat (length snapshot) /\ i + 1 <= count) /\
+  (~ i < count -> swept 0 count xs).
+Proof.
+  intros n count i xs run cap.
+  destruct (every_prefix _ _ _ _ run) as [B S].
+  split; [exact S|]. split; [lia|].
+  intros done. replace count with i by lia. exact S.
+Qed.
 End Traversal.
+
+(* Visit bounds include the empty run. Negating the coordinates gives
+   the descending rule. The crossing can overshoot by at most step - 1. *)
+Lemma bounded_crossing : forall start low limit high step visits : Z,
+  low <= limit <= high -> 0 < step -> 0 <= visits ->
+  limit <= start + visits * step ->
+  (visits = 0 \/ start + (visits - 1) * step < limit) ->
+  Z.max low start <= start + visits * step <= Z.max start (high + step - 1) /\
+  (visits = 0 <-> limit <= start) /\
+  (step = 1 -> start <= limit -> start + visits * step = limit).
+Proof.
+  intros. pose proof (Z.le_max_l start (high + step - 1)).
+  pose proof (Z.le_max_r start (high + step - 1)).
+  destruct H3; repeat split; intros; try apply Z.max_lub; nia.
+Qed.
+
+Lemma joined_change : forall before after a b c d : Z,
+  (a <= after - before <= b \/ c <= after - before <= d) ->
+  before + Z.min a c <= after <= before + Z.max b d.
+Proof. intros. lia. Qed.
 
 Section Nested.
 Variable A : Type.

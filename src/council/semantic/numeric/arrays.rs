@@ -15,7 +15,7 @@ enum Component {
 enum Node {
     Region {
         before: usize,
-        region: Region,
+        region: std::rc::Rc<Region>,
         header: Option<usize>,
     },
     Store {
@@ -260,6 +260,7 @@ impl Collections {
         site: usize,
         region: Region,
     ) {
+        let region = std::rc::Rc::new(region);
         for (id, header) in [(head, Some(site)), (exit, None)] {
             let mut leaves = Leaves::default();
             self.include(&mut leaves, before, None);
@@ -269,7 +270,7 @@ impl Collections {
                 id,
                 Node::Region {
                     before,
-                    region,
+                    region: region.clone(),
                     header,
                 },
             );
@@ -1129,14 +1130,37 @@ impl Replay<'_, '_> {
             let word = match self.collections.nodes.get(&id) {
                 Some(&Node::Region {
                     before,
-                    region,
+                    ref region,
                     header,
                 }) => {
                     let positions = region.positions;
                     // At the header only positions strictly behind the next
                     // write have been visited. Unknown order needs both roots.
                     let processed = match header {
-                        None => Some(true),
+                        None => {
+                            let stop = refined_position(region.stop, locals);
+                            let delta = i.offset.zip(stop.offset).and_then(|(a, b)| {
+                                (a.origin == b.origin)
+                                    .then(|| i128::from(a.delta) - i128::from(b.delta))
+                            });
+                            let lo = i.range.0.checked_sub(stop.range.1);
+                            let hi = i.range.1.checked_sub(stop.range.0);
+                            match (delta.or(lo), delta.or(hi)) {
+                                (Some(a), Some(b))
+                                    if region.forward && b < region.offset
+                                        || !region.forward && a > region.offset =>
+                                {
+                                    Some(true)
+                                }
+                                (Some(a), Some(b))
+                                    if region.forward && a >= region.offset
+                                        || !region.forward && b <= region.offset =>
+                                {
+                                    Some(false)
+                                }
+                                _ => None,
+                            }
+                        }
                         Some(site) => i.offset.and_then(|p| {
                             (p.origin == Some(Origin::Header(site, region.driver))).then(|| {
                                 let delta = i128::from(p.delta);
@@ -1290,6 +1314,9 @@ pub(super) fn comparison(
         }
     }
     let offset = word.offset?;
+    if matches!(offset.origin, Some(Origin::Field(..))) {
+        return Some(Guard::Field(offset, word.range, op, k));
+    }
     let Origin::Local(id) = offset.origin? else {
         return None;
     };

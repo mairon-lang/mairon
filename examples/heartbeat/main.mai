@@ -11,8 +11,7 @@ function respond(payload: Array<Byte, 4>, claimed: Claim) -> Response {
 
     start reply: Array<Byte, 4> at [0, 0, 0, 0]
     start i at 0
-    while i < payload.length {
-        if i == claimed { break }
+    while i < claimed {
         set reply[i] to payload[i]
         set i to i + 1
     }

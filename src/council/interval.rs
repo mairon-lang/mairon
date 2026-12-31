@@ -274,7 +274,13 @@ impl Progress {
                 _ => return None,
             };
             if steps.0 == 0 {
-                initial.join(last)
+                // An initially false guard preserves its input. Even when
+                // the limit straddles the start, no run moves backwards.
+                if step > 0 {
+                    Range(initial.0, initial.1.max(last.1))
+                } else {
+                    Range(initial.0.min(last.0), initial.1)
+                }
             } else {
                 last
             }

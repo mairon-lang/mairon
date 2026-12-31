@@ -263,6 +263,7 @@ fn verify<'a>(
         projections: (typed.array_source && numeric.require_complete().is_ok()).then_some(&numeric),
         loops: &numeric.loops,
         cycles: &numeric.cycles,
+        cycle_failures: &numeric.cycle_failures,
     };
     let mut order: Vec<_> = typed.functions.iter().collect();
     order.sort_unstable_by_key(|f| std::cmp::Reverse(typed.bounds[&f.contract.name.offset].0));
@@ -1386,6 +1387,7 @@ fn domain_formula(
 }
 
 struct Checker<'a, 'r> {
+    cycle_failures: &'r HashMap<usize, &'static str>,
     cycles: &'r HashMap<usize, crate::council::semantic::numeric::Cycle>,
     fork_bytes: std::cell::Cell<usize>,
     summaries: &'r HashMap<usize, crate::council::semantic::numeric::Returns>,
@@ -1577,8 +1579,13 @@ impl<'a> Checker<'a, '_> {
                     if self.typed.array_source {
                         self.charge_frame(&state, *site)?;
                         let Some(summary) = cycle else {
-                            return Err(site.property("F1105","bounds","cannot establish inductive bounds on every loop edge")
-                                .evidence(serde_json::json!({"abstraction":"loop-invariant","obligation":"consecution"})));
+                            let reason = self
+                                .cycle_failures
+                                .get(&site.offset)
+                                .copied()
+                                .unwrap_or("loop invariant");
+                            return Err(site.property("F1105","bounds",format!("cannot establish {reason}"))
+                                .evidence(serde_json::json!({"abstraction":"loop-invariant","obligation":"consecution","component":reason})));
                         };
                         if summary.empty {
                             let Value::Bool(guard) = self.eval(function, condition, &mut state)?
@@ -1738,6 +1745,17 @@ impl<'a> Checker<'a, '_> {
                                 ));
                             }
                         }
+                    }
+                    if let Some((output, binding)) = cycle.and_then(|c| c.exhaustion) {
+                        let (_, limit) = state
+                            .locals
+                            .get(&binding)
+                            .ok_or_else(|| site.error("missing stable loop limit"))?
+                            .value
+                            .number(*site)?;
+                        state
+                            .facts
+                            .assume(format!("(= exit{}_{} {limit})", site.offset, output));
                     }
                     let Value::Bool(guard) = self.eval(function, condition, &mut iteration)? else {
                         return Err(site.error("invalid loop guard"));
@@ -2277,16 +2295,14 @@ help: return a value satisfying the declared result type '{result}'"
                         solver::smt_int(region.values.0),
                         solver::smt_int(region.values.1),
                     );
-                    let visited = if let Some(site) = header {
-                        let op = if region.forward { "<" } else { ">" };
-                        format!(
-                            "({op} {i} (+ body{site}_{} {}))",
-                            region.driver,
-                            solver::smt_int(region.offset)
-                        )
-                    } else {
-                        "true".into()
-                    };
+                    let op = if region.forward { "<" } else { ">" };
+                    let tag = if header.is_some() { "body" } else { "exit" };
+                    let visited = format!(
+                        "({op} {i} (+ {tag}{}_{} {}))",
+                        region.site,
+                        region.driver,
+                        solver::smt_int(region.offset)
+                    );
                     state.facts.assume(format!("(ite (and {visited} (<= {lo} {i}) (<= {i} {hi})) (and (<= {a} {v}) (<= {v} {b})) (= {v} (select arr{before} {i})))"));
                 }
                 Ok(result)

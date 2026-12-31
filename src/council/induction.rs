@@ -305,16 +305,16 @@ pub(crate) struct Update {
     pub edge: Carry,
     pub pieces: Vec<Piece>,
 }
-pub(crate) struct Proof<'a> {
+pub(crate) struct Proof<L> {
     pub driver: usize,
-    pub limit: &'a Expr,
+    pub limit: L,
     pub op: Comparison,
     pub step: i128,
     pub updates: Vec<Update>,
     breaks: Vec<Range>,
     returns: Vec<(Range, Linear)>,
 }
-impl<'a> Proof<'a> {
+impl Proof<Range> {
     // A bounded translation has two extremal pieces over the entire driver
     // domain. Unlike disjoint partitions these are only for envelope proofs,
     // never for computing an exact displacement.
@@ -327,12 +327,11 @@ impl<'a> Proof<'a> {
         early: bool,
         lookup: impl Fn(usize) -> Option<(Range, NumFamily)>,
     ) -> Option<Vec<(Carry, LoopDomain)>> {
-        let bound = Expr::Constant(limit.singleton()?);
         let proof = Proof {
             driver,
             op,
             step,
-            limit: &bound,
+            limit,
             updates: changes
                 .into_iter()
                 .map(|(edge, range)| Update {
@@ -350,11 +349,12 @@ impl<'a> Proof<'a> {
             returns: vec![],
         };
         let (initial, family) = lookup(driver)?;
-        let (_, active, _) = proof.active(initial, limit, family)?;
+        let (_, active, _) = proof.active(initial, proof.limit, family)?;
         let claims = crate::check::discovery::changes(&proof, active)?;
-        proof.domains(initial, limit, &claims, lookup)
+        proof.domains(initial, proof.limit, &claims, lookup)
     }
-
+}
+impl<'a> Proof<&'a Expr> {
     pub fn establish(
         guard: &'a Expr,
         body: &Block,
@@ -504,7 +504,8 @@ impl<'a> Proof<'a> {
         }
         Some((first, result))
     }
-
+}
+impl<L> Proof<L> {
     pub fn active(
         &self,
         initial: Range,
@@ -981,7 +982,7 @@ mod tests {
             breaks: vec![],
             returns: vec![],
         };
-        let check = |proof: &Proof<'_>, claims: &[Bounds]| {
+        let check = |proof: &Proof<&Expr>, claims: &[Bounds]| {
             proof.domains(Range::literal(0), Range::literal(9), claims, |id| {
                 Some((
                     Range::literal(0),

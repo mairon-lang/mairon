@@ -61,6 +61,8 @@ pub(crate) struct Coverage {
     #[serde(skip)]
     pub(crate) cycles: HashMap<usize, Cycle>,
     #[serde(skip)]
+    pub(crate) cycle_failures: HashMap<usize, &'static str>,
+    #[serde(skip)]
     pub(crate) inputs: Inputs,
     #[serde(skip)]
     pub(crate) summaries: HashMap<usize, Returns>,
@@ -155,11 +157,23 @@ impl Coverage {
 
 #[derive(Clone, Default)]
 struct Locals {
+    fields: HashMap<Offset, Range>,
     active: HashMap<usize, usize>,
     excluded_tags: HashMap<usize, HashSet<usize>>,
     words: ValueFacts<Word>,
     comparisons: HashMap<(Origin, Origin, i64), bool>,
     bounds: identities::Bounds,
+}
+impl Locals {
+    fn restrict_field(&self, mut word: Word) -> Option<Word> {
+        if let Some(r) = word.offset.and_then(|key| self.fields.get(&key)) {
+            word.range = Range(word.range.0.max(r.0), word.range.1.min(r.1));
+            if word.range.0 > word.range.1 {
+                return None;
+            }
+        }
+        Some(word)
+    }
 }
 impl std::ops::Deref for Locals {
     type Target = ValueFacts<Word>;
@@ -187,6 +201,7 @@ impl Difference {
 #[derive(Clone, Copy)]
 enum Guard {
     Known(bool),
+    Field(Offset, Range, Comparison, i128),
     Literal(usize, Comparison, i128),
     Difference(Difference, Comparison),
 }
@@ -725,7 +740,9 @@ impl Replay<'_, '_> {
     }
 
     fn term(&mut self, term: &Term<'_>, c: &Contract<'_>, locals: &Locals) -> Option<Word> {
-        let result = self.term_inner(term, c, locals);
+        let result = self
+            .term_inner(term, c, locals)
+            .and_then(|w| locals.restrict_field(w));
         if let Some(word) = result {
             join_bounds(&mut self.coverage.expr_bounds, term.site.offset, word.range);
         }
@@ -901,9 +918,14 @@ impl Replay<'_, '_> {
         }
         if self.ir.array_source {
             let (x, y) = (a?, b?);
-            for (lhs, rhs, operation) in [(x, y, *op), (y, x, op.swapped())] {
+            for (term, lhs, rhs, operation) in [(left, x, y, *op), (right, y, x, op.swapped())] {
                 if let Some(k) = rhs.range.singleton() {
                     if let Some(g) = arrays::comparison(locals, lhs, operation, k) {
+                        // A bound local also carries exclusions (notably a nonzero
+                        // divisor), which an interval on its field cannot express.
+                        if let (Guard::Field(..), TermKind::Read(local)) = (g, &term.kind) {
+                            return Some(Guard::Literal(local.version, operation, k));
+                        }
                         return Some(g);
                     }
                     if let (TermKind::Read(local), Some(k)) = (&left.kind, y.range.singleton()) {
@@ -1016,10 +1038,15 @@ impl Replay<'_, '_> {
                     carried,
                 } => {
                     if self.ir.array_source {
-                        if self.cycle(statement, c, locals, ret_range).is_none() {
+                        let mut reason = "a stable finite loop limit and a single carried counter";
+                        if self
+                            .cycle(statement, c, locals, ret_range, &mut reason)
+                            .is_none()
+                        {
+                            self.coverage.cycle_failures.insert(site.offset, reason);
                             self.note(c, *site, "loop induction", false);
                             self.coverage.unproved_binding.get_or_insert_with(|| {
-                                site.property("F1105", "bounds", "cannot establish inductive bounds on every loop edge")
+                                site.property("F1105", "bounds", format!("cannot establish {reason}"))
                                     .evidence(serde_json::json!({"abstraction":"loop-invariant","obligation":"consecution"}))
                             });
                             return false;
@@ -1055,6 +1082,8 @@ impl Replay<'_, '_> {
                         [Some(edge), None] | [None, Some(edge)] => {
                             locals.retain_refinements(edge);
                             locals.comparisons.clone_from(&edge.comparisons);
+                            self.spend(edge.fields.len());
+                            locals.fields.clone_from(&edge.fields);
                             locals.bounds.clone_from(&edge.bounds);
                             locals.active.clone_from(&edge.active);
                             locals.excluded_tags.clone_from(&edge.excluded_tags);
@@ -1282,7 +1311,15 @@ impl Replay<'_, '_> {
             if self.spend(locals.bounds.len()).is_none() {
                 return [None, None];
             }
+            if self.spend(locals.fields.len()).is_none() {
+                return [None, None];
+            }
             let mut locals = locals.clone();
+            if let Some(Guard::Field(key, r, op, k)) = guard {
+                if let Some(range) = r.branch(op, k, outcome) {
+                    locals.fields.insert(key, range);
+                }
+            }
             locals.bounds.assume(std::mem::take(&mut bounds[index]));
             if let End::When { condition, .. } = branch {
                 if let Some(&(root, variant, equal, count)) =
@@ -1325,6 +1362,15 @@ impl Replay<'_, '_> {
                 };
                 *locals.get_mut(&id).unwrap() = narrowed;
                 if self.ir.array_source {
+                    if let Some(
+                        key @ Offset {
+                            origin: Some(Origin::Field(..)),
+                            ..
+                        },
+                    ) = narrowed.offset
+                    {
+                        locals.fields.insert(key, range);
+                    }
                     arrays::refine_aliases(&mut locals, narrowed);
                 }
             }
@@ -1622,6 +1668,57 @@ mod tests {
         assert_eq!(exact, 0);
         let error = pass(&ir, &coverage.inputs, &mut short).err().unwrap();
         assert_eq!(error.2.code, "F1502");
+    }
+
+    #[test]
+    fn traversal_replay_checks_limit_coordinate_and_version() {
+        let control = "type N=natural where itself<=65535 type Sum=natural where itself<=12
+            function f(n:N,m:N)->Sum{
+                if n>4{return 0}
+                start a at [99,99,99,99] start t at 0 start i at 0
+                while i<n{bind old to a set a[i] to i set t to t+a[i] set i to i+1}
+                return t
+            }";
+        for (from, to, kind) in [
+            ("i<n", "i<n", None),
+            ("i<n", "i<m", Some("array index")),
+            ("t+a[i]", "t+old[i]", Some("loop induction")),
+            ("t+a[i]", "t+a[0]", Some("loop induction")),
+            (
+                "set a[i] to i",
+                "if i>0 {set a[i] to i}",
+                Some("loop induction"),
+            ),
+            ("i+1", "i+0", Some("loop induction")),
+        ] {
+            let text = control.replace(from, to);
+            let tokens = crate::lexer::lex(&text).unwrap();
+            let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+            let imports = [HashMap::new()];
+            let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+            let mut fuel = 1_000_000;
+            let coverage = pass(&ir, &Inputs::new(), &mut fuel).unwrap();
+            assert_eq!(coverage.forge_checked.first().map(|o| o.kind), kind, "{to}");
+            if kind.is_some() {
+                assert!(coverage.require_complete().is_err());
+            } else {
+                coverage.require_complete().unwrap();
+                let cycle = &coverage.cycles[&text.find("while").unwrap()];
+                assert!(!cycle.guaranteed_entry && !cycle.empty && cycle.exhaustion.is_some());
+                assert_eq!(coverage.inferred_returns[&text.find("f(").unwrap()].hi, 12);
+                let mut exact = 1_000_000 - fuel;
+                let mut short = exact - 1;
+                pass(&ir, &Inputs::new(), &mut exact)
+                    .unwrap()
+                    .require_complete()
+                    .unwrap();
+                assert_eq!(exact, 0);
+                assert_eq!(
+                    pass(&ir, &Inputs::new(), &mut short).err().unwrap().2.code,
+                    "F1502"
+                );
+            }
+        }
     }
 
     #[test]

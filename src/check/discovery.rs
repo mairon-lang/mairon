@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 
 /// Propose a pair of linear inequalities per coordinate. Singleton changes
 /// are exact affine equalities against the common visit index.
-pub(crate) fn changes(
-    proof: &crate::council::induction::Proof,
+pub(crate) fn changes<L>(
+    proof: &crate::council::induction::Proof<L>,
     active: Range,
 ) -> Option<Vec<Bounds>> {
     proof

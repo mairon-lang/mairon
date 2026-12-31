@@ -104,6 +104,16 @@ fn security_examples_reject_unsafe_changes() {
             "main",
             "if claimed > payload.length { return Response.Rejected }",
             "",
+            "F1105",
+            "bounds",
+            "safe access to 'reply'",
+        ),
+        (
+            "heartbeat",
+            "main",
+            "main",
+            "if claimed > payload.length { return Response.Rejected }",
+            "bind length: Length to claimed",
             "F1104",
             "refinement",
             "binding 'length' violates",
@@ -8701,4 +8711,54 @@ fn arrays_mutation_call_uncertainty_tracks_surviving_values() {
     assert_eq!(d["details"]["abstraction"], "call-contract", "{d}");
     assert_eq!(d["details"]["obligation"], "refinement", "{d}");
     assert_eq!(d["details"]["path_dependent"], false, "{d}");
+}
+
+#[test]
+fn arrays_validated_traversal() {
+    let declarations = "type N=natural where itself<=65535 type Zero=natural where itself==0
+        type One=natural where itself==1 type Small=natural where itself<=4
+        bundle Limit{value:N}
+        function bound(n:N)->Small{if n>4{return 4} return n}
+        function f(n:N,m:N,p:Limit,flag:bool)->natural{
+            start a at [0,0,0,0] start b at [0,0,0,0,0] start i at 0 start t at 0 ";
+    for body in [
+        "if n>a.length{return 0} while i<n{set a[i] to 1 set i to i+1} if n==0{return 0} bind x:One to a[n-1] return x",
+        "if n>a.length{return 0} while i<n{set a[i] to 1 set i to i+1} if n<a.length{bind x:Zero to a[n]} return i-n",
+        "if a.length<n{return 0} start q at n bind k to q set q to 9 while k>i{set a[i] to i set b[i+1] to a[i] set i to i+1} return n-i",
+        "if n>4{return 0} set i to 4 while n<i{set i to i-1 set a[i] to i set t to t+a[i]} return t",
+        "while i<bound(n){set a[i] to i set i to i+1} return i",
+        "bind k to p.value if k>4{return 0} while i<k{set a[i] to i set i to i+1} return i",
+        "if p.value>4{return 0} while i<p.value{set a[i] to i set i to i+1} return i",
+        "if n>4{return 0} set i to 2 while i<n{set a[i] to 1 set i to i+1} bind x:Zero to a[1] return x",
+        "if n>4{return 0} set i to 2 while i>n{set i to i-1 set a[i] to 1} bind x:Zero to a[2] return x",
+        "if n>4{return 0} set i to 1 while i<n{set a[i] to i set i to i+2} return i",
+        "if n>=4{return 0} bind j to n while i<4{set a[j] to i set t to t+a[n] set i to i+1} return t",
+        "if n>4{return 0} while i<n{bind j to i set a[j] to i bind copy to a set a[i] to 99 set t to t+copy[i+0] set i to i+1} return t",
+        "if n>4{return 0} while i<n{if flag{if i==1{break} set i to i+1 continue} if i==2{return 0} set a[i] to i set i to i+1} return i",
+        "if n>4{return 0} if n==0{return 0} while i<n{set a[i] to 1 set i to i+1} bind x:One to a[0] return x",
+        "set i to 65535 while i<n{set a[i] to 1 set i to i+1} return a[0]",
+    ] {
+        forge("check",&format!("{declarations}{body}}}"),None);
+    }
+    for body in [
+        "if n<4{return 0} while i<n{set a[i] to 1 set i to i+1}",
+        "if n>5{return 0} while i<n{set a[i] to 1 set i to i+1}",
+        "if n>4{return 0} while i<m{set a[i] to 1 set i to i+1}",
+        "if n>4{return 0} while i<n{set a[i+1] to 1 set i to i+1}",
+        "if n>b.length{return 0} while i<n{set a[i] to b[i] set i to i+1}",
+        "if n>4{return 0} start k at n set k to 5 while i<k{set a[i] to 1 set i to i+1}",
+        "if n>4{return 0} start k at n while i<k{set k to 5 set a[i] to 1 set i to i+1}",
+        "if n>4{return 0} while i<n{set a[i] to 1 set i to i+1} bind bad:One to a[0]",
+        "if n>4{return 0} while i<n{if flag{break} set a[i] to 1 set i to i+1} bind bad:One to a[0]",
+        "if n>4{return 0} while i<n{set a[i] to 1 set i to i+2} bind bad:One to a[1]",
+        "if n>4{return 0} set i to 2 while i<n{set a[i] to 1 set i to i+1} bind bad:One to a[1]",
+        "if n>4{return 0} while i<n{set a[i] to 1 set a[i] to 0 bind bad:One to a[i] set i to i+1}",
+        "if n>4{return 0} while i<n{set a[i] to 1 bind bad:One to b[i] set i to i+1}",
+        "if n>4{return 0} while i<n{set a[i] to 1 set i to i+1} bind bad to i-1",
+        "if n>4{return 0} while i<n{set i to i+18446744073709551615}",
+    ] {
+        let d = rejected_array_json("check",&format!("{declarations}{body} return 0}}"));
+        assert_eq!(d["code"],"F1105","{body}: {d}");
+        assert_eq!(d["details"]["abstraction"],"loop-invariant","{body}: {d}");
+    }
 }

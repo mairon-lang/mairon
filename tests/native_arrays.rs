@@ -3724,3 +3724,137 @@ fn loop_conditional_retains_both_contributing_updates_across_iterations() {
     assert!(incoming.iter().all(serde_json::Value::is_number));
     assert_ne!(incoming[0], incoming[1]);
 }
+#[test]
+fn validated_response_copies_only_the_requested_prefix() {
+    let source = include_str!("../examples/heartbeat/main.mai");
+    let (respond, _) = source.split_once("function main").unwrap();
+    for count in [0, 1, 2, 3, 4, 5, 65535] {
+        let program = format!(
+            "{respond}
+            function main()->natural {{
+                bind payload:Array<Byte,4> to [10,20,30,40]
+                bind response to respond(payload,{count})
+                if response == Response.Rejected {{return 99999}}
+                bind b to response.bytes
+                if payload[0]!=10 {{return 99998}} if payload[1]!=20 {{return 99998}}
+                if payload[2]!=30 {{return 99998}} if payload[3]!=40 {{return 99998}}
+                return (((response.length*256+b[0])*256+b[1])*256+b[2])*256+b[3]
+            }}"
+        );
+        let expected = if count > 4 {
+            99999
+        } else {
+            (1..=4).fold(count as u64, |v, k| {
+                256 * v + if k <= count { 10 * k as u64 } else { 0 }
+            })
+        };
+        build_run_and_verify("validated-prefix", &program, &expected.to_string());
+    }
+}
+
+#[test]
+fn stored_indices_accumulate_in_repeated_calls() {
+    for array in ["a", "a:Array<Byte,4>"] {
+        let source = format!(
+            "type Byte=natural where itself<=255
+            function main()->natural {{
+                start t at 0 start {array} at [1,2,3,4] start i at 0
+                while i<a.length {{set a[i] to i set t to t+a[i] set i to i+1}}
+                return t
+            }}"
+        );
+        let (image, _) = build_run_and_verify("stored-index", &source, "6");
+        let (prefix, program) = array_subject(&image);
+        let parsed: serde_json::Value = serde_json::from_str(program).unwrap();
+        let body = &parsed["functions"][0]["body"]["stmts"][3]["Loop"]["body"]["stmts"];
+        let store = &body[0]["SetPath"];
+        let path = &body[1]["SetWhole"]["value"]["Binary"]["right"]["ReadPath"];
+        assert_eq!(path["version"], store["version"]);
+        assert_eq!(path["owner_ty"]["Array"]["element"]["Int"]["rep"], "U8");
+        // Preserve the canonical order and every other subject byte. Redirect
+        // just the read to the pre-store version and restore both digests.
+        let key = format!(r#""ReadPath":{{"binding":{},"version":"#, path["binding"]);
+        let original = format!("{key}{}", store["version"]);
+        assert_eq!(program.matches(&original).count(), 1);
+        let altered = program.replace(&original, &format!("{key}{}", store["previous"]));
+        let subject = [prefix, altered.as_bytes()].concat();
+        let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
+        assert_eq!(rejected.status.code(), Some(1));
+        let reason = String::from_utf8_lossy(&rejected.stderr);
+        assert!(reason.contains("disagrees with source"), "{reason}");
+        let called = source.replace("main()", "sum()");
+        build_run_and_verify(
+            "stored-index-call",
+            &format!(
+                "{called}
+            function main()->natural {{return sum()}}"
+            ),
+            "6",
+        );
+        build_run_and_verify(
+            "stored-index-repeat",
+            &format!(
+                "{called}
+            function main()->natural {{
+                start x at 0 start j at 0
+                while j<3000000 {{set x to x+sum() set j to j+1}}
+                return x
+            }}"
+            ),
+            "18000000",
+        );
+    }
+}
+
+#[test]
+fn partial_traversal_preserves_specialized_element_layouts() {
+    build_run_and_verify(
+        "specialized-prefix",
+        r#"
+type N=natural where itself<=65535
+function copy<T>(a:Array<T,2>,b:Array<T,2>,n:N)->Array<T,2>{
+    if n>a.length{return b}
+    start out at b start i at 0
+    while i<n{set out[i] to a[i] set i to i+1}
+    return out
+}
+function main()->natural{
+    bind a:Array<N,2> to [300,600]
+    bind b:Array<N,2> to [10,20]
+    bind x to copy(a,b,1)
+    bind y to copy([true,true],[false,false],2)
+    if y[1]{return x[0]+x[1]}
+    return 0
+}
+"#,
+        "320",
+    );
+}
+
+#[test]
+fn unvalidated_destination_cannot_publish_an_executable() {
+    let dir = temp_dir("invalid-limit");
+    let path = dir.join("main.mai");
+    let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let source = include_str!("../examples/heartbeat/main.mai")
+        .replace(
+            "if claimed > payload.length",
+            "if claimed > payload.length + 1",
+        )
+        .replace("40], 3", "40], 5");
+    fs::write(&path, source).unwrap();
+    let result = Command::new(forge_bin())
+        .args(["--json", "build"])
+        .arg(&path)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!exe.exists());
+    let report: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(report["code"], "F1105", "{report}");
+    assert_eq!(report["details"]["obligation"], "index", "{report}");
+    assert_eq!(report["details"]["length"], "4");
+    fs::remove_dir_all(dir).unwrap();
+}

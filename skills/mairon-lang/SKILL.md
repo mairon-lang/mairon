@@ -123,7 +123,7 @@ function main() -> natural {
 
 Use `set p.x to value` when the individual change preserves every enclosing contract. Use a whole replacement when several fields must change together. An immutable copy keeps the earlier value. See the [grammar](references/grammar.md) for composite calling and proof limits.
 
-Use a public Boolean as the `while` guard. For a counted loop, use a strict comparison with a literal or fixed bound and consistent net progress on each repeating path. You can compose assignments, keep snapshots and update other values by different amounts on different paths. Forge infers how the counters change together. You do not write an invariant.
+Use a public Boolean as the `while` guard. For a counted loop, use a strict comparison with a stable finite bound and consistent net progress on each repeating path. You can compose assignments, keep snapshots and update other values by different amounts on different paths. Forge infers how the counters change together. For a partial array traversal, reject `count > data.length` before `while i < count`. Keep the validated value stable. A read after `set data[i] to value` can use the stored bounds when the array version and index still match. You do not write an invariant.
 
 ```mairon
 type Amount = natural where itself <= 1000

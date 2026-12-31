@@ -88,6 +88,6 @@ cargo test --offline --test port security_examples
 
 ## Current Proof Limits
 
-* **Heartbeat & PDF Calculator:** Forge cannot yet infer bounds for `while i < claimed` or carry a mutable stack bundle across loop iterations, so the examples use a fixed traversal with `break` and explicit `depths` tracking.
+* **PDF Calculator:** Forge cannot yet carry a mutable stack bundle across loop iterations, so the example uses explicit `depths` tracking.
 
 An unavailable proof is not evidence that a particular input would fail at runtime.
