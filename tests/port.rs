@@ -4834,10 +4834,20 @@ mod aggregate_returns {
             .arg("--source")
             .arg(&source));
         for (name, _) in files {
-            fs::remove_file(dir.join(name)).unwrap()
+            let path = dir.join(name);
+            assert!(path.is_file());
+            fs::remove_file(&path).unwrap();
+            assert!(!path.try_exists().unwrap());
         }
-        run(Command::new(forge).arg("verify").arg(&exe));
-        assert_eq!(run(&mut Command::new(&exe)).trim(), expected.to_string());
+        let unavailable = dir.join("unavailable-z3");
+        assert!(!unavailable.try_exists().unwrap());
+        run(Command::new(forge)
+            .env("MAIRON_Z3", unavailable)
+            .env_remove("FORGE_TRUSTED_Z3")
+            .env_remove("FORGE_TRUSTED_Z3_SHA256")
+            .arg("verify")
+            .arg(&exe));
+        assert_eq!(run(&mut Command::new(&exe)), format!("{expected}\n"));
         let bytes = fs::read(&exe).unwrap();
         fs::remove_file(exe).unwrap();
         bytes
@@ -4918,6 +4928,91 @@ mod aggregate_returns {
     }
 
     #[test]
+    fn inferred_calls_verify_both_divisor_predecessors_in_either_order() {
+        let dir = fixture("inferred-divisor");
+        for (calls, expected) in [
+            ("calculate(3)", 4),
+            ("calculate(0)", 6),
+            ("calculate(3) + calculate(0)", 10),
+            ("calculate(0) + calculate(3)", 10),
+        ] {
+            let source = format!(
+                "
+                function calculate(d:integer)->integer {{
+                    start v:integer at 1
+                    if d==0 {{set v to 2}} else {{set v to 3}}
+                    return 12 / v
+                }}
+                function main()->integer {{return {calls}}}"
+            );
+            build(&dir, &[("main.mai", &source)], expected);
+            let unsafe_arm = source.replace("set v to 2", "set v to 0");
+            if calls == "calculate(3)" {
+                build(&dir, &[("main.mai", &unsafe_arm)], expected);
+            } else {
+                reject_arithmetic(&dir, &unsafe_arm, "F1102", "divisor is zero");
+            }
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    fn reject_arithmetic(dir: &std::path::Path, source: &str, code: &str, reason: &str) {
+        let file = dir.join("main.mai");
+        let image = dir.join(format!("bad{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&file, source).unwrap();
+        for command in ["check", "build"] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+            cmd.args(["--json", command]).arg(&file);
+            if command == "build" {
+                cmd.arg("-o").arg(&image);
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{source}");
+            assert!(!image.try_exists().unwrap());
+            let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(error["code"], code, "{source}: {error}");
+            assert!(
+                error["message"].as_str().unwrap().contains(reason),
+                "{error}"
+            );
+            if code == "F1102" && reason == "divisor is zero" {
+                assert_eq!(error["details"]["counterexample"]["right"], 0, "{error}");
+            }
+        }
+        fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn shifted_array_aliases_use_the_guarded_value_version() {
+        let dir = fixture("shifted-alias");
+        let source = "
+            type N=integer where itself>=-100 && itself<=100
+            type WithoutFive=integer where itself>=-95 && itself<=105 && itself!=5
+            function divide(t:Array<N,1>)->integer {
+                bind x to t[0]
+                start y at x-5
+                if x==5 {return 0}
+                return 12 / y
+            }
+            function shift(t:Array<N,1>)->integer {
+                bind x to t[0]
+                bind y to x+5
+                if x==0 {return 0}
+                bind z:WithoutFive to y
+                return z
+            }
+            function main()->integer {return divide([8])*100 + shift([-3])}";
+        build(&dir, &[("main.mai", source)], 402);
+        for invalid in [
+            source.replace("x==5", "x==6"),
+            source.replace("return 12", "set y to 0 return 12"),
+        ] {
+            reject_arithmetic(&dir, &invalid, "F1102", "divisor is zero");
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn signed_divisors_follow_versions_and_continuing_edges() {
         let dir = fixture("signed-edges");
         let source = "
@@ -4963,8 +5058,6 @@ mod aggregate_returns {
     #[test]
     fn signed_divisors_require_current_nonzero_and_safe_intermediates() {
         let dir = fixture("signed-rejections");
-        let file = dir.join("main.mai");
-        let image = dir.join(format!("bad{}", std::env::consts::EXE_SUFFIX));
         for (body, code, reason) in [
             ("return x / d", "F1102", "divisor is zero"),
             (
@@ -5018,34 +5111,14 @@ mod aggregate_returns {
                 "violates its declared contract",
             ),
         ] {
-            fs::write(
-                &file,
-                format!(
-                    "type N=integer where itself>=-100 && itself<=100
+            let source = format!(
+                "type N=integer where itself>=-100 && itself<=100
                 type P=integer where itself>=1 && itself<=100
                 function f(x:N,d:N)->integer {{ {body} }}
                 function main()->integer {{return f(-7,3)}}"
-                ),
-            )
-            .unwrap();
-            for command in ["check", "build"] {
-                let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
-                cmd.args(["--json", command]).arg(&file);
-                if command == "build" {
-                    cmd.arg("-o").arg(&image);
-                }
-                let out = cmd.output().unwrap();
-                assert_eq!(out.status.code(), Some(1), "{body}");
-                assert!(!image.exists());
-                let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
-                assert_eq!(error["code"], code, "{body}: {error}");
-                assert!(
-                    error["message"].as_str().unwrap().contains(reason),
-                    "{error}"
-                );
-            }
+            );
+            reject_arithmetic(&dir, &source, code, reason);
         }
-        fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 

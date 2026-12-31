@@ -700,6 +700,35 @@ pub fn evidence(programs: &[Program<'_>]) -> Result<Value, Diagnostic> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn shifted_exclusions_preserve_only_representable_translations() {
+        use super::Exclusions;
+        for (value, shift, expected) in [
+            (5, -5, 0),
+            (-5, 5, 0),
+            (0, 5, 5),
+            (0, -5, -5),
+            (6, -5, 1),
+            (5, 0, 5),
+            (0, 0, 0),
+        ] {
+            let mut base = Exclusions::default();
+            base.insert(value);
+            let mut translated = Exclusions::default();
+            translated.extend_shifted(base, shift);
+            assert!(translated.contains(expected));
+            assert_eq!(translated.contains(0), expected == 0);
+            assert!(!translated.contains(7));
+        }
+        for (value, shift) in [(i128::MAX, 1), (i128::MIN, -1)] {
+            let mut base = Exclusions::default();
+            base.insert(value);
+            let mut translated = Exclusions::default();
+            translated.extend_shifted(base, shift);
+            assert!(translated == Exclusions::default());
+        }
+    }
+
+    #[test]
     fn split_divisors_cover_every_small_euclidean_result() {
         use super::{Arithmetic::*, NumFamily::Integer, Range};
         let intervals: Vec<_> = (-5..=5)

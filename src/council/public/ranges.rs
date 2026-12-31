@@ -533,9 +533,12 @@ impl<'a> Checker<'a> {
                     self.branch(branch, function, ret_family, locals, inferred_return)?;
                 if let (Some(join), Some((id, op, 0))) = (joins.first(), branch.narrow()) {
                     if matches!(op, Comparison::Equal | Comparison::Unequal) {
-                        let index = usize::from(op == Comparison::Unequal);
-                        let impossible = locals.get(&id).is_some_and(|w| !w.permits(0));
-                        let excluded = impossible.then_some(index);
+                        let zero_arm = usize::from(op == Comparison::Unequal);
+                        let excluded = match locals.get(&id) {
+                            Some(w) if !w.permits(0) => Some(zero_arm),
+                            Some(w) if w.range.singleton() == Some(0) => Some(1 - zero_arm),
+                            _ => None,
+                        };
                         self.operations
                             .borrow_mut()
                             .excluded_edges
@@ -546,7 +549,7 @@ impl<'a> Checker<'a> {
                                 }
                             })
                             .or_insert(excluded);
-                        if impossible {
+                        if let Some(index) = excluded {
                             edges[index] = None;
                         }
                     }

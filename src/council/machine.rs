@@ -2448,6 +2448,117 @@ mod tests {
     }
 
     #[test]
+    fn joined_predecessors_must_be_impossible_in_every_calling_context() {
+        for (calls, excluded) in [
+            ("calculate(3)", Some(0)),
+            ("calculate(0)", Some(1)),
+            ("calculate(3) + calculate(0)", None),
+            ("calculate(0) + calculate(3)", None),
+        ] {
+            let text = format!(
+                "
+                function calculate(d:integer)->integer {{
+                    start v:integer at 1
+                    if d==0 {{set v to 2}} else {{set v to 3}}
+                    return 12 / v
+                }}
+                function main()->integer {{return {calls}}}"
+            );
+            let parsed =
+                [crate::parser::parse(crate::lexer::lex(&text).unwrap(), text.len()).unwrap()];
+            let imports = [HashMap::new()];
+            let project =
+                crate::project::AdmittedProject::untrusted_fixture(&parsed, &imports).unwrap();
+            let typed = crate::check::typed::TypedProject::resolve(
+                &parsed,
+                &imports,
+                project.source_digest(),
+            )
+            .unwrap();
+            let integer = Signature::Num(NumFamily::Integer);
+            let functions: Vec<_> = typed
+                .functions
+                .iter()
+                .map(|f| Function {
+                    id: f.contract.name.offset,
+                    module: 0,
+                    exported: false,
+                    parameters: f
+                        .contract
+                        .parameters
+                        .iter()
+                        .map(|(p, _)| (p.name.offset, integer))
+                        .collect(),
+                    result: integer,
+                    body: typed.native_block(&f.body).unwrap(),
+                })
+                .collect();
+            let subject = council::public::encode(
+                text.find("main").unwrap(),
+                &[Module { imports: vec![] }],
+                &functions,
+                &[],
+            )
+            .unwrap();
+            let verified = council::public::replay_program(&subject).unwrap();
+            let function = verified
+                .functions()
+                .iter()
+                .find(|f| f.id != verified.entry())
+                .unwrap();
+            let Exit::Join { joins, .. } = &function.body.exit else {
+                panic!("expected a shared division continuation");
+            };
+            assert_eq!(
+                verified
+                    .operations
+                    .excluded_edges
+                    .get(&(function.id, joins[0].version)),
+                Some(&excluded),
+                "{calls}"
+            );
+            if excluded.is_some() {
+                continue;
+            }
+            let ir = shaper::Functions::lower_verified(&verified).unwrap();
+            for windows in [false, true] {
+                let compiled = ir.compile(windows).unwrap();
+                verify_module(&compiled.code, windows, &verified, &compiled.functions).unwrap();
+                let layout = compiled
+                    .functions
+                    .iter()
+                    .find(|f| f.id == function.id)
+                    .unwrap();
+                let start = layout.offset as usize;
+                let bytes = &compiled.code[start..start + layout.size as usize];
+                let mut pc = 0;
+                let mut tested = Vec::new();
+                while pc < bytes.len() {
+                    let (inst, len) =
+                        decode_inst(bytes, pc, layout.offset, compiled.code.len(), windows)
+                            .unwrap();
+                    if let Inst::MovImm32(value @ (2 | 3)) = inst {
+                        // Only the shared division observes the altered predecessor's value.
+                        let mut changed = compiled.code.clone();
+                        changed[start + pc + 1] = 4;
+                        let error =
+                            verify_module(&changed, windows, &verified, &compiled.functions)
+                                .unwrap_err();
+                        assert!(
+                            error.contains("matching verified semantic obligation"),
+                            "{calls}: {error}"
+                        );
+                        tested.push(value);
+                    }
+                    pc += len;
+                }
+                tested.sort_unstable();
+                assert_eq!(tested, [2, 3]);
+            }
+        }
+    }
+
+    #[test]
     fn rejects_bad_join_inputs_and_native_destinations() {
         let text = "
             function select(flag: bool) -> natural {
