@@ -8,7 +8,7 @@ const MAX_FACTORS: usize = 16;
 /// A sum of integer coefficients times sorted products of word origins.
 /// Empty factors denote a constant and zero coefficients are omitted.
 #[derive(Clone, Default, Eq, Hash, PartialEq)]
-pub(super) struct Polynomial(BTreeMap<Box<[Origin]>, i64>);
+pub(in super::super) struct Polynomial(BTreeMap<Box<[Origin]>, i64>);
 
 impl Polynomial {
     pub(super) fn atom(origin: Option<Origin>) -> Self {
@@ -28,7 +28,21 @@ impl Polynomial {
         for (factors, coefficient) in right.0 {
             self.accumulate(factors, coefficient)?;
         }
+
         Some(self)
+    }
+
+    pub(super) fn subtract(mut self, right: Self) -> Option<Self> {
+        for (factors, coefficient) in right.0 {
+            self.accumulate(factors, coefficient.checked_neg()?)?;
+        }
+        Some(self)
+    }
+
+    pub(super) fn upper(mut self, strict: bool) -> Option<(Self, i64)> {
+        let constant = self.0.remove(&[][..]).unwrap_or(0);
+        let limit = constant.checked_neg()?.checked_sub(i64::from(strict))?;
+        Some((self, limit))
     }
 
     pub(super) fn multiply(&self, right: &Self) -> Option<Self> {
@@ -101,6 +115,15 @@ impl Polynomial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_normalization_rejects_unrepresentable_bounds() {
+        let min = Polynomial::default().shift(i64::MIN).unwrap();
+        assert!(min.clone().upper(false).is_none());
+        assert!(Polynomial::default().subtract(min).is_none());
+        let max = Polynomial::default().shift(i64::MAX).unwrap();
+        assert_eq!(max.upper(true).unwrap().1, i64::MIN);
+    }
 
     #[test]
     fn polynomial_expansion_drops_unrepresentable_coefficients_and_terms() {

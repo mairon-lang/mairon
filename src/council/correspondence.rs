@@ -46,6 +46,9 @@ impl<'a> Place<'a> {
     fn join(&mut self, other: &Self) -> Check<()> {
         require(self.ty == other.ty && self.text == other.text)?;
         self.tags.extend(&other.tags);
+        if self.form != other.form {
+            self.form = None;
+        }
         for (id, v) in &mut self.members {
             v.join(other.members.get(id).ok_or("missing join field")?)?
         }
@@ -187,7 +190,6 @@ impl<'a> Witness<'a> {
             self.eat(Op::Bind(id.clone(), write, ann, x.text.clone()))?;
             x.text = id;
             if mutable {
-                x.form = None;
                 x.origin = None
             }
             Ok(())
@@ -520,7 +522,7 @@ impl<'a> Witness<'a> {
             || a.form
                 .as_ref()
                 .zip(b.form.as_ref())
-                .is_some_and(|(x, y)| self.facts.proves(x, op.text, y))
+                .is_some_and(|(x, y)| self.facts.predicate(x, op.text, y))
         {
             return self.eat(Op::Bind(id, false, None, x.binary(op.text, &y)));
         }
@@ -586,6 +588,7 @@ impl<'a> Witness<'a> {
                 self.capture(&mut src, false, true)?
             }
             self.eat(Op::Set(dest.text.clone(), src.text))?;
+            dest.form = src.form;
         }
         let mut node = &*v;
         self.contract(node)?;
@@ -601,6 +604,7 @@ impl<'a> Witness<'a> {
             self.eat(Op::Set(dest.text.clone(), src.text.clone()))?
         }
         dest.tags.clone_from(&src.tags);
+        dest.form.clone_from(&src.form);
         for (id, x) in &mut dest.members {
             self.replace(x, src.members.get(id).ok_or("incomplete replacement")?)?
         }
@@ -682,19 +686,20 @@ impl<'a> Witness<'a> {
                             self.eat(Op::If(test))?;
                             self.assume(&mut y, part, true)?;
                         }
+                        let before = self.facts.clone();
                         if self.block(&mut y, mutable, yes, ret)? {
                             for (k, v) in env {
                                 v.join(&y[k])?
                             }
                         }
+                        self.facts = before;
                         self.eat(Op::End)?;
                         self.eat(Op::End)?;
                         return Ok(true);
                     }
-                    constraint = self
-                        .place(&mut y, l)
-                        .and_then(|v| v.form.clone())
-                        .zip(self.place(&mut n, r).and_then(|v| v.form.clone()))
+                    let mut place = |e: &E<'a>| self.place(&mut y, e)?.form.clone();
+                    constraint = Form::operand(l, &mut place)
+                        .zip(Form::operand(r, &mut place))
                         .map(|(x, y)| (x, op.text, y));
                 }
                 (
@@ -707,6 +712,7 @@ impl<'a> Witness<'a> {
                 name, op, bound, ..
             } => {
                 let v = env.get(name.text).ok_or("unknown guard")?;
+                constraint = v.form.clone().map(|x| (x, op.text, Form::literal(*bound)));
                 self.eat(Op::At(name.offset))?;
                 require(self.decl(v.ty).is_none())?;
                 (v.text.binary(op.text, &Term::number(bound)), true, true)
@@ -731,6 +737,7 @@ impl<'a> Witness<'a> {
         self.eat(Op::If(test))?;
         let before = self.facts.clone();
         let mut live = vec![];
+        let mut continuing = vec![];
         for (state, arm, taken, reachable) in [(&mut y, yes, true, yt), (&mut n, no, false, nt)] {
             self.facts = before.clone();
             if !taken {
@@ -738,13 +745,15 @@ impl<'a> Witness<'a> {
                 self.eat(Op::Else)?
             }
             if let Some((a, op, b)) = &constraint {
-                self.facts.condition(a, op, b, taken)
+                self.facts.guard(a, op, b, taken)
             }
             if self.block(state, mutable, arm, ret)? && reachable {
-                live.push(state)
+                live.push(state);
+                continuing.push(std::mem::take(&mut self.facts));
             }
         }
         self.facts = before;
+        self.facts.resume(continuing.into_iter());
         self.eat(Op::End)?;
         for (name, v) in env {
             if let Some(first) = live.first() {
@@ -821,6 +830,7 @@ impl<'a> Witness<'a> {
                     for n in &mutable {
                         let x = env.get_mut(n).ok_or("missing loop state")?;
                         x.each(&mut |v| {
+                            v.form = None;
                             if let Some(d) = self.decl(v.ty) {
                                 v.tags = (0..d.variants.len()).collect()
                             }
@@ -837,7 +847,9 @@ impl<'a> Witness<'a> {
                     self.eat(Op::Loop(guard.text))?;
                     let mut edge = env.clone();
                     self.assume(&mut edge, condition, true)?;
+                    let before = self.facts.clone();
                     self.block(&mut edge, &mutable, body, ret)?;
+                    self.facts = before;
                     self.eat(Op::End)?;
                 }
                 _ => return Err("unsupported resource operation"),

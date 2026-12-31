@@ -1,8 +1,46 @@
-use super::{Arithmetic, Offset, Origin};
+use super::{Arithmetic, Comparison, NumFamily, Offset, Origin, Word};
 use std::{collections::HashMap, rc::Rc};
 
 mod polynomials;
 use polynomials::Polynomial;
+
+/// Each key denotes a constant-free expression over immutable origins.
+#[derive(Clone, Default)]
+pub(super) struct Bounds(HashMap<Rc<Polynomial>, i64>);
+
+impl Bounds {
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn join(&mut self, other: &Self) {
+        self.0.retain(|key, bound| {
+            if let Some(&right) = other.0.get(key) {
+                *bound = (*bound).max(right);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(super) fn assume(&mut self, other: Self) {
+        for (key, upper) in other.0 {
+            self.0
+                .entry(key)
+                .and_modify(|k| *k = (*k).min(upper))
+                .or_insert(upper);
+        }
+    }
+
+    pub(super) fn implies(&self, goal: Self) -> bool {
+        !goal.0.is_empty()
+            && goal
+                .0
+                .iter()
+                .all(|(key, limit)| self.0.get(key).is_some_and(|bound| bound <= limit))
+    }
+}
 
 // Reusing a local can double the number of terms without adding much source.
 // Keep expansion bounded and fall back to a binary identity at this limit.
@@ -31,6 +69,27 @@ pub(super) struct ArithmeticOrigins {
 }
 
 impl ArithmeticOrigins {
+    pub(super) fn comparison(&self, left: Word, op: Comparison, right: Word) -> Option<Bounds> {
+        use Comparison::*;
+        if left.family != NumFamily::Natural || right.family != left.family {
+            return None;
+        }
+        let a = self.operand_polynomial(left.offset?)?;
+        let b = self.operand_polynomial(right.offset?)?;
+        let mut bounds = Bounds::default();
+        for (lhs, rhs, cmp) in [(&a, &b, op), (&b, &a, op.swapped())] {
+            if matches!(cmp, Less | LessEqual | Equal) {
+                let (key, limit) = lhs.clone().subtract(rhs.clone())?.upper(cmp == Less)?;
+                // A constant comparison needs no relational evidence.
+                if key == Polynomial::default() {
+                    return None;
+                }
+                bounds.0.insert(Rc::new(key), limit);
+            }
+        }
+        Some(bounds)
+    }
+
     pub(super) fn exact_division(
         &self,
         op: Arithmetic,
@@ -92,13 +151,17 @@ impl ArithmeticOrigins {
     }
 
     fn polynomial(&self, op: Arithmetic, left: Offset, right: Offset) -> Option<Polynomial> {
-        if !matches!(op, Arithmetic::Add | Arithmetic::Multiply) {
+        if !matches!(
+            op,
+            Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply
+        ) {
             return None;
         }
         let lhs = self.operand_polynomial(left)?;
         let rhs = self.operand_polynomial(right)?;
         match op {
             Arithmetic::Add => lhs.add(rhs),
+            Arithmetic::Subtract => lhs.subtract(rhs),
             Arithmetic::Multiply => lhs.multiply(&rhs),
             _ => None,
         }

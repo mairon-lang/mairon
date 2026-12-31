@@ -551,6 +551,57 @@ const ALLOCATIONS: &str = "type Total=natural where itself==100
     }";
 
 #[test]
+fn guarded_bundle_construction_tracks_versions_and_capacity() {
+    let source = "type N=natural where itself<=48
+        bundle Input{x:N y:N}
+        bundle Span<T>{x:T y:T cap:T}where itself.y+itself.x<=itself.cap && itself.x<=itself.cap
+        bundle Pair{x:N y:N}where itself.x+itself.y<49
+        function make(input:Input,limit:N,flag:bool)->Span<N>{
+            start x at input.x bind y to input.y
+            if x>limit{return Span<N>{x:0 y:0 cap:0}}
+            if flag {
+                if limit-x<y{return Span<N>{x:0 y:0 cap:0}}
+            } else {
+                if x+y>limit{return Span<N>{x:0 y:0 cap:0}}
+            }
+            bind old to x set x to 48
+            start result at Span<N>{x:0 y:0 cap:0}
+            set result to Span<N>{cap:limit y:y x:old}
+            return result
+        }
+        function total(p:Pair)->natural{return p.x+p.y}
+        function main()->natural{
+            bind a to [Input{x:20 y:28}]
+            bind p to make(a[0],48,true)
+            bind q to p
+            if q.x+q.y>=49{return 0}
+            return total(Pair{y:q.y x:q.x})
+        }";
+    build_multi_module("guarded-span", &[("main.mai", source)], "main.mai", "48");
+}
+
+#[test]
+fn guarded_constructor_rejects_a_changed_machine_comparison() {
+    let source = "type N=natural where itself<=48
+        bundle P{x:N y:N}where itself.x+itself.y<=48
+        function f(x:N,y:N)->P{
+            if x+y>48{return P{x:0 y:0}}
+            return P{x:x y:y}
+        }
+        function main()->natural{bind a to [1] bind p to f(21,27) return p.x}";
+    let image = build_multi_module("guard-evidence", &[("main.mai", source)], "main.mai", "21");
+    let (prefix, program) = array_subject(&image);
+    let bound = r#""Constant":{"value":48,"#;
+    assert_eq!(program.matches(bound).count(), 1);
+    let edited = program.replace(bound, r#""Constant":{"value":49,"#);
+    let subject = [prefix, edited.as_bytes()].concat();
+    let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
+    assert_eq!(rejected.status.code(), Some(1));
+    let reason = String::from_utf8_lossy(&rejected.stderr);
+    assert!(reason.contains("disagrees with source"), "{reason}");
+}
+
+#[test]
 fn predicate_fields_use_the_returned_layout() {
     let local = ALLOCATION.replace("to make()", "to Allocation{available:70 allocated:30}");
     returned_program("local-allocation", &local, "100");

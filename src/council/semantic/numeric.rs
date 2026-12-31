@@ -159,6 +159,7 @@ struct Locals {
     excluded_tags: HashMap<usize, HashSet<usize>>,
     words: ValueFacts<Word>,
     comparisons: HashMap<(Origin, Origin, i64), bool>,
+    bounds: identities::Bounds,
 }
 impl std::ops::Deref for Locals {
     type Target = ValueFacts<Word>;
@@ -617,11 +618,27 @@ impl Replay<'_, '_> {
                 .is_some_and(|d| !d.permits(0))
     }
 
-    fn arithmetic(&mut self, op: Arithmetic, left: Word, mut right: Word) -> Option<Word> {
+    fn arithmetic(
+        &mut self,
+        op: Arithmetic,
+        left: Word,
+        mut right: Word,
+        locals: Option<&Locals>,
+    ) -> Option<Word> {
         right.excluded.zero = self.nonzero(right);
         let mark = self.relations.len();
         if op == Arithmetic::Subtract {
             if let Some(diff) = Difference::between(left, right) {
+                if let Some(locals) = locals {
+                    self.spend(1)?;
+                    if self
+                        .arithmetic_origins
+                        .comparison(left, Comparison::GreaterEqual, right)
+                        .is_some_and(|goal| locals.bounds.implies(goal))
+                    {
+                        self.relations.assume(diff, Comparison::GreaterEqual);
+                    }
+                }
                 for cmp in [
                     Comparison::Equal,
                     Comparison::GreaterEqual,
@@ -779,7 +796,9 @@ impl Replay<'_, '_> {
             TermKind::Arithmetic(op, left, right) => {
                 let a = self.term(left, c, locals);
                 let b = self.term(right, c, locals);
-                let result = a.zip(b).and_then(|(a, b)| self.arithmetic(*op, a, b));
+                let result = a
+                    .zip(b)
+                    .and_then(|(a, b)| self.arithmetic(*op, a, b, Some(locals)));
                 self.note(c, term.site, "arithmetic", result.is_some());
                 result
             }
@@ -856,6 +875,18 @@ impl Replay<'_, '_> {
         condition: &Term<'_>,
         c: &Contract<'_>,
         locals: &mut Locals,
+    ) -> (Option<Guard>, [identities::Bounds; 2]) {
+        let mut bounds = Default::default();
+        let guard = self.evaluate_guard(condition, c, locals, &mut bounds);
+        (guard, bounds)
+    }
+
+    fn evaluate_guard(
+        &mut self,
+        condition: &Term<'_>,
+        c: &Contract<'_>,
+        locals: &mut Locals,
+        bounds: &mut [identities::Bounds; 2],
     ) -> Option<Guard> {
         let TermKind::Compare(op, left, right) = &condition.kind else {
             self.term(condition, c, locals);
@@ -863,6 +894,14 @@ impl Replay<'_, '_> {
         };
         let a = self.term(left, c, locals);
         let b = self.term(right, c, locals);
+        if let (Some(x), Some(y)) = (a, b) {
+            self.spend(2)?;
+            *bounds = [*op, op.negated()].map(|cmp| {
+                self.arithmetic_origins
+                    .comparison(x, cmp, y)
+                    .unwrap_or_default()
+            });
+        }
         if self.ir.array_source {
             let (x, y) = (a?, b?);
             for (lhs, rhs, operation) in [(x, y, *op), (y, x, op.swapped())] {
@@ -886,7 +925,8 @@ impl Replay<'_, '_> {
     }
 
     fn enter_loop(&mut self, condition: &Term<'_>, c: &Contract<'_>, frame: &mut Locals) {
-        if let Some(Guard::Literal(id, Comparison::Unequal, 0)) = self.guard(condition, c, frame) {
+        if let Some(Guard::Literal(id, Comparison::Unequal, 0)) = self.guard(condition, c, frame).0
+        {
             if let Some(word) = frame.get_mut(&id) {
                 word.excluded.insert(0);
             }
@@ -1018,15 +1058,20 @@ impl Replay<'_, '_> {
                         [Some(edge), None] | [None, Some(edge)] => {
                             locals.retain_refinements(edge);
                             locals.comparisons.clone_from(&edge.comparisons);
+                            locals.bounds.clone_from(&edge.bounds);
                             locals.active.clone_from(&edge.active);
                             locals.excluded_tags.clone_from(&edge.excluded_tags);
                         }
-                        [Some(a), Some(b)] => locals.join_refinements(a, b, |w, x, y| {
-                            if self.ir.array_source {
-                                w.range = x.range.join(y.range);
-                            }
-                            w.excluded.zero = self.nonzero(*x) && self.nonzero(*y);
-                        }),
+                        [Some(a), Some(b)] => {
+                            locals.bounds.clone_from(&a.bounds);
+                            locals.bounds.join(&b.bounds);
+                            locals.join_refinements(a, b, |w, x, y| {
+                                if self.ir.array_source {
+                                    w.range = x.range.join(y.range);
+                                }
+                                w.excluded.zero = self.nonzero(*x) && self.nonzero(*y);
+                            });
+                        }
                     }
                     for join in joins {
                         if self.ir.array_source {
@@ -1053,6 +1098,17 @@ impl Replay<'_, '_> {
                         if let Some(range) = range.filter(|range| known && range.fits_native()) {
                             let mut word = Word::ranged(family, range)
                                 .with_origin(Origin::Local(join.version));
+                            if self.ir.array_source {
+                                let common = edges
+                                    .iter()
+                                    .zip(join.incoming)
+                                    .filter_map(|(edge, id)| {
+                                        edge.as_ref().map(|e| id.and_then(|i| e.get(&i)?.offset))
+                                    })
+                                    .reduce(|a, b| if a == b { a } else { None })
+                                    .flatten();
+                                word.offset = common.or(word.offset);
+                            }
                             word.excluded.zero = nonzero;
                             let word = Word {
                                 contract: edges
@@ -1184,6 +1240,7 @@ impl Replay<'_, '_> {
         let Some(arms) = branch.arms() else {
             return [None, None];
         };
+        let mut bounds = Default::default();
         let guard = match branch {
             End::If {
                 local,
@@ -1192,7 +1249,8 @@ impl Replay<'_, '_> {
                 ..
             } => Some(Guard::Literal(local.version, *comparison, *bound)),
             End::When { condition, .. } => {
-                let guard = self.guard(condition, c, locals);
+                let (guard, facts) = self.guard(condition, c, locals);
+                bounds = facts;
                 if self.ir.array_source {
                     if let Some(g) = guard {
                         self.collections.guards.insert(condition.site.offset, g);
@@ -1224,7 +1282,11 @@ impl Replay<'_, '_> {
             {
                 continue;
             }
+            if self.spend(locals.bounds.len()).is_none() {
+                return [None, None];
+            }
             let mut locals = locals.clone();
+            locals.bounds.assume(std::mem::take(&mut bounds[index]));
             if let End::When { condition, .. } = branch {
                 if let Some(&(root, variant, equal, count)) =
                     self.collections.tests.get(&condition.site.offset)
@@ -1312,6 +1374,9 @@ impl Replay<'_, '_> {
                 && !contradictory
                 && branch.literal_arm().is_none_or(|taken| taken == index)
             {
+                if self.spend(locals.bounds.len()).is_none() {
+                    return [None, None];
+                }
                 edges[index] = Some(locals);
             }
             self.relations.restore(outer);
@@ -1341,6 +1406,81 @@ impl Replay<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn construction_requires_matching_bounds_on_every_continuing_edge() {
+        let guard = "if x+y>48{return 0}";
+        for (body, failure) in [
+            (guard, None),
+            ("if 49<=y+x{return 0}", None),
+            ("bind room to 48-x if room<y{return 0}", None),
+            (
+                "if flag {if x+y>47{return 0}} else {if x>48-y{return 0}}",
+                None,
+            ),
+            (
+                "if x+y>48{return 0} bind old to x set x to z set x to old",
+                None,
+            ),
+            ("", Some("aggregate projection and active alternative")),
+            (
+                "if flag {if x+y>48{return 0}}",
+                Some("aggregate projection and active alternative"),
+            ),
+            (
+                "if x+y>49{return 0}",
+                Some("aggregate projection and active alternative"),
+            ),
+            (
+                "if x+z>48{return 0}",
+                Some("aggregate projection and active alternative"),
+            ),
+            (
+                "if x+y>48{return 0} set x to z",
+                Some("aggregate projection and active alternative"),
+            ),
+            (
+                "if x+y>48{return 0} set y to z",
+                Some("aggregate projection and active alternative"),
+            ),
+            ("if y>47-x{return 0}", Some("arithmetic")),
+        ] {
+            let text = format!(
+                "type N=natural where itself<=48
+                bundle P{{a:N b:N}}where itself.a+itself.b<=48
+                function f(values:Array<N,3>,flag:bool)->natural{{
+                    start x at values[0] start y at values[1] bind z to values[2]
+                    {body} bind p to P{{b:y a:x}} return p.a
+                }}"
+            );
+            let tokens = crate::lexer::lex(&text).unwrap();
+            let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+            let imports = [HashMap::new()];
+            let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+            let coverage = check(&ir).unwrap();
+            assert_eq!(
+                coverage.forge_checked.first().map(|o| o.kind),
+                failure,
+                "{body}"
+            );
+            if failure.is_none() {
+                coverage.require_complete().unwrap();
+            }
+            if body == guard {
+                let mut fuel = 1_000_000;
+                pass(&ir, &coverage.inputs, &mut fuel).unwrap();
+                let mut short = 1_000_000 - fuel - 1;
+                assert_eq!(
+                    pass(&ir, &coverage.inputs, &mut short)
+                        .err()
+                        .unwrap()
+                        .2
+                        .code,
+                    "F1502"
+                );
+            }
+        }
+    }
 
     #[test]
     fn bundle_relations_are_local_to_validated_values() {

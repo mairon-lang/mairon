@@ -60,6 +60,7 @@ pub(crate) struct ValueFacts<T> {
     // Indexed by immutable fact slot so snapshots retain their own equation.
     equations: HashMap<usize, Equation>,
     partners: HashMap<usize, (usize, i128)>,
+    ordered: BTreeSet<(usize, usize)>,
 }
 
 impl<T> Default for ValueFacts<T> {
@@ -69,11 +70,27 @@ impl<T> Default for ValueFacts<T> {
             facts: HashMap::new(),
             equations: HashMap::new(),
             partners: HashMap::new(),
+            ordered: BTreeSet::new(),
         }
     }
 }
 
 impl<T> ValueFacts<T> {
+    pub(crate) fn order(&mut self, smaller: usize, larger: usize) {
+        if let (Some(&a), Some(&b)) = (self.versions.get(&smaller), self.versions.get(&larger)) {
+            if self.ordered.len() < 128 {
+                self.ordered.insert((a, b));
+            }
+        }
+    }
+
+    pub(crate) fn ordered(&self, smaller: usize, larger: usize) -> bool {
+        self.versions
+            .get(&smaller)
+            .zip(self.versions.get(&larger))
+            .is_some_and(|(&a, &b)| self.ordered.contains(&(a, b)))
+    }
+
     pub(crate) fn header(
         &mut self,
         version: usize,
@@ -144,6 +161,13 @@ impl<T> ValueFacts<T> {
     where
         T: Copy,
     {
+        // Arm-local slots can be reused after the join.
+        self.ordered = edge
+            .ordered
+            .iter()
+            .copied()
+            .filter(|(a, b)| self.facts.contains_key(a) && self.facts.contains_key(b))
+            .collect();
         for (origin, fact) in &mut self.facts {
             if let Some(incoming) = edge.facts.get(origin) {
                 *fact = *incoming;
@@ -161,6 +185,12 @@ impl<T> ValueFacts<T> {
         right: &Self,
         mut merge: impl FnMut(&mut T, &T, &T),
     ) {
+        self.ordered = left
+            .ordered
+            .intersection(&right.ordered)
+            .copied()
+            .filter(|(a, b)| self.facts.contains_key(a) && self.facts.contains_key(b))
+            .collect();
         for (slot, fact) in &mut self.facts {
             if let (Some(a), Some(b)) = (left.facts.get(slot), right.facts.get(slot)) {
                 merge(fact, a, b)

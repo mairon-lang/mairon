@@ -294,3 +294,50 @@ Proof.
 Qed.
 End StructuralWitness.
 
+(* A key denotes a sum of signed coefficients times immutable monomial
+   values. Origin resolution and checked machine arithmetic remain separate. *)
+From Coq Require Import ZArith.
+Section GuardBounds.
+Local Open Scope Z_scope.
+Definition evaluate_key (rho : nat -> Z) (terms : list (nat * Z)) :=
+  fold_right (fun t z => snd t * rho (fst t) + z) 0 terms.
+
+Lemma key_substitution : forall terms rho sigma,
+  (forall i k, In (i,k) terms -> rho i = sigma i) ->
+  evaluate_key rho terms = evaluate_key sigma terms.
+Proof.
+  induction terms as [|[i k] rest IH]; intros rho sigma H; simpl; auto.
+  rewrite (H i k (or_introl eq_refl)), (IH rho sigma); auto.
+  intros j c Hj. apply (H j c). right. exact Hj.
+Qed.
+
+Lemma key_subtraction : forall rho a b,
+  evaluate_key rho (a ++ map (fun t => (fst t, - snd t)) b) =
+  evaluate_key rho a - evaluate_key rho b.
+Proof.
+  intros rho a b. induction a as [|[i k] a IH].
+  - induction b as [|[j c] b IH]; simpl in *; lia.
+  - simpl in *. lia.
+Qed.
+
+Lemma combine_coefficients : forall (x a b z : Z),
+  a*x + (b*x + z) = (a+b)*x + z.
+Proof. intros. ring. Qed.
+
+Lemma normalized_comparison : forall (lhs rhs key constant : Z) (strict : bool),
+  lhs - rhs = key + constant ->
+  ((if strict then lhs < rhs else lhs <= rhs) <->
+   key <= -constant - (if strict then 1 else 0)).
+Proof. intros lhs rhs key constant [] H; simpl; lia. Qed.
+
+Lemma continuing_bound : forall (a b x y limit : Z) (arm : bool),
+  x <= a -> y <= b -> Z.max a b <= limit ->
+  (if arm then x else y) <= limit.
+Proof. intros a b x y limit [] Hx Hy H; lia. Qed.
+
+Lemma checked_extent : forall offset size capacity : nat,
+  (offset <= capacity)%nat ->
+  ((size <= capacity - offset)%nat <-> (offset + size <= capacity)%nat).
+Proof. intros. lia. Qed.
+End GuardBounds.
+

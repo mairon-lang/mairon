@@ -59,7 +59,7 @@ fn image(
         TermKind::Arithmetic(op, l, r) => {
             let x = image(l, replay, changing, roots)?;
             let y = image(r, replay, changing, roots)?;
-            replay.arithmetic(*op, x, y)
+            replay.arithmetic(*op, x, y, None)
         }
         TermKind::Record(op) => {
             let Operation::Path {

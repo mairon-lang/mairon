@@ -122,7 +122,7 @@ fn security_examples_reject_unsafe_changes() {
             "truetype",
             "main",
             "main",
-            "if length > font.length - 28 { return 256 }",
+            "if length > font.length - offset { return 256 }",
             "",
             "F1105",
             "bounds",
@@ -5247,6 +5247,108 @@ mod aggregate_returns {
     }
 
     #[test]
+    fn guarded_composite_results_replay_checked_affine_comparisons() {
+        let dir = fixture("guarded-results");
+        let signed = "type N=integer where itself>= -48 && itself<=48
+            bundle P{x:N y:N}where itself.x+itself.y<=48
+            function f(x:N,y:N)->P{
+                start a at x if a+y>=49{return P{x:0 y:0}}
+                bind saved to a set a to 48
+                return P{x:saved y:y}
+            }
+            function main()->integer{bind p to f(21,27) return p.x}";
+        build(&dir, &[("main.mai", signed)], 21);
+        for condition in ["x+y>cap", "cap<y+x", "y>cap-x", "x>cap-y"] {
+            let source = format!(
+                "type N=natural where itself<=48
+                bundle P{{x:N y:N cap:N}}where itself.x+itself.y<=itself.cap
+                function f(x:N,y:N,cap:N)->P{{
+                    if x>cap{{return P{{x:0 y:0 cap:0}}}}
+                    if y>cap{{return P{{x:0 y:0 cap:0}}}}
+                    if {condition}{{return P{{x:0 y:0 cap:0}}}}
+                    return P{{x:x y:y cap:cap}}
+                }}
+                function main()->natural{{bind p to f(21,27,48) return p.x}}"
+            );
+            build(&dir, &[("main.mai", &source)], 21);
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_guarded_constructions_publish_no_executable() {
+        let dir = fixture("guard-rejection");
+        let file = dir.join("main.mai");
+        let exe = dir.join(format!("invalid{}", std::env::consts::EXE_SUFFIX));
+        let predicate = "cannot establish aggregate bundle predicate";
+        for (guard, fields, reason) in [
+            ("", "x:x y:y", predicate),
+            ("if x+y<48{return 0}", "x:x y:y", predicate),
+            ("if x+y>49{return 0}", "x:x y:y", predicate),
+            ("if y>31-x{return 0}", "x:x y:y", "is below zero"),
+            ("if x+y>48{return 0}", "x:x y:x", predicate),
+            ("if x+y>48{return 0} set x to 48", "x:x y:y", predicate),
+            ("if flag{if x+y>48{return 0}}", "x:x y:y", predicate),
+            ("if x+y>48{return 0}", "x:y y:x", predicate),
+            (
+                "if x+y>48{return 0} start old at P{x:x y:y} set old to P{x:x y:48}",
+                "x:x y:y",
+                predicate,
+            ),
+        ] {
+            let source = format!(
+                "type N=natural where itself<=48
+                bundle P{{x:N y:N}}where itself.x+itself.y<=48 && itself.x<=32
+                function f(a:Array<N,2>,flag:bool)->natural{{
+                    start x at a[0] bind y to a[1] if x>32{{return 0}}
+                    {guard} bind p to P{{{fields}}} return p.x
+                }} function main()->natural{{return f([20,28],true)}}"
+            );
+            fs::write(&file, source).unwrap();
+            for command in ["check", "build"] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+                cmd.arg(command).arg(&file);
+                if command == "build" {
+                    cmd.arg("-o").arg(&exe);
+                }
+                let out = cmd.output().unwrap();
+                assert_eq!(out.status.code(), Some(1), "{guard}");
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(error.contains(reason), "{error}");
+                assert!(!exe.try_exists().unwrap());
+            }
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn truetype_aligned_ranges_match_the_last_payload_byte() {
+        let dir = fixture("font-ranges");
+        let font = include_str!("../examples/truetype/main.mai");
+        let decoder = include_str!("../examples/truetype/decoding.mai");
+        for start in (28..48).step_by(4) {
+            for size in 0..=49 - start {
+                let source = font.replace(
+                    "0, 0, 0, 28, 0, 0, 0, 4,",
+                    &format!("0, 0, 0, {start}, 0, 0, 0, {size},"),
+                );
+                let expected = if size == 0 || start + size > 48 {
+                    256
+                } else {
+                    65 + (start - 28) + size - 1
+                };
+                build(
+                    &dir,
+                    &[("main.mai", &source), ("decoding.mai", decoder)],
+                    expected,
+                );
+            }
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn security_examples_execute_and_replay() {
         let dir = fixture("security-examples");
         let heartbeat = include_str!("../examples/heartbeat/main.mai");
@@ -5264,6 +5366,7 @@ mod aggregate_returns {
             (batch, "4, 125", "8, 125", 1000),
             (batch, "4, 125", "65535, 65535", 1001),
             (font, "", "", 68),
+            (font, "0, 1, 0, 0, 0, 1", "0, 2, 0, 0, 0, 1", 256),
             (font, "0, 0, 0, 28", "0, 0, 0, 32", 72),
             (font, "0, 0, 0, 28", "0, 0, 0, 36", 76),
             (font, "0, 0, 0, 28", "0, 0, 0, 40", 80),

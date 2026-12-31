@@ -299,6 +299,8 @@ impl<'a> Checker<'a> {
                 None
             }
             Expr::Binary(op, a, b) => {
+                let nonnegative = matches!((op, a.as_ref(), b.as_ref()),
+                    (Arithmetic::Subtract, Expr::Local(x), Expr::Local(y)) if locals.ordered(*y, *x));
                 let hint = expected
                     .or_else(|| self.hint(a, locals))
                     .or_else(|| self.hint(b, locals));
@@ -311,10 +313,13 @@ impl<'a> Checker<'a> {
                 if a.family != b.family {
                     return Err("cannot mix natural and integer in arithmetic".into());
                 }
-                let res = a
-                    .range
-                    .arithmetic_with_exclusion(*op, b.range, a.family, !b.permits(0))
-                    .ok_or("cannot prove public arithmetic is defined across the input domain")?;
+                let res = if nonnegative {
+                    a.range.subtract(b.range, 0..=i128::MAX, a.family)
+                } else {
+                    a.range
+                        .arithmetic_with_exclusion(*op, b.range, a.family, !b.permits(0))
+                }
+                .ok_or("cannot prove public arithmetic is defined across the input domain")?;
                 // Equal trees can occur in several paths. Combine their
                 // proven results only after checking each path separately.
                 let mut operations = self.operations.borrow_mut();
@@ -418,6 +423,23 @@ impl<'a> Checker<'a> {
         for (index, arm) in arms.into_iter().enumerate() {
             let taken = index == 0;
             let mut arm_locals = locals.clone();
+            if let Exit::When {
+                condition: Expr::Compare(op, a, b),
+                ..
+            } = branch
+            {
+                if let (Expr::Local(x), Expr::Local(y)) = (a.as_ref(), b.as_ref()) {
+                    match if taken { *op } else { op.negated() } {
+                        Comparison::Less | Comparison::LessEqual => arm_locals.order(*x, *y),
+                        Comparison::Greater | Comparison::GreaterEqual => arm_locals.order(*y, *x),
+                        Comparison::Equal => {
+                            arm_locals.order(*x, *y);
+                            arm_locals.order(*y, *x);
+                        }
+                        Comparison::Unequal => {}
+                    }
+                }
+            }
             if let Some((id, op, k, original)) = narrowed {
                 let Some(range) = original.range.branch(op, k, taken) else {
                     continue;

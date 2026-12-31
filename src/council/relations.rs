@@ -2,11 +2,25 @@
 //! coordinates, never names of mutable storage. All arithmetic is partial.
 use super::structure::Proposition;
 use super::structure::Proposition::*;
+use crate::parser::Expression;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Form(i128, BTreeMap<usize, i128>);
 impl Form {
+    pub fn operand<'a>(
+        e: &Expression<'a>,
+        place: &mut impl FnMut(&Expression<'a>) -> Option<Self>,
+    ) -> Option<Self> {
+        match e {
+            Expression::Atom(n) if n.kind == "number" => Some(Self::literal(n.integer().ok()?)),
+            Expression::Binary(op, a, b) if matches!(op.text, "+" | "-") => {
+                Self::operand(a, place)?.combine(op.text, &Self::operand(b, place)?)
+            }
+            _ => place(e),
+        }
+    }
+
     pub fn arg(i: usize) -> Self {
         Self(0, [(i, 1)].into())
     }
@@ -43,8 +57,59 @@ impl Form {
 pub(crate) struct Context {
     equal: Vec<Form>,
     nonnegative: Vec<Form>,
+    // Constant-free form >= lower, only on continuing guard edges.
+    guards: BTreeMap<BTreeMap<usize, i128>, i128>,
 }
 impl Context {
+    pub fn resume(&mut self, mut edges: impl Iterator<Item = Self>) {
+        let Some(first) = edges.next() else { return };
+        self.guards = first.guards;
+        for other in edges {
+            self.guards.retain(|key, lo| {
+                if let Some(&rhs) = other.guards.get(key) {
+                    *lo = (*lo).min(rhs);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn lower(x: &Form, op: &str, y: &Form) -> Option<(BTreeMap<usize, i128>, i128)> {
+        let d = match op {
+            ">" | ">=" => x.combine("-", y)?,
+            "<" | "<=" => y.combine("-", x)?,
+            _ => return None,
+        };
+        let lo = i128::from(matches!(op, "<" | ">")).checked_sub(d.0)?;
+        (!d.1.is_empty()).then_some((d.1, lo))
+    }
+
+    pub fn guard(&mut self, x: &Form, op: &str, y: &Form, taken: bool) {
+        self.condition(x, op, y, taken);
+        let op = match (op, taken) {
+            ("<", false) => ">=",
+            (">", false) => "<=",
+            ("<=", false) => ">",
+            (">=", false) => "<",
+            (_, true) => op,
+            _ => return,
+        };
+        if let Some((key, lo)) = Self::lower(x, op, y) {
+            self.guards
+                .entry(key)
+                .and_modify(|k| *k = (*k).max(lo))
+                .or_insert(lo);
+        }
+    }
+
+    pub fn predicate(&self, x: &Form, op: &str, y: &Form) -> bool {
+        self.proves(x, op, y)
+            || Self::lower(x, op, y)
+                .is_some_and(|(key, lo)| self.guards.get(&key).is_some_and(|k| *k >= lo))
+    }
+
     pub fn assume(&mut self, p: &Proposition) {
         if let Binary(op, a, b) = p {
             if let (Some(x), Some(y)) = (Form::of(a), Form::of(b)) {

@@ -19,30 +19,12 @@ function read(font: Array<Byte, 48>) -> natural {
     bind length to decoding.big_endian(font[24], font[25], font[26], font[27])
     bind directory_end to 12 + count * 16
     if offset < directory_end { return 256 }
+    if offset >= font.length { return 256 }
+    if offset % 4 != 0 { return 256 }
     if length == 0 { return 256 }
+    if length > font.length - offset { return 256 }
 
-    // Split the aligned starts so Council can bound each remaining extent.
-    if offset == 28 {
-        if length > font.length - 28 { return 256 }
-        return last_byte(font, Table { offset: offset length: length })
-    }
-    if offset == 32 {
-        if length > font.length - 32 { return 256 }
-        return last_byte(font, Table { offset: offset length: length })
-    }
-    if offset == 36 {
-        if length > font.length - 36 { return 256 }
-        return last_byte(font, Table { offset: offset length: length })
-    }
-    if offset == 40 {
-        if length > font.length - 40 { return 256 }
-        return last_byte(font, Table { offset: offset length: length })
-    }
-    if offset == 44 {
-        if length > font.length - 44 { return 256 }
-        return last_byte(font, Table { offset: offset length: length })
-    }
-    return 256
+    return last_byte(font, Table { offset: offset length: length })
 }
 
 function main() -> natural {

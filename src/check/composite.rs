@@ -92,6 +92,7 @@ impl<'a> Value<'a> {
             out.push(Op::Set(self.term.clone(), src.term.clone()));
         }
         self.possible.clone_from(&src.possible);
+        self.form.clone_from(&src.form);
         for ((i, k, x), (j, l, y)) in self.fields.iter_mut().zip(&src.fields) {
             if *i != *j || *k != *l {
                 return Err(t.error("field identity mismatch"));
@@ -126,12 +127,16 @@ impl<'a> Value<'a> {
             return Err(t.error("incompatible handling obligations at join"));
         }
         self.possible.extend(&other.possible);
+        if self.form != other.form {
+            self.form = None;
+        }
         for ((_, _, x), (_, _, y)) in self.fields.iter_mut().zip(&other.fields) {
             x.join(y, t)?
         }
         Ok(())
     }
     fn forget(&mut self, types: &Map<&str, &Composite>) {
+        self.form = None;
         if let Some(d) = types.get(self.ty) {
             self.possible = (0..d.variants.len()).collect()
         }
@@ -263,7 +268,6 @@ impl<'a> Resolve<'a> {
             ));
             leaf.term = name;
             if mutable {
-                leaf.form = None;
                 leaf.parameter = None
             }
         })
@@ -405,7 +409,7 @@ impl<'a> Resolve<'a> {
         if a.form
             .as_ref()
             .zip(b.form.as_ref())
-            .is_some_and(|(x, y)| self.facts.proves(x, op.text, y))
+            .is_some_and(|(x, y)| self.facts.predicate(x, op.text, y))
             || self
                 .proposition(e, &env["itself"].1)
                 .is_some_and(|p| self.assumptions.contains(&p))
@@ -696,8 +700,7 @@ impl<'a> Resolve<'a> {
             ));
             index += 1;
         });
-        // Give each projection a fresh mathematical identity. Subsequent
-        // mutable captures clear it, just as for parameter snapshots.
+        // Each invocation gets fresh coordinates, even for identical domains.
         v.visit(&mut |x| {
             self.fresh += 1;
             x.parameter = Some(self.fresh);
@@ -758,6 +761,7 @@ impl<'a> Resolve<'a> {
                 self.bind(&mut v, false, true)
             }
             self.out.push(Op::Set(target.term.clone(), v.term));
+            target.form = v.form;
         }
         let mut node = &*root;
         self.contract(node)?;
@@ -830,7 +834,9 @@ impl<'a> Resolve<'a> {
                         .push(Op::Loop(guard.scalar(condition.site())?.clone()));
                     let mut iteration = env.clone();
                     self.refine(condition, &mut iteration, true)?;
+                    let before = self.facts.clone();
                     self.block(body, &mut iteration, ret)?;
+                    self.facts = before;
                     self.out.push(Op::End);
                 }
                 S::Close(t, _) => {
@@ -917,11 +923,13 @@ impl<'a> Resolve<'a> {
                 let right = self.guard(r, &yes_env)?;
                 self.out.push(Op::If(right));
                 self.refine(r, &mut yes_env, true)?;
+                let before = self.facts.clone();
                 if self.block(yes, &mut yes_env, ret)? {
                     for (name, (_, v)) in env {
                         v.join(&yes_env[name].1, ret)?
                     }
                 }
+                self.facts = before;
                 self.out.push(Op::End);
                 self.out.push(Op::End);
                 return Ok(true);
@@ -979,25 +987,36 @@ impl<'a> Resolve<'a> {
         } = exit
         {
             let mut scope = env.clone();
-            Self::place(l, &mut scope)
-                .and_then(|v| v.form.clone())
-                .zip(Self::place(r, &mut scope).and_then(|v| v.form.clone()))
+            let mut place = |e: &E<'a>| Self::place(e, &mut scope)?.form.clone();
+            Form::operand(l, &mut place)
+                .zip(Form::operand(r, &mut place))
                 .map(|(x, y)| (x, op.text, y))
+        } else if let Exit::If {
+            name, op, bound, ..
+        } = exit
+        {
+            env[name.text]
+                .1
+                .form
+                .clone()
+                .map(|x| (x, op.text, Form::literal(*bound)))
         } else {
             None
         };
         if let Some((x, op, y)) = &guard_fact {
-            self.facts.condition(x, op, y, true)
+            self.facts.guard(x, op, y, true)
         }
         let y = self.block(yes, &mut yes_env, ret)? && yt;
         self.out.push(Op::End);
         self.out.push(Op::Else);
-        self.facts = before.clone();
+        let taken = std::mem::replace(&mut self.facts, before.clone());
         if let Some((x, op, y)) = &guard_fact {
-            self.facts.condition(x, op, y, false)
+            self.facts.guard(x, op, y, false)
         }
         let n = self.block(no, &mut no_env, ret)? && nt;
-        self.facts = before;
+        let excluded = std::mem::replace(&mut self.facts, before);
+        self.facts
+            .resume(y.then_some(taken).into_iter().chain(n.then_some(excluded)));
         self.out.push(Op::End);
         for (name, (_, v)) in env {
             if y {

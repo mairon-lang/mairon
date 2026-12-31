@@ -459,7 +459,7 @@ impl Replay<'_, '_> {
         key: usize,
     ) -> Option<Word> {
         if !self.collections.checked.contains(&root) {
-            self.predicate(d, root, true)?;
+            self.predicate(d, root, None)?;
             self.collections.checked.insert(root);
         }
         self.numerical_field(root, key, false)
@@ -468,7 +468,7 @@ impl Replay<'_, '_> {
         &mut self,
         d: &crate::parser::Composite<'_>,
         root: usize,
-        established: bool,
+        construction: Option<&Locals>,
     ) -> Option<()> {
         use crate::parser::Expression as E;
         fn operand(
@@ -476,6 +476,7 @@ impl Replay<'_, '_> {
             d: &crate::parser::Composite<'_>,
             root: usize,
             e: &E<'_>,
+            construction: Option<&Locals>,
         ) -> Option<Word> {
             replay.spend(1)?;
             replay.spend(1)?;
@@ -499,9 +500,9 @@ impl Replay<'_, '_> {
                         "*" => Arithmetic::Multiply,
                         _ => return None,
                     };
-                    let a = operand(replay, d, root, l)?;
-                    let b = operand(replay, d, root, r)?;
-                    replay.arithmetic(arithmetic, a, b)?
+                    let a = operand(replay, d, root, l, construction)?;
+                    let b = operand(replay, d, root, r, construction)?;
+                    replay.arithmetic(arithmetic, a, b, construction)?
                 }
                 _ => return None,
             };
@@ -520,12 +521,12 @@ impl Replay<'_, '_> {
                 pending.extend([l.as_ref(), r.as_ref()]);
                 continue;
             }
-            let left = operand(self, d, root, l)?;
-            let right = operand(self, d, root, r)?;
+            let left = operand(self, d, root, l, construction)?;
+            let right = operand(self, d, root, r, construction)?;
             let (a, b) = (left.range, right.range);
             let cmp = Comparison::resolve(*op).ok()?;
             let relation = left.offset.zip(right.offset).map(|(a, b)| (a, cmp, b));
-            if established {
+            let Some(locals) = construction else {
                 if let Some(key) = relation {
                     self.collections.predicates.insert(key);
                 }
@@ -547,7 +548,7 @@ impl Replay<'_, '_> {
                 self.collections.bound(left, x)?;
                 self.collections.bound(right, y)?;
                 continue;
-            }
+            };
             if self.collections.relates(left, cmp, right) {
                 continue;
             }
@@ -561,6 +562,14 @@ impl Replay<'_, '_> {
                 _ => false,
             };
             if !ok {
+                self.spend(1)?;
+                if self
+                    .arithmetic_origins
+                    .comparison(left, cmp, right)
+                    .is_some_and(|goal| locals.bounds.implies(goal))
+                {
+                    continue;
+                }
                 return None;
             }
         }
@@ -630,7 +639,7 @@ impl Replay<'_, '_> {
                     self.collections.fields.insert((id, k.offset), child);
                 }
                 self.collections.leaves.insert(id, leaves.into());
-                self.predicate(declaration, id, false)?;
+                self.predicate(declaration, id, Some(locals))?;
                 self.collections.checked.insert(id);
                 Some(Component::Root(id))
             }
@@ -666,7 +675,7 @@ impl Replay<'_, '_> {
                             // Opaque parameter, call, join and loop roots have the
                             // declared invariant, never the identity of a prior root.
                             if !self.collections.checked.contains(&root) {
-                                self.predicate(d, root, true)?;
+                                self.predicate(d, root, None)?;
                                 self.collections.checked.insert(root);
                             }
                             self.spend(d.fields.len() + d.variants.len())?;
@@ -776,7 +785,7 @@ impl Replay<'_, '_> {
                             }
                             self.collections.replace(next, parent, key, current);
                             self.collections.fields.insert((next, key), current);
-                            self.predicate(d, next, false)?;
+                            self.predicate(d, next, Some(locals))?;
                             self.collections.checked.insert(next);
                         } else {
                             let i = coordinate?;
