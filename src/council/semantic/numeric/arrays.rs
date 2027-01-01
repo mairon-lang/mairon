@@ -134,6 +134,13 @@ pub(super) struct Collections {
 }
 
 impl Collections {
+    pub(super) fn preserve_field(&mut self, before: usize, head: usize, exit: usize, key: usize) {
+        if let Some(&field) = self.fields.get(&(before, key)) {
+            self.fields.insert((head, key), field);
+            self.fields.insert((exit, key), field);
+        }
+    }
+
     // Only ranges cross a call. Tags, identities and relational facts remain
     // local to their input row and still require the usual projection proofs.
     pub(super) fn receive(&mut self, root: usize, summary: Option<&std::rc::Rc<Leaves>>) {
@@ -250,6 +257,27 @@ impl Collections {
         usize::MAX
             .checked_sub(self.allocated)
             .filter(|id| *id > usize::MAX / 2)
+    }
+
+    pub(super) fn sweep_field(
+        &mut self,
+        before: usize,
+        head: usize,
+        exit: usize,
+        key: usize,
+        region: Region,
+    ) -> Option<()> {
+        let initial = match self.fields.get(&(before, key)) {
+            Some(Component::Root(root)) => *root,
+            Some(_) => return None,
+            None => self.project(before, key, false)?,
+        };
+        let current = self.fresh_root()?;
+        let final_root = self.fresh_root()?;
+        self.sweep(current, final_root, initial, region.site, region);
+        self.fields.insert((head, key), Component::Root(current));
+        self.fields.insert((exit, key), Component::Root(final_root));
+        Some(())
     }
 
     pub(super) fn sweep(
@@ -429,6 +457,26 @@ fn equal(a: Word, b: Word, locals: &Locals, edge: Option<(Guard, usize)>) -> Opt
 impl Replay<'_, '_> {
     // Only opaque fields acquire a new identity. A copied or replaced field
     // keeps the word (including any refinement and origin) already proved for it.
+    pub(super) fn loop_field(
+        &mut self,
+        before: usize,
+        head: usize,
+        exit: usize,
+        key: usize,
+        writes: Range,
+    ) -> Option<()> {
+        if let Type::Num(family, None) = self.ir.records.fields[&key] {
+            let range = self.numerical_field(before, key, false)?.range.join(writes);
+            for root in [head, exit] {
+                let word = Word::ranged(family, range).with_origin(Origin::Field(root, key));
+                self.collections
+                    .fields
+                    .insert((root, key), Component::Scalar(Some(word)));
+            }
+        }
+        Some(())
+    }
+
     fn numerical_field(&mut self, root: usize, key: usize, payload: bool) -> Option<Word> {
         self.spend(1)?;
         if let Some(&field) = self.collections.fields.get(&(root, key)) {

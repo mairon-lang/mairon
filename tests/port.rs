@@ -5410,6 +5410,8 @@ mod aggregate_returns {
                 102,
             ),
             (calculator, "operand: 3", "operand: 0", 103),
+            (calculator, "operand: -7", "operand: -100", -34),
+            (calculator, "operand: -7", "operand: 100", 33),
             (calculator, "operand: -7", "operand: 7", 2),
             (calculator, "operand: -7", "operand: 0", 0),
             (calculator, "operand: 3", "operand: -3", 3),

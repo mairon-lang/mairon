@@ -123,6 +123,43 @@ Lemma inductive_safety : forall d (run : nat -> value),
   forall n, valid d (run n).
 Proof. intros d run init step n. induction n; auto. exact (proj2 (step n IHn)). Qed.
 
+(* A trace ends at the actual transfer point. The empty trace includes a
+   false initial guard; a final write may precede a break or return. *)
+Section BundleTrace.
+Variable d : nat.
+Variable kept : nat -> Prop.
+Variable invoke : value -> value -> Prop.
+Hypothesis result_contract : forall input output,
+  valid d input -> invoke input output -> valid d output.
+
+Inductive transfer : value -> value -> Prop :=
+| rebuild : forall old fields args,
+    schema d None = Some fields ->
+    Forall2 (fun (p : A -> Prop) a => p a) fields args ->
+    contract (make d None args) ->
+    transfer old (make d None args)
+| call_result : forall old result, invoke old result -> transfer old result.
+
+Inductive trace : value -> value -> Prop :=
+| stop : forall v, trace v v
+| advance : forall old next final,
+    transfer old next ->
+    (forall i, kept i -> nth_error (payload old) i = nth_error (payload next) i) ->
+    trace next final -> trace old final.
+
+Theorem bundle_exit : forall initial final, trace initial final ->
+  valid d initial -> valid d final /\
+  forall i, kept i -> nth_error (payload initial) i = nth_error (payload final) i.
+Proof.
+  intros initial final H. induction H as [v|old next final T K R IH]; intro V.
+  - split; auto.
+  - assert (N : valid d next).
+    { destruct T; [eapply constructed | eapply result_contract]; eauto. }
+    destruct (IH N) as [F E]. split; auto.
+    intros i P. rewrite (K i P). apply E; assumption.
+Qed.
+End BundleTrace.
+
 (* An observer may see a tag only if the tag itself is public. Obligations
    include those carried by the discriminator and all active fields. *)
 Variable obligations : A -> list nat.

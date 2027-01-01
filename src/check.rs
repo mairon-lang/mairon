@@ -787,16 +787,16 @@ struct Binding<'a> {
     moved: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Sweep {
+    before: usize,
+    region: crate::council::semantic::numeric::Region,
+    header: bool,
+}
+
 #[derive(Clone, Default)]
 struct Facts {
-    regions: HashMap<
-        usize,
-        (
-            usize,
-            crate::council::semantic::numeric::Region,
-            Option<usize>,
-        ),
-    >,
+    regions: HashMap<(usize, Option<usize>), Sweep>,
     // Diagnostic provenance only. These sets never enter the solver query.
     calls: CallDependencies,
     // A satisfying model may describe an overapproximation of a loop state.
@@ -905,6 +905,42 @@ impl CallDependencies {
 }
 
 impl Facts {
+    fn collection_path(id: usize, field: Option<usize>) -> String {
+        match field {
+            Some(key) => format!("(select field{key} arr{id})"),
+            None => format!("arr{id}"),
+        }
+    }
+
+    fn observe_region(&mut self, id: usize, field: Option<usize>, i: &str, v: &str) {
+        let Some(&Sweep {
+            before,
+            region,
+            header,
+        }) = self.regions.get(&(id, field))
+        else {
+            return;
+        };
+        let before = Self::collection_path(before, field);
+        let (lo, hi) = (
+            solver::smt_int(region.positions.0),
+            solver::smt_int(region.positions.1),
+        );
+        let (a, b) = (
+            solver::smt_int(region.values.0),
+            solver::smt_int(region.values.1),
+        );
+        let op = if region.forward { "<" } else { ">" };
+        let tag = if header { "body" } else { "exit" };
+        let visited = format!(
+            "({op} {i} (+ {tag}{}_{} {}))",
+            region.site,
+            region.driver,
+            solver::smt_int(region.offset)
+        );
+        self.assume(format!("(ite (and {visited} (<= {lo} {i}) (<= {i} {hi})) (and (<= {a} {v}) (<= {v} {b})) (= {v} (select {before} {i})))"));
+    }
+
     fn sort(mut leaf: Type<'_>) -> String {
         let mut rank = 0;
         while let Type::Array(inner) = leaf {
@@ -1483,17 +1519,36 @@ impl<'a> Checker<'a, '_> {
                     let (a, b) = (solver::smt_int(bounds.lo), solver::smt_int(bounds.hi));
                     claims.push(format!("(and (<= {a} {expr}) (<= {expr} {b}))"));
                 }
-                Value::Array(_, id) => {
-                    let roots = &cycle.arrays[&edge.binding];
-                    if let Some(r) = roots.region {
+                Value::Array(_, id) | Value::Record(_, id) => {
+                    // Constructors and path updates discharge the contract before
+                    // publication. Copies and calls transport it by nominal identity.
+                    if let Value::Record(d, _) = &slot.value {
+                        if !matches!(slot.declaration.ty, Type::Record(expected)
+                            if std::ptr::eq(*d, expected) && d.variants.is_empty())
+                        {
+                            return Err(site.error("unsupported loop state"));
+                        }
+                    }
+                    let roots = cycle
+                        .arrays
+                        .get(&edge.binding)
+                        .ok_or_else(|| site.error("missing aggregate loop invariant"))?;
+                    for (key, r) in roots.regions() {
                         let index = format!(
                             "(+ body{header}_{} {})",
                             r.driver,
                             solver::smt_int(r.offset)
                         );
                         let (a, b) = (solver::smt_int(r.values.0), solver::smt_int(r.values.1));
-                        let v = format!("(select arr{id} coordinate)");
-                        claims.push(format!("(ite (= coordinate {index}) (and (<= {a} {v}) (<= {v} {b})) (= {v} (select arr{} coordinate)))",roots.head));
+                        let v = format!("(select {} coordinate)", Facts::collection_path(*id, key));
+                        let head = Facts::collection_path(roots.head, key);
+                        claims.push(format!("(ite (= coordinate {index}) (and (<= {a} {v}) (<= {v} {b})) (= {v} (select {head} coordinate)))"));
+                    }
+                    for key in &roots.preserved {
+                        claims.push(format!(
+                            "(= (select field{key} arr{id}) (select field{key} arr{}))",
+                            roots.head
+                        ));
                     }
                 }
                 Value::Bool(_) => (),
@@ -1648,9 +1703,12 @@ impl<'a> Checker<'a, '_> {
                             let roots = cycle
                                 .and_then(|s| s.arrays.get(&edge.binding))
                                 .ok_or_else(|| site.error("missing collection loop invariant"))?;
-                            let (head, exit, region) = (roots.head, roots.exit, roots.region);
+                            let (head, exit) = (roots.head, roots.exit);
                             for (frame, id) in [(&mut iteration, head), (&mut state, exit)] {
                                 frame.facts.declare(&format!("arr{id}"), &Facts::sort(ty));
+                                for key in &roots.preserved {
+                                    frame.facts.assume(format!("(= (select field{key} arr{id}) (select field{key} arr{before}))"));
+                                }
                                 frame.facts.calls.loop_arrays.insert(id);
                                 frame
                                     .facts
@@ -1661,12 +1719,23 @@ impl<'a> Checker<'a, '_> {
                                     _ => return Err(site.error("invalid aggregate header")),
                                 };
                             }
-                            if let Some(r) = region {
-                                iteration
-                                    .facts
-                                    .regions
-                                    .insert(head, (before, r, Some(site.offset)));
-                                state.facts.regions.insert(exit, (before, r, None));
+                            for (key, r) in roots.regions() {
+                                iteration.facts.regions.insert(
+                                    (head, key),
+                                    Sweep {
+                                        before,
+                                        region: r,
+                                        header: true,
+                                    },
+                                );
+                                state.facts.regions.insert(
+                                    (exit, key),
+                                    Sweep {
+                                        before,
+                                        region: r,
+                                        header: false,
+                                    },
+                                );
                             }
                             state.locals.get_mut(&edge.binding).unwrap().version = edge.output;
                             continue;
@@ -2286,25 +2355,7 @@ help: return a value satisfying the declared result type '{result}'"
                     state.facts.calls.terms.insert(v.clone());
                 }
                 state.facts.assume(format!("(= {v} {path})"));
-                if let Some(&(before, region, header)) = state.facts.regions.get(&id) {
-                    let (lo, hi) = (
-                        solver::smt_int(region.positions.0),
-                        solver::smt_int(region.positions.1),
-                    );
-                    let (a, b) = (
-                        solver::smt_int(region.values.0),
-                        solver::smt_int(region.values.1),
-                    );
-                    let op = if region.forward { "<" } else { ">" };
-                    let tag = if header.is_some() { "body" } else { "exit" };
-                    let visited = format!(
-                        "({op} {i} (+ {tag}{}_{} {}))",
-                        region.site,
-                        region.driver,
-                        solver::smt_int(region.offset)
-                    );
-                    state.facts.assume(format!("(ite (and {visited} (<= {lo} {i}) (<= {i} {hi})) (and (<= {a} {v}) (<= {v} {b})) (= {v} (select arr{before} {i})))"));
-                }
+                state.facts.observe_region(id, None, i, v);
                 Ok(result)
             }
             TermKind::Bool(value) => Ok(Value::Bool(value.to_string())),

@@ -1805,6 +1805,60 @@ mod tests {
     }
 
     #[test]
+    fn bundle_induction_requires_the_same_field_on_every_edge() {
+        let source = "type N=natural where itself<=2
+            bundle Row{data:Array<N,2> slot:N other:N}
+            function f(n:N)->natural{
+                start a at Row{data:[0,1] slot:1 other:2}
+                bind b to Row{data:[0,1] slot:2 other:1}
+                start i at 0
+                while i<n{
+                    set a.data[i] to i
+                    if i==1 {set a.other to 2}
+                    set i to i+1
+                }
+                return a.data[a.slot]
+            }";
+        for (from, to, expected) in [
+            ("a.slot", "a.slot", None),
+            ("a.slot", "a.other", Some("array index")),
+            ("a.slot", "b.slot", Some("array index")),
+            ("a.other to 2", "a.slot to 2", Some("array index")),
+            ("a.other to 2", "a to b", Some("array index")),
+            ("a.other to 2", "a.other to 3", Some("aggregate field")),
+        ] {
+            let text = source.replace(from, to);
+            let tokens = crate::lexer::lex(&text).unwrap();
+            let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+            let imports = [HashMap::new()];
+            let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+            let mut fuel = 1_000_000;
+            let coverage = pass(&ir, &Inputs::new(), &mut fuel).unwrap();
+            assert_eq!(
+                coverage.forge_checked.first().map(|o| o.kind),
+                expected,
+                "{to}"
+            );
+            if expected.is_some() {
+                assert!(coverage.require_complete().is_err());
+            } else {
+                coverage.require_complete().unwrap();
+                let mut exact = 1_000_000 - fuel;
+                let mut short = exact - 1;
+                pass(&ir, &Inputs::new(), &mut exact)
+                    .unwrap()
+                    .require_complete()
+                    .unwrap();
+                assert_eq!(exact, 0);
+                assert_eq!(
+                    pass(&ir, &Inputs::new(), &mut short).err().unwrap().2.code,
+                    "F1502"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cyclic_replay_spends_one_shared_budget_across_functions_and_passes() {
         let text = "function f(a:Array<bool,3>)->bool {start i at 0 while i<a.length {bind x to a[i] set i to i+1} return true}
                     function g(a:Array<bool,3>)->bool {start i at 0 start b at a while i<a.length {set b[i] to false set i to i+1} return b[1]}";

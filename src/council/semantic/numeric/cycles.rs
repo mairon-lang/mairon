@@ -22,6 +22,17 @@ pub(crate) struct Roots {
     pub head: usize,
     pub exit: usize,
     pub region: Option<Region>,
+    pub field_regions: Vec<(usize, Region)>,
+    pub preserved: Vec<usize>,
+}
+
+impl Roots {
+    pub(crate) fn regions(&self) -> impl Iterator<Item = (Option<usize>, Region)> + '_ {
+        self.region
+            .into_iter()
+            .map(|r| (None, r))
+            .chain(self.field_regions.iter().map(|&(key, r)| (Some(key), r)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +156,42 @@ enum Index {
 }
 
 type Store = (Index, Shift);
+type FieldChanges = std::collections::BTreeMap<usize, FieldChange>;
+
+#[derive(Clone, Copy)]
+enum FieldChange {
+    Preserved,
+    Constants(Range),
+    Store(Store),
+    Unknown,
+}
+
+impl FieldChange {
+    fn include(&mut self, value: &Term<'_>, version: usize, key: usize) {
+        use crate::check::typed::records::{Operation, Step};
+        if let TermKind::Record(op) = &value.kind {
+            if let Operation::Path {
+                owner,
+                steps,
+                value: None,
+            } = op.as_ref()
+            {
+                if owner.version == version
+                    && matches!(steps.as_slice(), [Step::Field(_, k)] if k.offset == key)
+                {
+                    return;
+                }
+            }
+        }
+        *self = match (*self, &value.kind) {
+            (Self::Preserved, TermKind::Literal(n)) => Self::Constants(Range::literal(*n)),
+            (Self::Constants(r), TermKind::Literal(n)) => {
+                Self::Constants(r.join(Range::literal(*n)))
+            }
+            _ => Self::Unknown,
+        };
+    }
+}
 
 #[derive(Default)]
 struct Transition<'a> {
@@ -159,6 +206,7 @@ struct Transition<'a> {
     returns: bool,
     // A unique unconditional store may describe a swept interval.
     stores: HashMap<usize, Option<Store>>,
+    fields: HashMap<usize, Option<FieldChanges>>,
 }
 
 impl Transition<'_> {
@@ -345,6 +393,7 @@ impl Transition<'_> {
                     replay.spend(carried.len())?;
                     for u in carried {
                         self.stores.insert(u.binding, None);
+                        self.fields.insert(u.binding, None);
                     }
                     self.returns = true;
                     continue;
@@ -359,6 +408,74 @@ impl Transition<'_> {
                 _ => None,
             };
             if let Instruction::Set(x, _) = stmt {
+                if let Type::Record(d) = x.declaration.ty {
+                    use crate::check::typed::records::{Operation, Step};
+                    replay.spend(d.fields.len() + 1)?;
+                    let store = match &e.kind {
+                        TermKind::Record(op) if outer => match op.as_ref() {
+                            Operation::Path {
+                                steps,
+                                value: Some(v),
+                                ..
+                            } if matches!(v.ty, Type::Num(..)) => match steps.as_slice() {
+                                [Step::Field(..), Step::Index(_, index, _)] => self
+                                    .coordinate(index, replay, locals)
+                                    .zip(self.expr(v, replay, locals)),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let changes =
+                        self.fields
+                            .entry(x.declaration.name.offset)
+                            .or_insert_with(|| {
+                                Some(
+                                    d.fields
+                                        .iter()
+                                        .map(|(k, _)| (k.offset, FieldChange::Preserved))
+                                        .collect(),
+                                )
+                            });
+                    if let Some(fields) = changes {
+                        match &e.kind {
+                            TermKind::Read(y) if y.version == x.version => (),
+                            TermKind::Record(op) => match op.as_ref() {
+                                Operation::Path {
+                                    owner,
+                                    steps,
+                                    value: Some(v),
+                                } if owner.version == x.version => {
+                                    let Step::Field(_, k) = steps.first()? else {
+                                        return None;
+                                    };
+                                    let change = fields.get_mut(&k.offset)?;
+                                    if steps.len() == 1 {
+                                        change.include(v, x.version, k.offset);
+                                    } else if matches!(change, FieldChange::Preserved) {
+                                        *change =
+                                            store.map_or(FieldChange::Unknown, FieldChange::Store);
+                                    } else {
+                                        *change = FieldChange::Unknown;
+                                    }
+                                }
+                                Operation::Build {
+                                    fields: values,
+                                    variant: None,
+                                    ..
+                                } => {
+                                    replay.spend(values.len())?;
+                                    for (_, k, v) in values {
+                                        fields.get_mut(&k.offset)?.include(v, x.version, k.offset);
+                                    }
+                                }
+                                _ => *changes = None,
+                            },
+                            _ => *changes = None,
+                        }
+                    }
+                }
                 if matches!(x.declaration.ty, Type::Array(_)) {
                     let sweep = write.filter(|_| outer && matches!(e.kind, TermKind::Update(_)));
                     self.stores
@@ -674,8 +791,9 @@ impl Replay<'_, '_> {
                 let head = self.collections.fresh_root()?;
                 let exit = self.collections.fresh_root()?;
                 self.spend(1)?;
-                let region = sweep.and_then(|(driver, output, start, stop, step, active)| {
-                    let (Index::Affine(base, offset), value) = (*t.stores.get(&u.binding)?)? else {
+                let region_for = |store: Store| {
+                    let (driver, output, start, stop, step, active) = sweep?;
+                    let (Index::Affine(base, offset), value) = store else {
                         return None;
                     };
                     if base != Some(driver) {
@@ -704,7 +822,36 @@ impl Replay<'_, '_> {
                         driver: output,
                         offset,
                     })
-                });
+                };
+                let region = t
+                    .stores
+                    .get(&u.binding)
+                    .copied()
+                    .flatten()
+                    .and_then(region_for);
+                let mut preserved = Vec::new();
+                let mut field_regions = Vec::new();
+                if let Some(Some(fields)) = t.fields.remove(&u.binding) {
+                    self.spend(fields.len())?;
+                    for (key, change) in fields {
+                        match change {
+                            FieldChange::Preserved => {
+                                self.collections.preserve_field(before, head, exit, key);
+                                preserved.push(key);
+                            }
+                            FieldChange::Constants(r) => {
+                                self.loop_field(before, head, exit, key, r)?;
+                            }
+                            FieldChange::Store(store) => {
+                                if let Some(r) = region_for(store) {
+                                    self.collections.sweep_field(before, head, exit, key, r)?;
+                                    field_regions.push((key, r));
+                                }
+                            }
+                            FieldChange::Unknown => (),
+                        }
+                    }
+                }
                 cycle.arrays.insert(
                     u.binding,
                     Roots {
@@ -712,6 +859,8 @@ impl Replay<'_, '_> {
                         head,
                         exit,
                         region,
+                        field_regions,
+                        preserved,
                     },
                 );
                 self.collections.roots.insert(u.input, head);

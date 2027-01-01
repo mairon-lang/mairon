@@ -5,6 +5,8 @@ description: Write, review, and check Mairon .mai programs with Forge. Use when 
 
 # Write checked Mairon
 
+Carry a mutable public bundle through a loop with `start` and replace it with `set` when fields change together. The right-hand side reads the preceding version. Exclude other alternatives before installing a returned payload, as in the [PDF calculator](../../examples/pdf-calculator/main.mai).
+
 Keep the entire import graph pure and public when any module uses an array. Use fixed-length arrays with `forge check`, `forge build`, and `forge verify` in pure modules. Nest arrays and public copyable composites. Use finite named refinements for numerical leaves of immutable parameters. Match every dimension and nominal type at calls and returns. Annotate empty lists. Prove both bounds and intermediate arithmetic at every bracket. Guard Either payloads by selecting their alternative or excluding all others. Use `bind` for snapshots and `start` for independently mutable values. A write checks indices before evaluating the replacement against the old value. Preserve enclosing predicates. Use related fields from the same element and version: a sum guaranteed for one bundle need not hold across two. Ordinary non-generic array functions over scalars and refinements can be exported and imported across modules; module-local composites and generics remain local. Native builds enforce a 4088-byte per-function stack frame limit and 4096-byte code limit without unrolling loops.
 
 Validate a range once before building its bundle. Reject `offset > capacity` before subtracting, then reject `length > capacity - offset`. The continuing path proves `offset + length <= capacity` for those values. See the [TrueType example](../../examples/truetype/main.mai).

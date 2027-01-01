@@ -551,6 +551,148 @@ const ALLOCATIONS: &str = "type Total=natural where itself==100
     }";
 
 #[test]
+fn bundle_loop_sweep_is_local_to_the_written_array_version() {
+    let source = "type N=natural where itself<=9
+        type Bit=natural where itself<=1
+        bundle Table{left:Array<N,2> right:Array<N,2>}
+        function last()->Bit{
+            start t at Table{left:[9,9] right:[8,8]}
+            bind old to t
+            start i at 0
+            while i<2 {set t.left[i] to i set i to i+1}
+            return t.left[1]
+        }
+        function main()->natural{return last()}";
+    build_run_and_verify("bundle-sweep", source, "1");
+    let dir = temp_dir("bundle-sweep-path");
+    let file = dir.join("main.mai");
+    for wrong in ["old.left[1]", "t.right[1]"] {
+        fs::write(&file, source.replace("t.left[1]", wrong)).unwrap();
+        let out = Command::new(forge_bin())
+            .arg("check")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{wrong}");
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("return"), "{message}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bundle_loop_transfers_preserve_snapshots_and_sibling_fields() {
+    let source = "type N=natural where itself<=9
+        bundle Pair{x:N y:N}where itself.x+itself.y==9
+        bundle Frame{data:Array<N,2> slot:N count:natural}
+        function flip(p:Pair)->Pair{return Pair{x:p.y y:p.x}}
+        function run(n:N)->natural{
+            start p at Pair{x:2 y:7}
+            start q at Pair{x:1 y:8}
+            start a at Frame{data:[3,4] slot:1 count:0}
+            bind initial to a
+            start i at 0
+            while i<n{
+                set i to i+1
+                if i==2 {continue}
+                if i==5 {break}
+                bind old to p
+                set p to Pair{x:p.y y:p.x}
+                if i==3 {set p to old}
+                set q to flip(q)
+                set a.data[a.slot] to p.x
+                set a.count to 5
+                if i==4 {break}
+            }
+            return p.x*10000+q.x*1000+initial.data[1]*100+a.data[a.slot]*10+a.count
+        }
+        function main()->natural{return run(0)+run(4)}";
+    // 21440 + 28425: iterations 1, 3 and 4 flip q, only 1 and 4 flip p.
+    build_run_and_verify("bundle-transfers", source, "49865");
+}
+
+#[test]
+fn bundle_loop_specializations_and_replacement_order() {
+    let source = "type Byte=natural where itself<=255
+        type Wide=natural where itself<=65535
+        bundle Row<T>{data:Array<T,2> flag:bool}
+        function main()->natural{
+            start a at Row<Byte>{data:[1,2] flag:false}
+            start b at Row<Wide>{data:[300,400] flag:true}
+            bind saved to b
+            start i at 0
+            while i<3{
+                set a to Row<Byte>{data:[a.data[1],a.data[0]] flag:true}
+                set b.data to [b.data[1],b.data[0]]
+                if i==1 {set b to saved}
+                set i to i+1
+            }
+            if a.flag {return a.data[0]+b.data[0]+saved.data[0]}
+            return 0
+        }";
+    let (image, _) = build_run_and_verify("bundle-order", source, "702");
+    let (prefix, program) = array_subject(&image);
+    let bound = r#""Constant":{"value":400,"#;
+    assert_eq!(program.matches(bound).count(), 1);
+    let edited = program.replace(bound, r#""Constant":{"value":401,"#);
+    let subject = [prefix, edited.as_bytes()].concat();
+    let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
+    assert_eq!(rejected.status.code(), Some(1));
+    let reason = String::from_utf8_lossy(&rejected.stderr);
+    assert!(reason.contains("disagrees with source"), "{reason}");
+}
+
+#[test]
+fn bundle_loop_rejects_invalid_transitions_before_publication() {
+    let dir = temp_dir("bundle-obligations");
+    let file = dir.join("main.mai");
+    let exe = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    let source = "type N=natural where itself<=2
+        bundle State{a:Array<N,2> x:N y:N}where itself.x+itself.y==2
+        function main()->natural{
+            start p at State{a:[1,2] x:0 y:2}
+            start i at 0
+            while i<2{
+                if i==1 {set p to State{a:[2,1] x:2 y:0}}
+                set i to i+1
+            }
+            return p.a[0]
+        }";
+    let calculator = include_str!("../examples/pdf-calculator/main.mai");
+    for (text, reason) in [
+        (source.replace("x:0 y:2", "x:1 y:2"), "bundle predicate"),
+        (source.replace("x:2 y:0", "x:2 y:1"), "bundle predicate"),
+        (
+            source.replace("set i to", "set p.x to 1 set i to"),
+            "bundle predicate",
+        ),
+        (source.replace("p.a[0]", "p.a[p.x]"), "index"),
+        (
+            calculator.replace("if result == Step<Number>.Full { return 101 }", ""),
+            "active alternative",
+        ),
+    ] {
+        fs::write(&file, text).unwrap();
+        for action in ["check", "build"] {
+            let mut command = Command::new(forge_bin());
+            command.args(["--json", action]).arg(&file);
+            if action == "build" {
+                command.arg("-o").arg(&exe);
+            }
+            let out = command.output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{action}: {reason}");
+            let message = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                message.contains("bounds") && message.contains(reason),
+                "{message}"
+            );
+            assert!(!exe.exists());
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn guarded_bundle_construction_tracks_versions_and_capacity() {
     let source = "type N=natural where itself<=48
         bundle Input{x:N y:N}

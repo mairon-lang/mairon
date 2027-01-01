@@ -1,6 +1,7 @@
 # Security Case Studies
 
-These examples model documented software vulnerabilities and show how Forge, Mairon's compiler, rejects unsafe code at compile time. They are small models of failure classes, not exploit reproductions or claims about the security of the original applications.
+> [!NOTE]
+> These examples model documented software vulnerabilities and show how Forge, Mairon's compiler, rejects unsafe code at compile time. They are small models of failure classes, not exploit reproductions or claims about the security of the original applications.
 
 Start with [heartbeat](heartbeat/main.mai). The program rejects malformed requests at runtime. Forge rejects source code at compile time when it cannot prove the required bounds.
 
@@ -85,9 +86,3 @@ Run the full regression suite—including hosted credential tests and rejected e
 ```sh
 cargo test --offline --test port security_examples
 ```
-
-## Current Proof Limits
-
-* **PDF Calculator:** Forge cannot yet carry a mutable stack bundle across loop iterations, so the example uses explicit `depths` tracking.
-
-An unavailable proof is not evidence that a particular input would fail at runtime.

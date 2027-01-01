@@ -187,7 +187,8 @@ impl<'a> Checker<'a, '_> {
                 steps,
                 value,
             } => {
-                let (mut path, a, b) = state.take(**owner)?.public(site, &state.facts)?;
+                let source = state.take(**owner)?;
+                let (mut path, a, b) = source.public(site, &state.facts)?;
                 dependent |= a;
                 cyclic |= b;
                 let mut ty = owner.declaration.ty;
@@ -215,6 +216,11 @@ impl<'a> Checker<'a, '_> {
                             cyclic |= state.facts.calls.depends_on_loop(&[i]);
                             state.check_index(site, owner.version, index.site, i, shape.count)?;
                             let next = format!("(select {path} {i})");
+                            if let (Value::Record(_, id), [Step::Field(_, k), Step::Index(..)]) =
+                                (&source, steps.as_slice())
+                            {
+                                state.facts.observe_region(*id, Some(k.offset), i, &next);
+                            }
                             parents.push((path, None, i.to_string()));
                             path = next;
                             ty = shape.element.ty();

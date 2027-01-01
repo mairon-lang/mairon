@@ -1,5 +1,7 @@
 # Grammar accepted by the prototype
 
+In array projects a public copyable bundle can carry fixed arrays and bounded fields through `while`. Use `set state to next` for a compatible bundle, snapshot, call result or established payload. A field update must preserve every enclosing predicate by itself. A whole replacement must satisfy them on the completed value. Do not rely on a pre-loop fact about a changed field or assume that a loop ran. A direct array field can use the unit-step prefix or suffix rule below; replacing the bundle from an unrelated value loses that history.
+
 Apply the array subset to the entire project when any reachable module uses fixed-length arrays. Keep pure functions over refinements, public copyable composites, and fixed-length arrays. Ordinary non-generic functions using arrays of scalars or refinements may be imported and exported across modules; module-local composites and generic functions remain local. Unused generic declarations still undergo requirement checks. Match array dimensions and ordered nominal type arguments exactly, even for refinements with equal bounds. Omit effects, resources, loans, shadow, and protected values at every depth.
 
 ```ebnf

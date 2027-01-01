@@ -32,23 +32,19 @@ function answer(value: Number) -> Step<Number> {
 }
 
 function run(program: Array<Instruction, 3>) -> integer {
-    start cells: Array<Number, 2> at [0, 0]
-    // Depth at each instruction boundary, including the final state.
-    start depths: Array<Depth, 4> at [0, 0, 0, 0]
+    start stack at Stack<Number> { cells: [0, 0] depth: 0 }
     start pc at 0
     while pc < program.length {
-        bind result to apply(Stack<Number> { cells: cells depth: depths[pc] }, program[pc])
+        bind result to apply(stack, program[pc])
         if result == Step<Number>.Full { return 101 }
         if result == Step<Number>.Short { return 102 }
         if result == Step<Number>.Undefined { return 103 }
-        set cells[0] to result.stack.cells[0]
-        set cells[1] to result.stack.cells[1]
-        set depths[pc + 1] to result.stack.depth
+        set stack to result.stack
         set pc to pc + 1
     }
-    bind depth to depths[3]
+    bind depth to stack.depth
     if depth == 0 { return 104 }
-    return cells[depth - 1]
+    return stack.cells[depth - 1]
 }
 
 function main() -> integer {
