@@ -3858,3 +3858,93 @@ fn unvalidated_destination_cannot_publish_an_executable() {
     assert_eq!(report["details"]["length"], "4");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn dynamic_traversal_preserves_unvisited_cells_and_snapshots() {
+    // Decimal digits expose the counter followed by all four cells of each
+    // version. Inputs are 1..4, stores are 5..8 and the final overwrite is 9.
+    let ascending = "while i<n{set a[i] to i+5 set i to i+1}";
+    let descending = "while i>n{set i to i-1 set a[i] to i+5}";
+    for (label, start, limit, body, exit, cells) in [
+        ("interior", 1, 3, ascending, 3, 1674),
+        ("suffix", 4, 1, descending, 1, 1678),
+        ("equal", 2, 2, ascending, 2, 1234),
+        ("past", 3, 1, ascending, 3, 1234),
+        ("reverse-empty", 1, 3, descending, 1, 1234),
+        (
+            "stride",
+            0,
+            3,
+            "while i<n{set a[i] to i+5 set i to i+2}",
+            4,
+            5274,
+        ),
+        (
+            "break",
+            0,
+            4,
+            "while i<n{if i+2==n{break} set a[i] to i+5 set i to i+1}",
+            2,
+            5634,
+        ),
+        (
+            "continue",
+            0,
+            4,
+            "while i<n{if i==1{set i to i+1 continue} set a[i] to i+5 set i to i+1}",
+            4,
+            5278,
+        ),
+    ] {
+        let source = format!(
+            "type Digit=natural where itself<=9
+            function digits(a:Array<Digit,4>)->natural{{
+                return 1000*a[0]+100*a[1]+10*a[2]+a[3]
+            }}
+            function traverse(n:Digit)->natural{{
+                start a:Array<Digit,4> at [1,2,3,4]
+                if n>a.length{{return 0}}
+                bind original to a
+                start i at {start}
+                {body}
+                bind swept to a
+                set a[2] to 9
+                return ((i*10000+digits(original))*10000+digits(swept))*10000+digits(a)
+            }}
+            function main()->natural{{return traverse({limit})}}"
+        );
+        let updated = cells / 100 * 100 + 90 + cells % 10;
+        let expected = format!("{exit}1234{cells}{updated}");
+        build_run_and_verify(label, &source, &expected);
+    }
+}
+
+#[test]
+fn inferred_call_results_widen_the_loop_accumulator() {
+    let source = "type N=natural where itself<=100
+        function first(x:N)->natural{if x==0{return 10} return x+100}
+        function second(x:N)->natural{return x+101}
+        function main()->natural{
+            bind a to [0,0] start i at 0 start total at 0
+            while i<a.length{
+                set total to total+first(0)+first(100)+second(100)
+                set i to i+1
+            }
+            return total
+        }";
+    let (image, _) = build_run_and_verify("return-width", source, "822");
+    let program: serde_json::Value = serde_json::from_str(array_subject(&image).1).unwrap();
+    let functions = program["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 3);
+    for f in functions {
+        let main = f["id"] == source.find("main(").unwrap();
+        assert_eq!(
+            f["result"]["Int"]["rep"],
+            if main { "U16" } else { "U8" },
+            "{f}"
+        );
+        if main {
+            assert_eq!(f["body"]["stmts"][2]["Bind"]["ty"]["Int"]["rep"], "U16");
+        }
+    }
+}

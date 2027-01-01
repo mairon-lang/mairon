@@ -1670,6 +1670,89 @@ mod tests {
         assert_eq!(error.2.code, "F1502");
     }
 
+    fn array_pass(text: &str, inputs: &Inputs) -> Coverage {
+        let tokens = crate::lexer::lex(text).unwrap();
+        let parsed = [crate::parser::arrays::parse(&tokens, text.len()).unwrap()];
+        let imports = [HashMap::new()];
+        let ir = TypedProject::resolve(&parsed, &imports, [0; 32]).unwrap();
+        pass(&ir, inputs, &mut 1_000_000).unwrap()
+    }
+
+    #[test]
+    fn loop_changes_use_all_returns_of_the_resolved_callee() {
+        for (callee, lo, hi) in [("first", 10, 200), ("second", 11, 201)] {
+            let text = format!(
+                "type N=natural where itself<=100 type Sum=natural where itself<=400
+                function first(x:N)->natural{{if x==0{{return 10}} return x+100}}
+                function second(x:N)->natural{{if x==0{{return 11}} return x+101}}
+                function main()->Sum{{
+                    bind a to [0,0] bind baseline to first(0)
+                    start i at 0 start total:Sum at 0
+                    while i<a.length{{set total to total+{callee}(100) set i to i+1}}
+                    return total
+                }}"
+            );
+            let mut coverage = array_pass(&text, &Inputs::new());
+            let site = text.find("while").unwrap();
+            let output = text.find("total to").unwrap();
+            let domain = &coverage.loops[&(site, output)];
+            assert_eq!(domain.change, Range(lo, hi).bounds());
+            assert_eq!(domain.exit, Range(2 * lo, 2 * hi).bounds());
+            if callee == "first" {
+                coverage.require_binding_proofs().unwrap();
+                coverage.require_complete().unwrap();
+            } else {
+                // Both transitions exist. Only the second violates Sum.
+                assert_eq!(coverage.require_binding_proofs().unwrap_err().0, output);
+                assert_eq!(coverage.forge_checked.first().unwrap().kind, "assignment");
+                assert!(coverage.require_complete().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn loop_changes_refuse_partial_and_contextual_returns() {
+        for (declaration, arg, seed) in [
+            (
+                "function value(flag:bool)->natural{if flag{return 1} return 0-1}",
+                "false",
+                false,
+            ),
+            ("function value(x:natural)->natural{return x}", "200", false),
+            ("function value(x:natural)->natural{return x}", "200", true),
+        ] {
+            let text = format!(
+                "{declaration}
+                function main()->natural{{
+                    bind a to [0,0] start total at 0 start i at 0
+                    while i<a.length{{set total to total+value({arg}) set i to i+1}}
+                    return total
+                }}"
+            );
+            let id = text.find("value(").unwrap();
+            let mut inputs = Inputs::new();
+            // The one established row is deliberately for a different call.
+            if seed {
+                inputs.insert(id, vec![vec![Range::literal(1)]]);
+            }
+            let coverage = array_pass(&text, &inputs);
+            assert_eq!(
+                coverage.inferred_returns.get(&id).copied(),
+                seed.then(|| Range::literal(1).bounds())
+            );
+            if arg == "false" {
+                assert!(coverage
+                    .forge_checked
+                    .iter()
+                    .any(|o| o.function == id && o.kind == "arithmetic"));
+            }
+            let site = text.find("while").unwrap();
+            assert!(coverage.cycle_failures[&site].contains("accumulator change"));
+            assert!(!coverage.cycles.contains_key(&site));
+            assert!(coverage.require_complete().is_err());
+        }
+    }
+
     #[test]
     fn traversal_replay_checks_limit_coordinate_and_version() {
         let control = "type N=natural where itself<=65535 type Sum=natural where itself<=12

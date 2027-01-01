@@ -8068,13 +8068,23 @@ fn rejected_array_json(command: &str, source: &str) -> serde_json::Value {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::write(&path, source).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_forge"))
-        .args(["--json", command])
-        .arg(&path)
-        .output()
-        .unwrap();
+    let mut invocation = Command::new(env!("CARGO_BIN_EXE_forge"));
+    invocation.args(["--json", command]).arg(&path);
+    let executable = path.with_extension(std::env::consts::EXE_EXTENSION);
+    if command == "build" {
+        assert!(!executable.exists());
+        invocation.arg("-o").arg(&executable);
+    }
+    let output = invocation.output().unwrap();
     fs::remove_file(path).unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    if command == "build" {
+        assert!(
+            !executable.exists(),
+            "rejected build published {}",
+            executable.display()
+        );
+    }
     let report: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(report["outcome"], "rejected");
     report
@@ -8382,7 +8392,17 @@ fn arrays_branch_work_is_shared_by_all_conditional_forms() {
         );
         let valid = function("f", 767, 256, "", &body);
         forge("parse", &valid, None);
-        reject(&valid.replace("bind k to true", "bind k to a[0]"));
+        let exhausted = valid.replace("bind k to true", "bind k to a[0]");
+        reject(&exhausted);
+        if tail.starts_with("while") {
+            for command in ["check", "build"] {
+                let d = rejected_array_json(command, &exhausted);
+                assert_eq!(d["code"], "F1502", "{d}");
+                assert_eq!(d["category"], "resource-limit");
+                let offset = d["byte_offset"].as_u64().unwrap() as usize;
+                assert!(exhausted[offset..].starts_with("while "), "{d}");
+            }
+        }
     }
     // A retained initializer adds one equation alongside the binding.
     let first = function("first", 895, 256, "", "return 0");
@@ -8740,25 +8760,47 @@ fn arrays_validated_traversal() {
     ] {
         forge("check",&format!("{declarations}{body}}}"),None);
     }
-    for body in [
-        "if n<4{return 0} while i<n{set a[i] to 1 set i to i+1}",
-        "if n>5{return 0} while i<n{set a[i] to 1 set i to i+1}",
-        "if n>4{return 0} while i<m{set a[i] to 1 set i to i+1}",
-        "if n>4{return 0} while i<n{set a[i+1] to 1 set i to i+1}",
-        "if n>b.length{return 0} while i<n{set a[i] to b[i] set i to i+1}",
-        "if n>4{return 0} start k at n set k to 5 while i<k{set a[i] to 1 set i to i+1}",
-        "if n>4{return 0} start k at n while i<k{set k to 5 set a[i] to 1 set i to i+1}",
-        "if n>4{return 0} while i<n{set a[i] to 1 set i to i+1} bind bad:One to a[0]",
-        "if n>4{return 0} while i<n{if flag{break} set a[i] to 1 set i to i+1} bind bad:One to a[0]",
-        "if n>4{return 0} while i<n{set a[i] to 1 set i to i+2} bind bad:One to a[1]",
-        "if n>4{return 0} set i to 2 while i<n{set a[i] to 1 set i to i+1} bind bad:One to a[1]",
-        "if n>4{return 0} while i<n{set a[i] to 1 set a[i] to 0 bind bad:One to a[i] set i to i+1}",
-        "if n>4{return 0} while i<n{set a[i] to 1 bind bad:One to b[i] set i to i+1}",
-        "if n>4{return 0} while i<n{set a[i] to 1 set i to i+1} bind bad to i-1",
-        "if n>4{return 0} while i<n{set i to i+18446744073709551615}",
-    ] {
-        let d = rejected_array_json("check",&format!("{declarations}{body} return 0}}"));
-        assert_eq!(d["code"],"F1105","{body}: {d}");
-        assert_eq!(d["details"]["abstraction"],"loop-invariant","{body}: {d}");
+    let failures = [
+        ("if n<4{return 0} while i<n{set a[i] to 1 set i to i+1}", "index", None),
+        ("if n>5{return 0} while i<n{set a[i] to 1 set i to i+1}", "index", None),
+        ("if n>4{return 0} while i<m{set a[i] to 1 set i to i+1}", "index", None),
+        ("if n>4{return 0} while i<n{set a[i+1] to 1 set i to i+1}", "index", None),
+        ("if n>b.length{return 0} while i<n{set a[i] to b[i] set i to i+1}", "index", None),
+        ("if n>4{return 0} start k at n set k to 5 while i<k{set a[i] to 1 set i to i+1}", "index", None),
+        ("if n>4{return 0} start k at n while i<k{set k to 5 set a[i] to 1 set i to i+1}", "consecution", Some("stable finite loop limit")),
+        ("if n>4{return 0} while i<n{set a[i] to 1 set i to i+1} bind bad:One to a[0]", "refinement", None),
+        ("if n>4{return 0} while i<n{if flag{break} set a[i] to 1 set i to i+1} bind bad:One to a[0]", "refinement", None),
+        ("if n>4{return 0} while i<n{set a[i] to 1 set i to i+2} bind bad:One to a[1]", "refinement", None),
+        ("if n>4{return 0} set i to 2 while i<n{set a[i] to 1 set i to i+1} bind bad:One to a[1]", "refinement", None),
+        ("if n>4{return 0} while i<n{set a[i] to 1 set a[i] to 0 bind bad:One to a[i] set i to i+1}", "refinement", None),
+        ("if n>4{return 0} while i<n{set a[i] to 1 bind bad:One to b[i] set i to i+1}", "refinement", None),
+        ("if n>4{return 0} while i<n{set a[i] to 1 set i to i+1} bind bad to i-1", "arithmetic", None),
+        ("if n>4{return 0} while i<n{set i to i+18446744073709551615}", "consecution", Some("including overshoot")),
+        ("if n>4{return 0} while i<n{if flag{continue} set i to i+1}", "consecution", Some("counter progress")),
+        ("if n>4{return 0} while i<n{bind old to a set a[i] to i set t to t+old[i] set i to i+1}", "consecution", Some("accumulator change")),
+    ];
+    for (body, obligation, component) in failures {
+        let source = format!(
+            "{declarations}{body} return 0}}
+            function main()->natural{{return f(4,5,Limit{{value:4}},true)}}"
+        );
+        for command in ["check", "build"] {
+            let d = rejected_array_json(command, &source);
+            let details = &d["details"];
+            assert_eq!(d["code"], "F1105", "{command} {body}: {d}");
+            assert_eq!(details["abstraction"], "loop-invariant", "{body}: {d}");
+            assert_eq!(details["obligation"], obligation, "{body}: {d}");
+            if obligation == "index" {
+                assert_eq!(details["length"], "4", "{body}: {d}");
+            }
+            if let Some(component) = component {
+                assert!(
+                    details["component"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(component)),
+                    "{body}: {d}"
+                );
+            }
+        }
     }
 }
