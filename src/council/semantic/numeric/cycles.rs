@@ -161,14 +161,38 @@ type FieldChanges = std::collections::BTreeMap<usize, FieldChange>;
 #[derive(Clone, Copy)]
 enum FieldChange {
     Preserved,
-    Constants(Range),
+    Bounded(Range),
     Store(Store),
     Unknown,
 }
 
 impl FieldChange {
-    fn include(&mut self, value: &Term<'_>, version: usize, key: usize) {
+    fn include_range(&mut self, range: Option<Range>) {
+        *self = match (*self, range) {
+            (Self::Preserved, Some(r)) => Self::Bounded(r),
+            (Self::Bounded(old), Some(r)) => Self::Bounded(old.join(r)),
+            _ => Self::Unknown,
+        };
+    }
+
+    fn include(
+        &mut self,
+        value: &Term<'_>,
+        version: usize,
+        key: usize,
+        replay: &mut Replay<'_, '_>,
+    ) -> Option<()> {
         use crate::check::typed::records::{Operation, Step};
+        fn literal(term: &Term<'_>) -> Option<Range> {
+            match &term.kind {
+                TermKind::Literal(n) => Some(Range::literal(*n)),
+                TermKind::Negate(inner) => match inner.kind {
+                    TermKind::Literal(n) => Some(Range::literal(n.checked_neg()?)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
         if let TermKind::Record(op) = &value.kind {
             if let Operation::Path {
                 owner,
@@ -179,17 +203,22 @@ impl FieldChange {
                 if owner.version == version
                     && matches!(steps.as_slice(), [Step::Field(_, k)] if k.offset == key)
                 {
-                    return;
+                    return Some(());
                 }
             }
         }
-        *self = match (*self, &value.kind) {
-            (Self::Preserved, TermKind::Literal(n)) => Self::Constants(Range::literal(*n)),
-            (Self::Constants(r), TermKind::Literal(n)) => {
-                Self::Constants(r.join(Range::literal(*n)))
-            }
-            _ => Self::Unknown,
+        let range = if let TermKind::Array(items) = &value.kind {
+            replay.spend(items.len())?;
+            let mut values = items.iter().map(|(_, item)| literal(item));
+            values
+                .next()
+                .flatten()
+                .and_then(|first| values.try_fold(first, |r, next| Some(r.join(next?))))
+        } else {
+            literal(value)
         };
+        self.include_range(range);
+        Some(())
     }
 }
 
@@ -441,6 +470,21 @@ impl Transition<'_> {
                     if let Some(fields) = changes {
                         match &e.kind {
                             TermKind::Read(y) if y.version == x.version => (),
+                            TermKind::Call { target, .. } => {
+                                // Only the non-contextual row applies without a proof
+                                // of the argument ranges at this particular visit.
+                                let callee = &replay.ir.functions[*target].contract;
+                                let summary = replay
+                                    .aggregates
+                                    .get(&callee.name.offset)
+                                    .and_then(|rows| rows.get(&[][..]));
+                                for (&key, change) in fields {
+                                    let ty = replay.ir.records.fields[&key];
+                                    change.include_range(
+                                        summary.and_then(|s| s.field_range(key, ty)),
+                                    );
+                                }
+                            }
                             TermKind::Record(op) => match op.as_ref() {
                                 Operation::Path {
                                     owner,
@@ -452,7 +496,7 @@ impl Transition<'_> {
                                     };
                                     let change = fields.get_mut(&k.offset)?;
                                     if steps.len() == 1 {
-                                        change.include(v, x.version, k.offset);
+                                        change.include(v, x.version, k.offset, replay)?;
                                     } else if matches!(change, FieldChange::Preserved) {
                                         *change =
                                             store.map_or(FieldChange::Unknown, FieldChange::Store);
@@ -467,7 +511,9 @@ impl Transition<'_> {
                                 } => {
                                     replay.spend(values.len())?;
                                     for (_, k, v) in values {
-                                        fields.get_mut(&k.offset)?.include(v, x.version, k.offset);
+                                        fields
+                                            .get_mut(&k.offset)?
+                                            .include(v, x.version, k.offset, replay)?;
                                     }
                                 }
                                 _ => *changes = None,
@@ -839,7 +885,7 @@ impl Replay<'_, '_> {
                                 self.collections.preserve_field(before, head, exit, key);
                                 preserved.push(key);
                             }
-                            FieldChange::Constants(r) => {
+                            FieldChange::Bounded(r) => {
                                 self.loop_field(before, head, exit, key, r)?;
                             }
                             FieldChange::Store(store) => {

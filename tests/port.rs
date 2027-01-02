@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     fs,
     path::PathBuf,
@@ -1444,19 +1446,18 @@ fn calls_check_both_sides_of_the_contract() {
 #[test]
 fn runtime_solver_substitution_fails_verification_only() {
     let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/port.mai");
-    for (command, succeeds) in [("parse", true), ("check", false)] {
-        let output = Command::new(env!("CARGO_BIN_EXE_forge"))
-            .env("MAIRON_Z3", example.join("missing-solver"))
-            .arg(command)
-            .arg(&example)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.success(), succeeds);
-        if !succeeds {
-            assert!(String::from_utf8_lossy(&output.stderr)
-                .contains("untrusted runtime Z3 substitution"));
-        }
-    }
+    let blocked = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        cmd.env("MAIRON_Z3", example.join("missing-solver"));
+        cmd
+    };
+    let parsed = blocked().arg("parse").arg(&example).output().unwrap();
+    assert!(
+        parsed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&parsed.stderr)
+    );
+    common::assert_substitution_rejected(&example, blocked);
 }
 
 #[test]

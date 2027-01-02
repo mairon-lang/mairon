@@ -44,6 +44,19 @@ pub(super) struct Leaves {
 }
 
 impl Leaves {
+    pub(super) fn field_range(&self, key: usize, ty: Type<'_>) -> Option<Range> {
+        if self.unknown {
+            return None;
+        }
+        match ty {
+            Type::Num(_, None) => self.ranges.get([key].as_slice()).copied(),
+            Type::Array(a) if matches!(a.element.ty(), Type::Num(_, None)) => {
+                self.ranges.get([key, 0].as_slice()).copied()
+            }
+            _ => None,
+        }
+    }
+
     fn add(&mut self, path: Vec<usize>, range: Range) {
         self.ranges
             .entry(path)
@@ -455,8 +468,7 @@ fn equal(a: Word, b: Word, locals: &Locals, edge: Option<(Guard, usize)>) -> Opt
 }
 
 impl Replay<'_, '_> {
-    // Only opaque fields acquire a new identity. A copied or replaced field
-    // keeps the word (including any refinement and origin) already proved for it.
+    // Include the zero-visit case. The two new roots share bounds, not identities.
     pub(super) fn loop_field(
         &mut self,
         before: usize,
@@ -465,7 +477,8 @@ impl Replay<'_, '_> {
         key: usize,
         writes: Range,
     ) -> Option<()> {
-        if let Type::Num(family, None) = self.ir.records.fields[&key] {
+        let ty = self.ir.records.fields[&key];
+        if let Type::Num(family, None) = ty {
             let range = self.numerical_field(before, key, false)?.range.join(writes);
             for root in [head, exit] {
                 let word = Word::ranged(family, range).with_origin(Origin::Field(root, key));
@@ -473,10 +486,38 @@ impl Replay<'_, '_> {
                     .fields
                     .insert((root, key), Component::Scalar(Some(word)));
             }
+        } else if matches!(ty, Type::Array(a) if matches!(a.element.ty(), Type::Num(_, None))) {
+            let initial = match self.collections.fields.get(&(before, key)) {
+                Some(Component::Root(root)) => self
+                    .collections
+                    .leaves
+                    .get(root)
+                    .and_then(|s| s.range(0, false)),
+                _ => self
+                    .collections
+                    .leaves
+                    .get(&before)
+                    .and_then(|s| s.field_range(key, ty)),
+            };
+            if let Some(initial) = initial {
+                self.spend(2)?;
+                let mut leaves = Leaves::default();
+                leaves.add(vec![0], initial.join(writes));
+                let summary = std::rc::Rc::new(leaves);
+                for root in [head, exit] {
+                    let child = self.collections.fresh_root()?;
+                    self.collections.receive(child, Some(&summary));
+                    self.collections
+                        .fields
+                        .insert((root, key), Component::Root(child));
+                }
+            }
         }
         Some(())
     }
 
+    // Only opaque fields acquire a new identity. A copied or replaced field
+    // keeps the word (including any refinement and origin) already proved for it.
     fn numerical_field(&mut self, root: usize, key: usize, payload: bool) -> Option<Word> {
         self.spend(1)?;
         if let Some(&field) = self.collections.fields.get(&(root, key)) {

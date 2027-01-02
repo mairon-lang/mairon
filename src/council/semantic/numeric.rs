@@ -1859,6 +1859,94 @@ mod tests {
     }
 
     #[test]
+    fn bundle_loop_sweeps_require_the_written_root_and_all_continuations() {
+        let source = "type N=natural where itself<=9
+            type Bit=natural where itself<=1
+            bundle Table{left:Array<N,2> right:Array<N,2>}
+            function f(flag:bool)->Bit{
+                start t at Table{left:[8,9] right:[7,6]}
+                bind old to t
+                start i at 0
+                while i<2 {set t.left[i] to i set i to i+1}
+                return t.left[1]
+            }";
+        for (from, to) in [
+            ("t.left[1]", "old.left[1]"),
+            ("t.left[1]", "t.right[1]"),
+            ("t.left[i]", "t.right[i]"),
+            ("set t.left[i] to i", "if flag {set t.left[i] to i}"),
+            ("set i to i+1", "if flag {set t to old} set i to i+1"),
+            ("return t.left[1]", "set t to old return t.left[1]"),
+        ] {
+            let text = source.replace(from, to);
+            let coverage = array_pass(&text, &Inputs::new());
+            let obligation = coverage.forge_checked.first().unwrap();
+            assert_eq!(obligation.kind, "return", "{to}");
+            assert_eq!(obligation.offset, text.rfind("return ").unwrap() + 7);
+            assert!(coverage.require_complete().is_err());
+        }
+        array_pass(source, &Inputs::new())
+            .require_complete()
+            .unwrap();
+    }
+
+    #[test]
+    fn bundle_loop_results_require_the_resolved_callee_and_active_payload() {
+        let source = "type Bit=natural where itself<=1
+            bundle Row{data:Array<natural,1> slot:natural}
+            function low()->Row{return Row{data:[1] slot:0}}
+            function high()->Row{return Row{data:[8] slot:9}}
+            function f(flag:bool)->Bit{
+                start t at Row{data:[0] slot:0}
+                start i at 0
+                while i<2 {if flag {set t to low()} set i to i+1}
+                return t.data[0]+t.slot
+            }";
+        array_pass(source, &Inputs::new())
+            .require_complete()
+            .unwrap();
+        for change in ["set t to high()", "set t to low()} else {set t to high()"] {
+            let text = source.replace("set t to low()", change);
+            let coverage = array_pass(&text, &Inputs::new());
+            assert_eq!(
+                coverage.forge_checked.first().unwrap().kind,
+                "return",
+                "{change}"
+            );
+            assert!(coverage.require_complete().is_err());
+        }
+
+        let payload = "type N=natural where itself<=9
+            bundle Row{data:Array<N,1>}
+            either Result{Ready{row:Row} Empty Failed}
+            function f(r:Result)->N{
+                start t at Row{data:[0]}
+                start i at 0
+                while i<2 {
+                    if r==Result.Empty {return 0}
+                    if r==Result.Failed {return 1}
+                    set t to r.row
+                    set i to i+1
+                }
+                return t.data[0]
+            }";
+        array_pass(payload, &Inputs::new())
+            .require_complete()
+            .unwrap();
+        for wrong in ["Result.Empty", "Result.Ready"] {
+            let text = payload.replace("Result.Failed", wrong);
+            let coverage = array_pass(&text, &Inputs::new());
+            let obligation = coverage.forge_checked.first().unwrap();
+            assert_eq!(
+                obligation.kind,
+                "aggregate projection and active alternative"
+            );
+            assert_eq!(obligation.offset, text.find("r.row").unwrap());
+            assert!(coverage.require_complete().is_err());
+        }
+    }
+
+    #[test]
     fn cyclic_replay_spends_one_shared_budget_across_functions_and_passes() {
         let text = "function f(a:Array<bool,3>)->bool {start i at 0 while i<a.length {bind x to a[i] set i to i+1} return true}
                     function g(a:Array<bool,3>)->bool {start i at 0 start b at a while i<a.length {set b[i] to false set i to i+1} return b[1]}";

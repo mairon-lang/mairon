@@ -1,5 +1,7 @@
 //! End-to-end native execution, standalone verification, capacity/scaling,
 //! cross-module, and adversarial mutation regressions for fixed-length arrays.
+mod common;
+
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -519,6 +521,33 @@ fn array_subject(image: &[u8]) -> (&[u8], &str) {
     (prefix, std::str::from_utf8(body).unwrap())
 }
 
+fn reject_native_edit(image: &[u8], pointer: &str, replacement: serde_json::Value, reason: &str) {
+    let (prefix, program) = array_subject(image);
+    let mut wanted: serde_json::Value = serde_json::from_str(program).unwrap();
+    let slot = wanted
+        .pointer_mut(pointer)
+        .unwrap_or_else(|| panic!("{pointer}"));
+    assert_ne!(*slot, replacement, "{pointer}");
+    let original = slot.to_string();
+    *slot = replacement;
+    let changed = slot.to_string();
+    // Preserve canonical member order and verify that only the requested leaf changed.
+    let edited = program
+        .match_indices(&original)
+        .find_map(|(i, token)| {
+            let mut candidate = program.to_owned();
+            candidate.replace_range(i..i + token.len(), &changed);
+            (serde_json::from_str::<serde_json::Value>(&candidate).ok()? == wanted)
+                .then_some(candidate)
+        })
+        .unwrap_or_else(|| panic!("no isolated edit at {pointer}"));
+    let subject = [prefix, edited.as_bytes()].concat();
+    let rejected = verify_bytes(&rebuild_with_mutated_proof(image, None, Some(subject)));
+    assert_eq!(rejected.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&rejected.stderr);
+    assert!(message.contains(reason), "{pointer} {message}");
+}
+
 fn returned_program(label: &str, source: &str, expected: &str) -> serde_json::Value {
     let image = build_multi_module(label, &[("main.mai", source)], "main.mai", expected);
     serde_json::from_str(array_subject(&image).1).unwrap()
@@ -563,7 +592,33 @@ fn bundle_loop_sweep_is_local_to_the_written_array_version() {
             return t.left[1]
         }
         function main()->natural{return last()}";
-    build_run_and_verify("bundle-sweep", source, "1");
+    let (image, _) = build_run_and_verify("bundle-sweep", source, "1");
+    let native: serde_json::Value = serde_json::from_str(array_subject(&image).1).unwrap();
+    let functions = native["functions"].as_array().unwrap();
+    let index = functions
+        .iter()
+        .position(|f| f["id"] == source.find("last(").unwrap())
+        .unwrap();
+    let stmts = &functions[index]["body"]["stmts"];
+    let read = format!("/functions/{index}/body/exit/Return/ReadPath");
+    reject_native_edit(
+        &image,
+        &format!("{read}/steps/0/Field/field"),
+        stmts[0]["Bind"]["ty"]["Bundle"]["fields"][1][0].clone(),
+        "Bundle field step disagrees",
+    );
+    reject_native_edit(
+        &image,
+        &format!("{read}/binding"),
+        stmts[1]["Bind"]["binding"].clone(),
+        "record ReadPath owner or version",
+    );
+    reject_native_edit(
+        &image,
+        &format!("{read}/version"),
+        stmts[0]["Bind"]["version"].clone(),
+        "record ReadPath owner or version",
+    );
     let dir = temp_dir("bundle-sweep-path");
     let file = dir.join("main.mai");
     for wrong in ["old.left[1]", "t.right[1]"] {
@@ -584,37 +639,51 @@ fn bundle_loop_sweep_is_local_to_the_written_array_version() {
 fn bundle_loop_transfers_preserve_snapshots_and_sibling_fields() {
     let source = "type N=natural where itself<=9
         bundle Pair{x:N y:N}where itself.x+itself.y==9
-        bundle Frame{data:Array<N,2> slot:N count:natural}
+        bundle Frame{data:Array<N,2> slot:N count:natural sample:N}
         function flip(p:Pair)->Pair{return Pair{x:p.y y:p.x}}
         function run(n:N)->natural{
             start p at Pair{x:2 y:7}
             start q at Pair{x:1 y:8}
-            start a at Frame{data:[3,4] slot:1 count:0}
+            start a at Frame{data:[3,4] slot:1 count:0 sample:0}
             bind initial to a
             start i at 0
             while i<n{
                 set i to i+1
                 if i==2 {continue}
-                if i==5 {break}
+                if i==3 {if n==5 {break}}
                 bind old to p
                 set p to Pair{x:p.y y:p.x}
-                if i==3 {set p to old}
+                if i==3 {set a.sample to p.x set p to old continue}
                 set q to flip(q)
                 set a.data[a.slot] to p.x
                 set a.count to 5
                 if i==4 {break}
             }
-            return p.x*10000+q.x*1000+initial.data[1]*100+a.data[a.slot]*10+a.count
+            return a.sample*1000000000+p.x*100000000+p.y*10000000+q.x*1000000+q.y*100000+a.slot*10000+a.data[0]*1000+initial.data[1]*100+a.data[a.slot]*10+a.count
         }
-        function main()->natural{return run(0)+run(4)}";
-    // 21440 + 28425: iterations 1, 3 and 4 flip q, only 1 and 4 flip p.
-    build_run_and_verify("bundle-transfers", source, "49865");
+        function main()->natural{return run(0)}";
+    // Digits: intermediate sample, p.x, p.y, q.x, q.y, slot, untouched cell,
+    // snapshot, written cell, count. A leading zero is omitted.
+    for (limit, expected) in [
+        (0, "271813440"),
+        (2, "728113475"),  // continue before either swap
+        (3, "2728113475"), // swap, sample, restore, continue before flipping q
+        (5, "728113475"),  // break before the third visit's swap
+        (7, "2271813425"), // break after publishing the fourth visit
+    ] {
+        build_run_and_verify(
+            "bundle-transfers",
+            &source.replace("run(0)", &format!("run({limit})")),
+            expected,
+        );
+    }
 }
 
 #[test]
 fn bundle_loop_specializations_and_replacement_order() {
     let source = "type Byte=natural where itself<=255
         type Wide=natural where itself<=65535
+        type Other=natural where itself<=65535
         bundle Row<T>{data:Array<T,2> flag:bool}
         function main()->natural{
             start a at Row<Byte>{data:[1,2] flag:false}
@@ -624,22 +693,150 @@ fn bundle_loop_specializations_and_replacement_order() {
             while i<3{
                 set a to Row<Byte>{data:[a.data[1],a.data[0]] flag:true}
                 set b.data to [b.data[1],b.data[0]]
-                if i==1 {set b to saved}
+                if i==0 {set b to saved}
                 set i to i+1
             }
-            if a.flag {return a.data[0]+b.data[0]+saved.data[0]}
+            bind other to Row<Other>{data:[300,400] flag:true}
+            if a.flag {if b.flag {return a.data[0]+b.data[0]+saved.data[0]}}
             return 0
         }";
-    let (image, _) = build_run_and_verify("bundle-order", source, "702");
-    let (prefix, program) = array_subject(&image);
-    let bound = r#""Constant":{"value":400,"#;
-    assert_eq!(program.matches(bound).count(), 1);
-    let edited = program.replace(bound, r#""Constant":{"value":401,"#);
-    let subject = [prefix, edited.as_bytes()].concat();
-    let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
-    assert_eq!(rejected.status.code(), Some(1));
-    let reason = String::from_utf8_lossy(&rejected.stderr);
-    assert!(reason.contains("disagrees with source"), "{reason}");
+    let (image, _) = build_run_and_verify("bundle-order", source, "602");
+    build_run_and_verify(
+        "bundle-no-restore",
+        &source.replace("if i==0 {set b to saved}", ""),
+        "702",
+    );
+    let program: serde_json::Value = serde_json::from_str(array_subject(&image).1).unwrap();
+    let stmts = &program["functions"][0]["body"]["stmts"];
+    let body = &stmts[4]["Loop"]["body"]["stmts"];
+    let branch = "/functions/0/body/stmts/4/Loop/body/stmts/2/Branch";
+    reject_native_edit(
+        &image,
+        &format!("{branch}/yes/stmts/0/SetWhole/previous"),
+        stmts[1]["Bind"]["version"].clone(),
+        "SetWhole identity or version",
+    );
+    reject_native_edit(
+        &image,
+        &format!("{branch}/joins/0/incoming/0"),
+        body[1]["SetPath"]["version"].clone(),
+        "Branch join disagrees",
+    );
+    reject_native_edit(
+        &image,
+        "/functions/0/body/stmts/4/Loop/carried/1/input",
+        body[1]["SetPath"]["version"].clone(),
+        "Loop carry disagrees",
+    );
+    reject_native_edit(
+        &image,
+        "/functions/0/body/stmts/1/Bind/ty/Bundle/declaration",
+        stmts[5]["Bind"]["ty"]["Bundle"]["declaration"].clone(),
+        "bundle declaration or field count",
+    );
+}
+
+#[test]
+fn bundle_loop_widths_cover_entry_branch_and_returned_replacements() {
+    for (initial, wide, bits) in [
+        (1, 255_i64, 8),
+        (1, 256, 16),
+        (1, 65536, 32),
+        (1, 5000000000, 64),
+        (0, -129, 16),
+        (0, -100000, 32),
+        (0, -5000000000, 64),
+        (65536, 1, 32),
+    ] {
+        let family = if wide < 0 { "integer" } else { "natural" };
+        let source = format!(
+            "type Count=natural where itself<=2
+            bundle Frame{{value:{family} data:Array<{family},1> tag:{family}}}
+            function baseline()->Frame{{return Frame{{value:{initial} data:[{initial}] tag:7}}}}
+            function make()->Frame{{return Frame{{value:{initial} data:[{wide}] tag:7}}}}
+            function run(n:Count)->{family}{{
+                start a at baseline()
+                start i at 0
+                while i<n{{
+                    if i==0 {{set a to Frame{{value:{wide} data:[{initial}] tag:a.tag}}}}
+                    else {{set a to make()}}
+                    set i to i+1
+                }}
+                return a.value*2+a.data[0]+a.tag
+            }}
+            function main()->{family}{{return run(0)+run(1)+run(2)}}"
+        );
+        // Only the direct branch widens the scalar; only the call widens the array.
+        let expected = 6 * initial + 3 * wide + 21;
+        let (image, _) = build_run_and_verify("bundle-width", &source, &expected.to_string());
+        let (prefix, program) = array_subject(&image);
+        let native: serde_json::Value = serde_json::from_str(program).unwrap();
+        let run = native["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|f| f["id"] == source.find("run(").unwrap())
+            .unwrap();
+        let stmts = &native["functions"][run]["body"]["stmts"];
+        let binding = &stmts[0]["Bind"];
+        let carry = stmts[2]["Loop"]["carried"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["binding"] == binding["binding"])
+            .unwrap();
+        assert_eq!(carry["ty"], binding["ty"]);
+        let fields = &carry["ty"]["Bundle"]["fields"];
+        let scalar = &fields[0][1]["Int"];
+        let element = &fields[1][1]["Array"]["element"]["Int"];
+        for leaf in [scalar, element] {
+            let rep = leaf["rep"].as_str().unwrap();
+            let width = rep[1..].parse::<u32>().unwrap();
+            assert_eq!(width, bits, "{initial} -> {wide}: {leaf}");
+            let signed = rep.starts_with('I');
+            let capacity = 1_i128 << (width - u32::from(signed));
+            for value in [initial, wide] {
+                assert!(
+                    (if signed { -capacity } else { 0 }..capacity).contains(&i128::from(value)),
+                    "{value} in {rep}"
+                );
+            }
+        }
+        assert_eq!(
+            fields[2][1]["Int"]["rep"].as_str().unwrap().get(1..),
+            Some("8")
+        );
+        if wide == 65536 {
+            reject_native_edit(
+                &image,
+                &format!("/functions/{run}/body/stmts/2/Loop/body/stmts/0/Branch/no/stmts/0/SetWhole/value/Call/callee"),
+                binding["value"]["Call"]["callee"].clone(),
+                "Call target or argument count",
+            );
+            // Narrow only this field's storage throughout its nominal layout.
+            // The initializer fits; the reachable branch's expression does not.
+            let original = format!(
+                r#"[{},{{"Int":{{"family":"Natural","rep":"{}""#,
+                fields[0][0],
+                scalar["rep"].as_str().unwrap()
+            );
+            let narrowed = format!(
+                r#"[{},{{"Int":{{"family":"Natural","rep":"U16""#,
+                fields[0][0]
+            );
+            let edited = program.replace(&original, &narrowed);
+            assert_ne!(edited, program);
+            let subject = [prefix, edited.as_bytes()].concat();
+            let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
+            assert_eq!(rejected.status.code(), Some(1));
+            let message = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                message
+                    .contains("destination representation cannot hold verified expression bounds"),
+                "{message}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1061,8 +1258,7 @@ fn returned_payload_correspondence() {
         .replace("make()", "make(true)")
         .replace("1000", "5000000000");
     let image = build_multi_module("wide", &[("main.mai", &source)], "main.mai", "42");
-    let (prefix, program) = array_subject(&image);
-    let native: serde_json::Value = serde_json::from_str(program).unwrap();
+    let native: serde_json::Value = serde_json::from_str(array_subject(&image).1).unwrap();
     inspect_return(&native, &source, "U64");
     for (pointer, reason) in [
         (
@@ -1086,26 +1282,8 @@ fn returned_payload_correspondence() {
             "claimed integer representation cannot hold verified expression bounds",
         ),
     ] {
-        let mut wanted = native.clone();
-        let rep = wanted.pointer_mut(pointer).unwrap();
-        assert_eq!(*rep, "U64");
-        *rep = "U16".into();
-        // Keep canonical member order. Accept a byte edit only if the entire
-        // parsed tree equals the one changed at the specified JSON pointer.
-        let edited = program
-            .match_indices("\"U64\"")
-            .find_map(|(i, token)| {
-                let mut candidate = program.to_owned();
-                candidate.replace_range(i..i + token.len(), "\"U16\"");
-                (serde_json::from_str::<serde_json::Value>(&candidate).unwrap() == wanted)
-                    .then_some(candidate)
-            })
-            .unwrap();
-        let subject = [prefix, edited.as_bytes()].concat();
-        let rejected = verify_bytes(&rebuild_with_mutated_proof(&image, None, Some(subject)));
-        assert_eq!(rejected.status.code(), Some(1));
-        let message = String::from_utf8_lossy(&rejected.stderr);
-        assert!(message.contains(reason), "{pointer} {message}");
+        assert_eq!(native.pointer(pointer).unwrap(), "U64");
+        reject_native_edit(&image, pointer, "U16".into(), reason);
     }
 }
 
@@ -2703,50 +2881,14 @@ function main() -> natural {
     // Positive control: prove that solver acquisition is rejected specifically for
     // runtime Z3 substitution under the exact same `MAIRON_Z3` environment used for
     // standalone `forge verify`.
-    let apply_blocked_solver_env = |cmd: &mut Command| {
+    let blocked = || {
+        let mut cmd = Command::new(forge_bin());
         cmd.env("MAIRON_Z3", unavailable_z3_path())
             .env_remove("FORGE_TRUSTED_Z3")
             .env_remove("FORGE_TRUSTED_Z3_SHA256");
+        cmd
     };
-
-    // On Windows, `forge check` delegates solver acquisition to `--internal-z3-worker`.
-    // Directly exercising the worker without an asynchronous stdin pipe deterministically
-    // establishes the exact substitution rejection before checking `forge check`.
-    #[cfg(windows)]
-    {
-        let mut worker_cmd = Command::new(forge_bin());
-        apply_blocked_solver_env(&mut worker_cmd);
-        let worker = worker_cmd.arg("--internal-z3-worker").output().unwrap();
-        assert!(
-            !worker.status.success(),
-            "positive control: internal solver worker must fail when MAIRON_Z3 blocks Z3"
-        );
-        let worker_stderr = String::from_utf8_lossy(&worker.stderr);
-        assert!(
-            worker_stderr.contains("untrusted runtime Z3 substitution"),
-            "expected untrusted runtime Z3 substitution from internal solver worker, got: {worker_stderr}"
-        );
-    }
-
-    let mut check_cmd = Command::new(forge_bin());
-    apply_blocked_solver_env(&mut check_cmd);
-    let blocked_check = check_cmd.args(["check"]).arg(&mai).output().unwrap();
-    assert!(
-        !blocked_check.status.success(),
-        "positive control: solver-dependent `forge check` must fail when MAIRON_Z3 blocks Z3"
-    );
-    let check_stderr = String::from_utf8_lossy(&blocked_check.stderr);
-    #[cfg(windows)]
-    assert!(
-        check_stderr.contains("untrusted runtime Z3 substitution")
-            || check_stderr.contains("solver input failed"),
-        "expected substitution rejection or early worker exit pipe failure from `forge check`, got: {check_stderr}"
-    );
-    #[cfg(not(windows))]
-    assert!(
-        check_stderr.contains("untrusted runtime Z3 substitution"),
-        "expected untrusted runtime Z3 substitution from `forge check`, got: {check_stderr}"
-    );
+    common::assert_substitution_rejected(&mai, blocked);
 
     // Build with the normal trusted toolchain, then delete the source file and verify
     // standalone under the exact same solver-blocking environment.
@@ -2766,9 +2908,7 @@ function main() -> natural {
     fs::remove_file(&mai).unwrap();
     assert!(!mai.exists());
 
-    let mut verify_cmd = Command::new(forge_bin());
-    apply_blocked_solver_env(&mut verify_cmd);
-    let standalone = verify_cmd
+    let standalone = blocked()
         .args(["--json", "verify"])
         .arg(&exe)
         .output()
